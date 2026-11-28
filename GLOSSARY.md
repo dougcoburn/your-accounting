@@ -61,10 +61,13 @@ Spec v0.2's separate P&L record. Replaced by ordinary postings to Category accou
 A credit posting to the original expense category that reduces it rather than counting as income. _Avoid_: "income" or "reward" for card-perk credits (implies taxability).
 
 **Income**:
-Reserved for inflows that are genuinely earned or received (wages, interest, business revenue). Not refunds or reimbursements. Owner contributions are an income category flagged non-taxable (see **Owner contributions**).
+Reserved for inflows that are genuinely earned or received (wages, interest, business revenue). Not refunds or reimbursements. In Household, party deposits that fund Household are a separate non-taxable income category (see **Household contributions**). In Dragonfly, income is reserved for business revenue such as rent; owner funding is equity, not income (see **Owner contributions**).
 
-**Owner contributions** (non-taxable income):
-Money a party deposits into Household accounts to fund Household — paycheck direct-deposit shares and extra top-ups in the same ratio. Booked in Household's books as a credit to an income category, one leaf per party (Owner contributions — <party>), flagged non-taxable because it was already taxed (or not taxable) to the party. One debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe. _Avoid_: "equity" or "wages" for these in Household; "reimbursement" (a reimbursement settles a Reimbursement claim).
+**Household contributions** (non-taxable income):
+Money a party deposits into Household accounts to fund Household — paycheck direct-deposit shares and extra top-ups in the same ratio. Household is not a taxable entity (it holds married-filing-jointly household expenses), so these are booked in Household's books as a credit to an income category, one leaf per party (Household contributions — <party>), flagged non-taxable because the money was already taxed (or not taxable) to the party. One debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe. _Avoid_: "owner contributions", "equity" or "wages" for these in Household; "reimbursement" (a reimbursement settles a Reimbursement claim).
+
+**Owner contributions** (owner equity):
+Money an owner or another entity (for example Household) puts into a business entity such as Dragonfly to fund it, such as a needed capital infusion. Booked in the business entity's own books as a credit to owner equity, not to income; Dragonfly income stays reserved for business revenue such as rent. One debit/credit pair per infusion. _Avoid_: "income" for these; using this term for Household deposits (those are **Household contributions**).
 
 **Match hint**:
 A rule a recipe declares to find candidate participants for its settlement group (amount, date window, party, memo pattern, max participants). Hints live on the recipe, not in a global matcher.
