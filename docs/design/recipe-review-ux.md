@@ -2,8 +2,8 @@
 
 Status: Proposal (PM), 2026-11-28. Nothing here changes a settled decision; where the input brief meets one, [section 3](#3-where-the-brief-meets-settled-decisions) says which way it is reconciled.
 Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0012, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
-Revision 2 (Architect review applied): items marked **Pending Doug** are open slots, not decisions.
-Designer input: layouts, component sketches and interaction detail from the Frontend Engineer (acting as designer) are folded in by follow-up commit on this PR. Wireframes below are the PM's text sketches of behavior, not a visual design.
+Revision 3 (Architect review and designer input applied): items marked **Pending Doug** are open slots, not decisions.
+**Designer input: Frontend Engineer (acting as designer)** — palette and shortcut keys, per-settlement-group Commit, both-halves AR/AP previews, the Close step (4.10), accessibility and density notes, the import and edge-state tables, and the keyboard walkthrough of the November test are the designer's, folded into the matching sections. Where the two drafts differed, the PM's decisions stand and the difference is stated in [section 3](#3-where-the-brief-meets-settled-decisions). Wireframes are text sketches of behavior, not a visual design.
 All examples are synthetic (Checking A, Card B, Brokerage C, Acme Corp, relative days).
 
 ## 1. Goals and non-goals
@@ -14,12 +14,16 @@ All examples are synthetic (Checking A, Card B, Brokerage C, Acme Corp, relative
 3. The UI teaches and enforces glossary vocabulary; settled terms are one click away and are never re-argued (P-2, P-3).
 4. Matching only ever suggests (ADR 0006). Every Commit is a user action; saved rules only pre-fill (brief section 4 principle).
 5. Primary workflows are easy to reach (PA-01, U43) and each interface serves the workflow it fits (PA-05, U44).
+   - Keyboard-first on the spine: any step is at most two keystrokes away, verdicts act only on the selected row (P-1), and focus is always visible (designer input).
+   - Accessibility is in scope for v1 of this UI (focus order, grid semantics, live announcements), even though visual polish is not (designer input; details in 4.1).
 6. Buildable on the planned units: observation store (U22), recipes (U27/U28/U29/U31), match suggestions (U30), read model (U34), correct/void (U35), then the UI (U37).
 
 **Non-goals**
 - Polished visual design, reports, live bank feeds (MAP: out of scope). Tag report preview (R-23) is reduced to a filter with a total.
 - Any auto-accept, auto-settle or auto-commit, even per rule.
 - Re-deciding MAP/ADR items: no open-reason enum, occurred date decides the period, valuation snapshots are display-only, no committed clearing for missing counterparts, mode-switch wizard and party-to-entity conversion deferred.
+- A sixth spine step: Commit is an action inside Review and Open items, not a stage (designer input, agreed).
+- The contributor-side recipe flow for Household contributions (post-v1). v1 has only a **read-only Related recipes link** to the contributor's own single-entity recipe, shown **only when the viewer has access to the contributor's Division**; nothing is written from it and its absence is never a missing counterpart.
 - The statement extractor as a feed (MAP out of scope, paused). The UI only needs a feed-adapter seam; see [section 9](#9-dependencies-on-other-units-not-ux-decisions).
 
 ## 2. Challenge to the brief's UX-shape hypothesis
@@ -48,6 +52,8 @@ Happy path measured: import a month, reach the review queue, commit a run of sim
 
 Rule: any screen is at most two keystrokes from any other (palette), and a step's remaining count is its badge, so "what is left" is never a thing the user must remember. Setup screens are never primary; they open as a side drawer from the thing that needs them (an alias question opens Accounts focused on that account).
 
+**Palette and step keys (designer).** `g` then type, or `Ctrl+K`, opens the palette. Direct jumps: `g i` Import, `g w` Review (Register), `g t` Triage, `g j` Journal, `g o` Open items, `g b` Balance check, `g c` Close, `g d` Decisions & glossary, `g a` Accounts, `g n` Names, `g r` Rules. **Next: <step>** always names the next unfinished step: Review while Unassigned is above 0; Open items while there are open claims, Expected movements or Blocked groups to look at; then Balance check; then Close.
+
 ### 2.2 Interface-to-workflow map (U44, provisional)
 
 Prototypes A, B and C are three **views over the same Worklist and the same detail panel**, not a pick-one. Selection and filter carry across views. This is a proposal for Doug's confirmation once B and C feedback is in (PA-06).
@@ -60,6 +66,8 @@ Prototypes A, B and C are three **views over the same Worklist and the same deta
 
 All three read one derived read model (U34); none holds state of its own.
 
+Designer notes per view: the Register is a dense `role="grid"` with multi-select and `/` search (default Review view); Triage uses the same detail panel full width with `n/p` or `]/[`, and `s` skips without changing state; the Journal is entered from Close or from "View in Journal" on a Reconciled row.
+
 ## 3. Where the brief meets settled decisions
 
 | Brief item | Settled decision | Reconciliation in this proposal |
@@ -67,13 +75,17 @@ All three read one derived read model (U34); none holds state of its own.
 | W-4 states Accepted, Specified, Corrected | Review state (glossary), ADR 0006: "Open is a worklist, not an end state" | States stay Review state; brief states become flags/actions (H2). Commit moves Interpreted to Reconciled |
 | W-5 accepted groups go back to "Specified" after a rule change | ADR 0002 append-only: nothing changes without a Commit | A committed group **stays Reconciled and unchanged** and gets a **Rule changed** flag with a before/after diff; only the user's re-Commit appends reversal plus replacement |
 | S-2 "or explicitly open with a visible reason" | MAP: no open-with-a-reason end state, no open-reason enum | Open stays a to-do. The Close step may be **finished with open items listed** (MAP: paycheck tax and benefit lines may stay open in month 1) and each may carry a free-text **note** (S-3 allows notes). The note is not a state and is not an enum |
-| R-06 net settlement with "clearing entries" | ADR 0001: a Reimbursement claim is settled only by a linked reimbursement or closed by a Write-off; ADR 0006: no committed clearing | **Not in v1.** v1 has lump allocation (R-06) and a display-only "net owed" per Division pair. A later offset recipe would need an ADR 0001 amendment; see answer to open question 7. The preview shows both Divisions' AR/AP halves ([4.4](#44-step-3-open-items)); build scope is **Pending Doug**, default not v1 |
+| R-06 net settlement with "clearing entries" | ADR 0001: a Reimbursement claim is settled only by a linked reimbursement or closed by a Write-off; ADR 0006: no committed clearing | **Not in v1.** v1 has lump Apply a payment (R-06) and a display-only "net owed" per Division pair. A later offset recipe would need an ADR 0001 amendment; see answer to open question 7. The preview shows both Divisions' AR/AP halves ([4.4](#44-step-3-open-items)); build scope is **Pending Doug**, default not v1 |
 | R-17 in-transit asset | MAP statement cutoff: occurred date decides period; in-flight items are the only allowed gap | **Not in v1** (default off in the brief). Two legs on occurred dates; in-flight items show on the Balance check in both directions (U32) |
 | R-23 tag report preview | MAP: reports out of scope; ADR 0011: tags are application context | Tag chip on a group and a Journal filter with a count and total that never multiplies events (INV-016); no report preview in v1 |
 | R-03 "registry" for recipe types and category labels | Glossary **Registry** = the map of entity ids to database files (ADR 0004) | The UI never says "registry" for names. Call the screens **Recipe types** and **Categories** (grouped under "Names") to avoid a second meaning of a settled term |
 | Case, Proposal, Rule, Tier, Flag, Recurring pattern | Not in GLOSSARY.md | UI labels below are **proposed terms** (table in [section 10](#10-proposed-glossary-additions)); each needs a decision record before the UI ships them. Until then the UI says **settlement group** (glossary) and **Recipe** for the header over several groups. **Recipe instance** is used only for a cross-entity recipe whose halves share a `recipe_instance_id` (ADR 0004) |
 | Brief section 9 lists "Registry" and "Division" | Glossary: Division is the user-facing synonym of Accounting entity | UI shows **Division** with an info chip that opens the **Accounting entity** definition |
-| R-10 "no contributing-entity side" | Glossary **Household contributions**: one debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe | The Household group shows exactly that pair, using the glossary term and leaf name (Household contributions — <party>) verbatim. The UI does **not** lock the absence of a contributor side: the contributor's own single-entity recipe, in the contributor's books, is allowed and appears only as a **Related recipes** link. Owner contributions (owner equity in a business Division) are a different term and never offered for a Household deposit |
+| Net settlement vs reimbursement previews | Brief R-06 is net settlement (not v1); brief R-07 is the one-step "X reimburses Y" action (v1) | **Both-halves AR/AP previews** (both Divisions' postings, joined by `recipe_instance_id`) apply to the R-07 reimbursement preview and to Apply a payment in v1, and to the R-06 net settlement preview, which is display-only and not v1 ([4.4](#44-step-3-open-items)). The Architect's both-halves item is net settlement (R-06); R-07 is only the reimbursement preview |
+| "Allocate a payment", "Commit allocation" | Glossary: **Allocation** is retired (_Avoid_: allocation; say posting) | The UI says **Apply a payment** (designer input); the brief's R-06 and A-14 "allocation" wording is not used |
+| Sort key and Offset anchor | MAP: Occurred date decides the period; Posted date is evidence | Register sort uses **Occurred date** (the designer draft sorted by source-document date). Offset anchor is the group's **Source-document date** where the recipe has one (paystub, invoice) and otherwise the earliest member Occurred date; every Offset is an Occurred-date difference. Whether Source-document date is the group's date remains **Pending Doug** |
+| Flags vs sub-states (designer draft) | ADR 0006 states; Architect item 3 | The designer draft listed Blocked and Needs answer as derived flags and withdrew "Ready". This document keeps them as **sub-states of Interpreted** (Draft, Needs answer, Blocked, Ready), per settlement group, so counts sum; Rule changed and the health-check items stay flags |
+| R-10 "no contributing-entity side" | Glossary **Household contributions**: one debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe | The Household group shows exactly that pair, using the glossary term and leaf name (Household contributions — <party>) verbatim. The UI does **not** lock the absence of a contributor side: the contributor's own single-entity recipe, in the contributor's books, is allowed and appears only as a read-only **Related recipes** link, shown only when the viewer has access to the contributor's Division; the contributor-side recipe flow is post-v1. Owner contributions (owner equity in a business Division) are a different term and never offered for a Household deposit |
 | R-16 source-document date as the date of the group | MAP: Occurred date decides the period; Posted date is evidence only | Matching, window, Offset and period use **Occurred date**; Posted date is evidence only. The header shows a **Source-document date** field; whether it is the group's date is **Pending Doug** |
 | W-4 Open/Blocked as states | ADR 0006: unreviewed, interpreted (draft), reconciled | Sub-states of Interpreted (Draft, Needs answer, Blocked, Ready); Blocked belongs to the single settlement group missing its counterpart ([section 5](#5-states-as-the-user-sees-them)) |
 | Nov test imports "November statements for all accounts" | MAP out of scope: statement extractor as a feed; month 1 uses manual offline extraction for accounts Monarch lacks | UI needs only a feed-adapter seam (ADR 0012 identity: feed id, external id, account). Which adapter feeds statement-only accounts is a dependency, not a UX call |
@@ -91,9 +103,11 @@ All three read one derived read model (U34); none holds state of its own.
 ├ 1 Import ✓ ─ 2 Review (44 left) ─ 3 Open items (3) ─ 4 Balance check (2 accounts) ─ 5 Close         [ Next: Review ▶ ] ┤
 ```
 
-- The strip is computed, never typed (P-5, P-7). The first sum always equals imported Observations; each sub-state and flag chip filters Review when clicked.
+- The strip is a `role="status"` live region. It is computed, never typed (P-5, P-7). The first sum always equals imported Observations; each sub-state and flag chip filters Review when clicked.
 - "As of" stamps the import revision and the rules version the suggestions were computed from. If either changes, a banner says "N suggestions changed" and lists them (W-4).
 - **Decisions & glossary** is a drawer on every screen. Every term, recipe type and category has an info chip opening its glossary definition, decision date and source link (A-13, P-2).
+- **Accessibility (designer).** The Register is `role="grid"` with roving tabindex, `aria-selected`, `aria-sort` (and `aria-rowindex` once virtualized): one tab stop, arrows move cells, `Enter` opens detail, `Esc` returns to the row. Focus order: skip links (list, detail, Next), strip, filters, grid, detail, verdicts, Next. Drawers and dialogs trap focus and return it to the originating row. Announcements: polite for verdicts and count changes (debounced, only when changed); assertive for a blocked Commit or a validator rejection. No color-only state (glyph plus word, "Balanced" or "Out of balance by 40.00", diffs with `+`/`-`). The journal preview is a real table with Dr/Cr headers and tabular numerals. Single-key shortcuts are listed under `?`, disabled inside inputs, and can be turned off. `x` always opens a dialog for Void. Targets at least 24 px, a 2 px focus ring, reduced motion honored; at 200% zoom the detail stacks under the list.
+- **Density (designer).** Budget to confirm on the U40 counts-only dry run: the brief's first month is about 55 groups of about 54 Observations; plan for up to about 600 Observations and 200 group rows per month and stress 2,000. Compact 28 px rows by default, comfortable 40 px, no virtualization below about 300 rows. Previews and totals use exact integer minor units, no floats. Matchers run once per import and after a saved rule, with bounded N-sum (ADR 0006). Toasts, errors and telemetry carry counts, row numbers and field names, never row content.
 
 ```mermaid
 flowchart LR
@@ -117,6 +131,16 @@ Import month 2026-11
 
 Behaviour: import is idempotent (ADR 0012, C-7): the result shows new/unchanged/revised/voided-and-skipped, never silently adds. Collision and alias findings become typed forms (R-15) answered once and stored as an alias rule. Landing: after import the app opens Review.
 
+| Import state (designer) | Behaviour |
+|---|---|
+| Empty | "No Observations yet. Import a month." One primary button; the strip shows `—`, not `0` |
+| Loading | "Parsed 40 of 54", then "Finding suggestions"; verdict keys disabled until matching finishes |
+| Partial | "No rows for: Brokerage C" with a link to Accounts; groups that expect that account show Blocked |
+| Error | "Row 17: date not recognised" (row number and field name only, never the row); parsed rows stay usable |
+| Revised row | A revision (ADR 0012) marks the member "changed"; Review lists "N suggestions changed since this import" |
+
+Account display is name primary, identifier secondary; never last-4 alone (R-15).
+
 ### 4.3 Step 2: Review (Register, Triage, Journal views)
 
 **Register (Prototype A)**
@@ -134,8 +158,9 @@ Lanes: [ Queue 40 ] [ Unassigned 4 ] [ Voided 4 ]     Filters: state ▾ entity 
 
 - Rows are **Observations grouped by settlement group**; expand to see members. Sorting is deterministic: tier, Occurred date, recipe type, lowest Observation id (ADR 0006 stable tie-break).
 - Groups of one multi-line recipe (the paycheck) sit under one **Recipe** header; each group has its own state, so a Blocked group never holds back its siblings.
+- An **Observation view** toggle (`v`) flattens to one row per Observation, which is how the reviewer checks that the strip sums and finds a leftover. **Origin** (Observed / Expected) is a filter and a badge on expanded members, not a Review state.
+- Register keys: `j/k` or arrows move, `Shift`+arrows extend, `Space` toggles selection, `Home`/`End`, `Enter` opens detail, `c` Commit (or the Commit-run dialog when many are selected), `m` Make a rule, `x` Correct (or Void on an Unassigned row), `u` Undo, `t` triage the selection, `/` search, `f` then a letter for a filter, `]` / `[` jump to the next row that needs attention (skips complete T1/T2 Suggested and Reconciled), `?` help, `Esc` clears.
 - An Observation that two recipe types both suggest shows "Also suggested: <type>" and each suggestion is its own proposal; nothing is combined (R-02, no global matcher).
-- Keys: `j/k` next/previous, `Enter` open detail, `c` Commit, `m` Make a rule, `x` Correct, `u` Undo, `t` triage selection, `/` search.
 
 **Group detail (shared by all views)**
 
@@ -149,7 +174,7 @@ Group members (slots)
   Slot            Status        Observation              Account     Amount  Occurred  Posted (evidence)  Offset (Occurred)
   Payment out #2  Matched       "Payment"                Checking A    100   day 3     day 3               0
   Payment in  #2  Missing       Expected movement (own uncommitted group)   [Find in window ▾] [Show all]
-Journal preview (this recipe's postings only; balanced)
+Journal preview (this settlement group's postings only; balanced)
   Entity  Ledger account   Debit   Credit  Party  Occurred date
   Doug    Card B (liab)     100            -      day 3
   Doug    Checking A        -       100    -      day 3
@@ -158,15 +183,48 @@ Expected / missing: 1 (see slot)                   Open questions: none         
 Verdict log: (timestamp · who · from → to)         [ Commit (disabled: slot missing) ]  [ Resolve block ▸ ]  [ Correct ]  [ Make a rule ]  [ Clear recipe ]  [ Undo ]
 ```
 
-- **Offsets and windows use Occurred date.** The Offset column is each member's Occurred date minus the group's earliest member Occurred date. **Posted date** is shown only as evidence and never drives matching or the Offset (MAP statement cutoff: Occurred date decides the period; Posted date explains in-flight items).
+- **Offsets and windows use Occurred date.** The Offset column is each member's Occurred date minus the group's anchor: its Source-document date where the recipe has one (paystub, invoice), otherwise the earliest member Occurred date (whether Source-document date is the group's date is **Pending Doug**). **Posted date** is shown only as evidence and never drives matching or the Offset (MAP statement cutoff: Occurred date decides the period; Posted date explains in-flight items).
+
+**Per-line example (fixture 2, paycheck; designer).** The deferral line is missing, so only that settlement group is Blocked.
+
+```
+Paycheck, Acme Corp · paycheck_gross_to_net · Doug     (Recipe header; 5 settlement groups)      Tier T2
+Why: matched 4 hints: party Acme Corp · amount window · account Checking A · pay-date rule    [i]
+Source-document date: day 7  [Pending Doug on this label]     Window: ±3 days (on Occurred date)     Division: Doug (default from Checking A) [i]
+Group members (slots)
+  Slot                 Status     Observation       Account      Amount  Occurred  Posted (evidence)  Offset
+  Net pay              Matched    deposit           Checking A   3,500   day 7     day 6               0
+  Tax withheld         Matched    (paystub line)    —            1,000   day 7     —                   0
+  Retirement deferral  Missing    Expected movement Brokerage C    500   day 7     —                   0
+                        ↳ own uncommitted group, Origin Expected. This settlement group is Blocked. Sibling groups are not blocked.  [Find in window ▾] [Resolutions…]
+  Employer health      Matched    (paystub line)    —              400   day 7     —                   0
+Journal preview (this settlement group's postings only; the other groups are listed beneath)
+  Division  Ledger account                    Dr        Cr        Party      Occurred
+  Doug      Checking A (asset)             3,500.00                Acme Corp  day 7
+  Doug      Tax expense (Category)         1,000.00                           day 7
+  Doug      Health insurance expense         400.00                           day 7
+  Doug      Wages (Category, Income)                  5,000.00     Acme Corp  day 7
+  Doug      Non-taxable fringe benefit comp.            400.00     Acme Corp  day 7
+  Groups: net pay, tax, employer-paid: Ready · retirement deferral: Blocked (own uncommitted group, Expected movement)
+  [v] Employer-paid group     fringe confirmed: not yet   [Confirm fringe]
+Open questions: Confirm fringe treatment   [Confirm] [Don't know yet]
+[ Commit ready groups (3) ]  [ Resolutions for deferral ]  [ Make a rule ]  [ Correct ]  [ Clear recipe ]  [ Undo ]
+```
+
+How the kernel stages the deferral line outside the paystub's committed lines is the recipe contract (U25/U28, ADR 0006); the UI only guarantees that a Blocked group never holds back a complete one.
 
 - **Group members (slots) answer PA-04**: the instant a recipe is applied to one Observation, every slot the group expects is listed as Matched, Suggested, Missing (an **Expected movement** in its own uncommitted group, never committed clearing) or Used elsewhere (link to the other group, kernel exclusivity, R-02).
-- The journal preview shows only this recipe's postings (R-02) and is the first thing visible, not a tab (W-2).
+- The journal preview shows only this settlement group's postings (R-02) and is the first thing visible, not a tab (W-2).
 - **Commit is per settlement group** and is enabled only when that group is Ready: every slot Matched, every question answered, zero residual. Otherwise the button names what is missing. A Blocked group does not stop its sibling groups from committing (MAP per-line reconciliation; ADR 0006).
 - A paycheck shows one settlement group per line (net pay, deferral, employer-paid group collapsed, R-19); each line commits on its own. If the HSA receipt is missing, only that group is Blocked (or moves to its own draft group, ADR 0006); net pay still commits.
 - Commit writes the group. For a cross-entity recipe it writes both halves, joined by `recipe_instance_id` (ADR 0004); see [4.9](#49-commit-correct-undo-and-errors).
+- **Commit (the brief's Accept)** writes the journal for the Ready settlement groups of the selection; nothing commits until this click (ADR 0006). A one-click "use suggestion and Commit" of a T1/T2 simple group records two verdicts (Suggested to Interpreted, then Interpreted to Reconciled).
+- **What stops a group's Commit** (each is a link to the fix): recipe type missing; a required field empty (Category, Division, Party for a claim); a required typed question unanswered; the group does not balance per currency per Division; the group is incomplete (Blocked, resolutions on this group); a member is Pending (ADR 0012, U41: only posted entries are eligible); a member is used in another active group; an unacknowledged Observation revision. **What does not stop it**: an open Reimbursement claim, an unmet ratio hint (R-11), a health-check "counterpart not visible", and other settlement groups of the same recipe.
+- **Make a rule (the brief's Specify)**: `m` opens a typed form ([4.8](#48-setup-drawers-accounts-names-rules-and-decisions)). A rule only pre-fills; it never commits.
+- **Correct sub-actions** (`x` then a letter): `t` change recipe type (one-line purpose definitions; mixing purposes offers **Split into two groups (one recipe each)**, R-01); `g` Category combobox with **Add category inline** (PA-03) and **Clear category** (PA-02); `r` Clear recipe (a draft returns to Unreviewed; after Commit it is a reversal, and a cross-entity `recipe_instance_id` is retired, ADR 0004); `d` change Division (preview both halves when cross-entity); `$` split editor; `p` change participants (candidates ranked by Match hints, plus "pick any Observation"); `1` / `2` one-step reimbursement.
+- **One-step "X reimburses Y" (R-07).** Buttons in both directions, named from the two Divisions, create the Reimbursement claim without otherwise changing the recipe, so Ready groups commit now and settlement arrives later. The journal preview **shows both Divisions' AR/AP halves**, joined by `recipe_instance_id` (ADR 0004): for example Household Dr expense / Cr Payable to Doug, and Doug Dr Receivable from Household / Cr the already-posted payment. If the other Division is not visible to the viewer, that half is shown as a Party with "Books not visible to you" (information, not a missing half).
 
-**Triage (Prototype B)**: the same detail panel full width, one group, with `c`, `m`, `x`, `s` (skip, stays in place), `n/p`. A progress bar shows position in the selected set. Skipping never changes state.
+**Triage (Prototype B)**: the same detail panel full width, one group or Unassigned row at a time, with `c`, `m`, `x`, `s` (skip, stays in place), `n/p` or `]/[`. A progress bar shows position in the selected set. Skipping never changes state.
 
 **Recipe picker, clear, add category (PA-02, PA-03, R-01, R-03, R-08)**
 
@@ -175,7 +233,8 @@ Choose recipe type for: deposit, Checking A, 1,500, day 21           [Clear reci
   ● Household contributions  non-taxable income, one leaf per party; one debit/credit pair per deposit in Household's books   ⓘ
   ○ Reimbursement            settles a Reimbursement claim (open claims in Household: 1 · matches amount? no)  ⓘ
   ○ Contra-expense           refund, rebate or statement credit, credit to the original expense category       ⓘ
-  ○ Owner contributions      owner equity in a business Division (not offered: Checking A is in Doug)
+  ○ Owner contributions      owner equity in a business Division (disabled with reason: the destination is Household)
+  Related in Doug (read-only link, shown only if you have access to Doug; v1): contributor-side recipe, if one exists
   Suggested order explains itself: "hint: deposit into a Household account from a party" — nothing preselected when two types both match.
 Category (Household): [ Dining ▾ ]  [Clear category]
   type to filter · tree grouped by parent · [ + Add "Streaming" under  Subscriptions ▾ ]   (adds to Household's list; similar name "Streaming services" exists ⚠)
@@ -183,7 +242,7 @@ Category (Household): [ Dining ▾ ]  [Clear category]
 
 - **Clear recipe** returns the Observation to Unreviewed and drops its draft group (draft only). **Clear category** empties the category and the group stays Interpreted and uncommittable until set. On a Reconciled group both are a **Correct** (reversal plus replacement) with the diff shown, never an in-place clear.
 - **Add category inline** needs a parent (only leaves take postings, ADR 0008: if the chosen parent already has postings the UI offers a sibling instead), adds to the group's own Division's list only (categories are per entity), checks a normalized-name collision, and selects the new category immediately.
-- Pickers list one-line definitions from Recipe types and Categories. If a correction would mix purposes, the UI offers **Split into two groups (one recipe each)** (R-01). **Household contributions** and **Owner contributions** are never offered together: eligibility is by the account's Division kind, and each shows its glossary definition (R-08, R-10, R-12, P-3). The Household group shows only Household's pair, as the glossary defines it; the UI does not forbid the contributor's own single-entity recipe in the contributor's books (for example a transfer-out recipe), and the **Related recipes** strip links it when it exists.
+- Pickers list one-line definitions from Recipe types and Categories. If a correction would mix purposes, the UI offers **Split into two groups (one recipe each)** (R-01). **Household contributions** and **Owner contributions** are never offered together: eligibility is by the account's Division kind, and each shows its glossary definition (R-08, R-10, R-12, P-3). The Household group shows only Household's pair, as the glossary defines it. The UI does not say the contributor has no books-side of their own: when the viewer has access to the contributor's Division, a read-only **Related in <Division>** link shows that Division's own single-entity recipe for the source outflow, if one exists. In v1 it is a link only, never a missing counterpart and never a Blocked reason; the contributor-side recipe flow is post-v1.
 
 ### 4.4 Step 3: Open items
 
@@ -194,14 +253,27 @@ Open reimbursement claims                                                     Ne
   Claim  Direction             Opened  Amount  Paid  Open  Age  Linked purchases  Blocks commit?
   #1     Doug → Household      day 2   100     60    40    26d  2                 no
   #2     Household → Doug      day 5    40      0    40    23d  1                 no
-  [ Allocate a payment ▸ ]  Payment 60 (any Household account)  →  #1: [60]  #2: [0]   Residual 0 ✓   [Commit allocation]
+  [ Apply a payment ▸ ]  (the term "allocation" is retired)
 Expected movements (in their own uncommitted groups)
   HSA receipt for paycheck line, day 7 · Expected · [Create account] [Request statement] [Change recipe]
 ```
 
 - Claims are Reimbursement claims linked to specific purchases; partial settlement is allowed and shown as Paid/Open (ADR 0001). **Write-off** opens a form where the user chooses the treatment (gift, capital contribution, and so on) and Commits it as a new event, not a rewrite (R-09, ADR 0001). The validator rejects over-settlement, forgiving a settled claim, settling a voided claim; the UI shows the rejection reason.
-- **Allocate a payment** lists candidate deposits across **all accounts of the owed Division** (R-05), ranked by amount, date and party fit, deterministic. The user ticks the deposit and splits it across claims with a live residual; nothing is preselected.
-- **Net settlement preview (display only).** For a Division pair the panel shows what an offset *would* post on **both** Divisions' books, so the reviewer can see both halves. Example with claims #1 (Doug owes Household, open 40 after a payment of 60) and #2 (Household owes Doug, 40): offset 40.
+- **Apply a payment** lists candidate deposits across **all accounts of the owed Division** (R-05), ranked by party, amount, window and date fit, deterministic; nothing is preselected. The user confirms the deposit and splits it across claims with a live residual (fixture 3):
+
+```
+Apply 60.00 (Doug → Household, occurred day 18)
+  Claim #1 Doug owes Household, open 100.00     apply [ 60.00 ]    residual 40.00
+  Claim #2 Household owes Doug, open  40.00     (opposite direction; not eligible for this payment)
+  Payment 60.00 − applied 60.00 = 0.00  OK
+  Journal preview — both Divisions' halves (same rule as R-07), joined by recipe_instance_id (ADR 0004):
+    Household:  Dr Household's account 60.00   Cr Receivable from Doug (claim #1) 60.00
+    Doug:       Dr Payable to Household (claim #1) 60.00   Cr Doug's paying account 60.00
+                                                                              [Cancel]  [Commit]
+```
+
+  Amounts are exact decimal text parsed to minor units; `Alt+R` fills the claim's remaining open amount. Commit is blocked if the applied total differs from the payment (a remainder goes to another recipe, never an unlabelled plug), if an amount exceeds the claim's open amount, or if the claim is voided or already settled (ADR 0001).
+- **Net settlement preview (brief R-06, display only, not v1).** For a Division pair the panel shows what an offset *would* post on **both** Divisions' books, so the reviewer can see both halves. (This is the Architect's both-halves item; the v1 reimbursement previews above are R-07 and Apply a payment.) Example with claims #1 (Doug owes Household, open 40 after a payment of 60) and #2 (Household owes Doug, 40): offset 40.
 
 ```
 Net settlement preview — NOT committed, not v1 (default; Pending Doug)       halves joined by recipe_instance_id (ADR 0004)
@@ -212,6 +284,7 @@ Net settlement preview — NOT committed, not v1 (default; Pending Doug)       h
 
   Both halves are AR/AP lines against known claims, so neither is a missing counterpart (ADR 0006). Committing an offset still needs the ADR 0001 amendment described in [section 8](#8-recommended-defaults-for-the-10-open-questions), question 7; until then the preview is the whole feature.
 - Blocked and Expected items from Review also list here so one screen answers "what is still open".
+- Keys: `g o` opens Open items; `j/k` move claims; `Enter` expands linked purchases. **Write-off** is never Income, never Contra-expense, never called a refund.
 
 ### 4.5 Blocked resolution (R-13)
 
@@ -222,10 +295,12 @@ Blocked group: Transfer out of Checking A, 2,000, Occurred day 10 → Brokerage 
  (a) Request the statement or feed for Brokerage C     creates a to-do and an import slot; stays Interpreted       [preview diff: none]
  (b) Create Brokerage C from statement data            opening balance + import statement lines; joins the recipe   [diff: adds inflow leg]
  (c) [ Book as expense (Black-box destination) ]   no account created      [diff: Dr Investment contribution / Cr Checking A]
-Journal preview per choice shown side by side. A pass-through wallet (money in and out almost at once) can be marked "skip, not tracked" in (b)/(c), which creates no expected counterpart.
+Match hints tried: amount equal, opposite sign, account Brokerage C, window ±3 days on Occurred date: none. Journal preview per choice shown side by side. A pass-through wallet (money in and out almost at once) can be marked "skip, not tracked" in (b)/(c), which creates no expected counterpart.
 ```
 
 Blocked is a **sub-state of Interpreted** (ADR 0006), not a new Review state. The (c) button never uses the word contra-expense, which is reserved for refunds, rebates and statement credits. A future Reimbursement claim settlement does not block. Resolution (c) books the money as a Black-box destination (expense-like, such as an investment contribution) and creates no account; it never changes an existing account's Tracking mode, which stays with the deferred mode-switch wizard (ADR 0005).
+
+Details (designer): keys `1` `2` `3` pick a resolution, `Enter` applies, `Esc` goes back. (c) is disabled when Brokerage C already exists as Transparent, with the reason "Switching Tracking mode needs the mode-switch wizard (deferred, ADR 0005)". (a) leaves the group Blocked on purpose; (b) or (c) can complete it. If a later import finds the missing leg the UI says "Found: Brokerage C +2,000.00, Occurred day 11. Join this group?" as a suggestion the user confirms.
 
 ### 4.6 Split editor (R-21)
 
@@ -240,6 +315,8 @@ Card B charge, 150, day 12 · Household (default from Card B)
 
 v1 is a manual editor with an exact remainder check. Ranking candidate orders from an external order export needs a feed adapter and is not in v1.
 
+Keys (designer): `Tab` between cells, `Enter` adds a line, `Alt+Delete` removes one, `Alt+R` puts the remainder into the focused line, `Ctrl+Enter` confirms. Two selected Observations may sum to one order. Blocks Commit: remainder not exactly 0, a line with no leaf Category, a Division with no ledger accounts.
+
 ### 4.7 Step 4: Balance check (W-8, C-6)
 
 ```
@@ -251,6 +328,8 @@ Unexplained: 0 accounts.   Voided rows in this window (candidates for a mismatch
 ```
 
 The occurred date decides the period; in-flight items are the only allowed gap (MAP statement cutoff). Unrealized change is never a Posting and there is no gain/loss button; recording market value means adding a Valuation snapshot (ADR 0005). Accounts known only from statements appear here.
+
+Keys (designer): `j/k` move accounts, `Enter` expands In-flight items, `g v` opens Voided candidates (Restore stays disabled until U42, and the control says so). Next names Close once every difference is explained or explicitly listed as unexplained.
 
 ### 4.8 Setup drawers: Accounts, Names, Rules and decisions
 
@@ -269,6 +348,7 @@ Rule #4  scope: account pair (Checking A ↔ Card B)   when: opposite amounts wi
 - **Scope** is chosen when the rule is made, narrowest first: this account, this account pair, this recipe type, global. The default is the narrowest scope that explains the verdict; widening is one chip and re-runs the impact preview.
 - Disable, edit and delete are all rule changes and go through the same impact preview. Every rule change is logged with who, when and which verdict it came from.
 - A rule only changes what is **proposed**. It never commits.
+- Typed forms (A-07, P-6) all offer explicit options and **Don't know yet**, which leaves the group open and does not block its siblings: same account? (R-15); Division default for this account (R-22); type for this pattern; ratio ok? (hint only, R-11); expected counterpart? (leads to [4.5](#45-blocked-resolution-r-13)); loan tracked or not (R-20); confirm fringe (R-19); reimbursement direction (R-07). Impact preview wording: "changes N, M already Reconciled (they keep their Commit and get Rule changed)"; under about 25 groups (or at most 3 distinct effects) list them inline, above that open a batch view grouped by (recipe type, Division, effect) with "Commit replacement for this group" and a summary.
 
 ### 4.9 Commit, Correct, Undo and errors
 
@@ -277,6 +357,27 @@ Rule #4  scope: account pair (Checking A ↔ Card B)   when: opposite amounts wi
 - **Correct** (including "fix a label") shows the journal preview as two columns, **Committed** (struck through) and **Replacement**, with "dated to the Observation's Occurred date, recorded-at = now". The reversal pair is hidden from the register as **Superseded** and visible with the audit toggle in the Journal view. A change that only reclassifies one category is one screen and one confirm; a change that alters an amount, account or date inside a reconciled period is rejected by the validator with the reason shown (MAP review answers).
 - **Cross-entity Commit** writes one half per entity database. Progress shows "Doug half written, Household half pending". A failure leaves the group Interpreted with a **Retry** that reuses the same `recipe_instance_id`, and the retry is a no-op for the half already written (ADR 0004). **Counterpart not visible** is information, not an error.
 - **Typed validator rejections** are shown as one line naming the rule (residual not zero, line already used in another active group with a link, settlement above open claim, correction would change a reconciled month-end balance) and never as a partial state; nothing is written on a rejection.
+- **Commit** is enabled per settlement group; the **Commit run** dialog lists eligible groups by recipe type and Division, totals, and excluded rows with reasons (Blocked group, Needs answer, stale revision, not T1/T2 simple). A complete group of a paycheck whose sibling is Blocked is eligible on its own if the reviewer selected it.
+- **Retry** on a failed cross-entity Commit reuses the same `recipe_instance_id`: an identical payload is a no-op and a different payload is an `IdempotencyConflict` (ADR 0004). A missing half older than 7 days is Orphaned, with an offer to reverse.
+- **StaleRevision** (expected revision, AT-032): "Data changed since you opened this. Nothing was written." The user re-checks; there is never a silent Commit.
+- **Void** is reason plus confirm and writes a tombstone; Restore is U42 and shown disabled with that reason. Shipping Void without Restore is the default; **Pending Doug** whether U42 is pulled earlier.
+- **Pending** Observations (ADR 0012, U41) are visible and cannot be in a Commit group; the UI says so.
+
+### 4.10 Step 5: Close (designer input)
+
+```
+Close November 2026
+  Observations 54 = Unassigned 0 · Suggested 0 · Interpreted 2 (notes on 2 paycheck tax lines) · Reconciled 50 · Voided 2   ✓ sum
+  Unassigned 0 ✓    Balance check: 0 unexplained ✓    Open claims: 2 (do not block)    Expected movements: 0
+  Owner contributions self-check: no funding moved from Household into a business Division this month  (R-12)
+  Open items with notes:  Tax withheld, paycheck day 7 — "paystub line, waiting on statement"  (a note, not a state)
+  [ Finish month ]     disabled while Unassigned > 0 or any Balance check difference is neither explained nor listed as unexplained
+```
+
+- Close is a checklist over state already computed elsewhere; **Finish writes no journal of its own**.
+- Open (Interpreted) groups do not disable Finish; they are listed with a free-text note, never an enum or an end state (MAP: month 1 may finish with paycheck tax and benefit lines open).
+- The Owner contributions self-check reports found or none found and links to the groups when found (R-12). Owner contributions and Household contributions are never offered for the wrong Division.
+- `g c` jumps here; **Next** names Close only when Unassigned is 0 and the Balance check has nothing unaddressed.
 
 ## 5. States as the user sees them
 
@@ -343,6 +444,9 @@ Mapping of the brief's case states: Open = Unreviewed; Specified = Interpreted (
 | Rule change touches many Reconciled groups | Batch view ([section 8](#8-recommended-defaults-for-the-10-open-questions), Q5) |
 | Validator rejection | Typed one-line reason, nothing written, group state unchanged |
 | Cross-entity half fails | Group stays Interpreted with Retry; health check shows Missing half; 7 days later Orphaned with offered reversal |
+| Contributor outflow for a Household deposit | A read-only **Related in <Division>** link shows only when the viewer has access to the contributor's Division; empty or absent is never a missing counterpart and never Blocks the Household group (v1) |
+| StaleRevision or an Observation revision | Banner and diff; Commit disabled until the user re-checks; nothing written |
+| Pending member in a group | Commit disabled for that group: "Pending: wait for the post, or leave open" |
 | Viewer lacks access to the other Division | Other side shown as a Party with an "Books not visible to you" info chip; not a missing half (Q6) |
 | Everything Reconciled and balanced | Close shows the checklist green, the counts, and a note for each open item |
 
@@ -355,15 +459,15 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | ID | Screen | Behavior | Scope |
 |---|---|---|---|
 | R-01 | Picker, Detail | One recipe type per group; one-line purpose definition per type; a mixing correction offers **Split into two groups (one recipe each)** | v1 |
-| R-02 | Detail | Journal preview scoped to this recipe's own postings; **Related recipes** strip (type, title, state, amount, link); candidates already in another active group are disabled with a link | v1 |
+| R-02 | Detail | Journal preview scoped to this settlement group's own postings; **Related recipes** strip (type, title, state, amount, link); candidates already in another active group are disabled with a link | v1 |
 | R-03 | Setup (Names) | Recipe types and Categories lists feed every label; rename with impact preview; lint view of off-list labels. Screens are not called "registry" (glossary) | v1 |
 | R-04 | Detail (`card_payoff`) | Out-legs and in-legs as slots, several payments in one group, compare to statement balance (equal, partial, over); no reimbursement slot exists in this type | v1; the statement comparison appears only when a statement balance is known |
 | R-05 | Open, Detail (`reimbursement`) | Candidate deposits across all accounts of the owed Division, ranked by (payer party, payee Division, amount, window), deterministic; partial and N-to-1 allowed; user confirms | v1 |
-| R-06 | Open | Open reimbursement claims panel (direction, from → to, opened, amount, age, linked purchases, "blocks commit? no"); lump **Allocate a payment** with live residual. Net settlement preview shows **both Divisions' AR/AP halves**, display only | Allocation and panel v1. Net settlement commit **not v1** (default; **Pending Doug**): ADR 0001 settles claims only by linked reimbursement or Write-off, so an offset needs an amendment |
-| R-07 | Detail | One-step "X reimburses Y" buttons in both directions, named from the group's Divisions, create the claim halves without changing the recipe so it commits now | v1 |
+| R-06 | Open | Open reimbursement claims panel (direction, from → to, opened, amount, age, linked purchases, "blocks commit? no"); lump **Apply a payment** with live residual (the term "allocation" is retired). Net settlement preview shows **both Divisions' AR/AP halves**, display only | Allocation and panel v1. Net settlement commit **not v1** (default; **Pending Doug**): ADR 0001 settles claims only by linked reimbursement or Write-off, so an offset needs an amendment |
+| R-07 | Detail | One-step "X reimburses Y" buttons in both directions, named from the group's Divisions, create the claim halves without changing the recipe so it commits now. The journal preview shows **both Divisions' AR/AP halves** (joined by `recipe_instance_id`), as does Apply a payment. Net settlement is R-06, not R-07 | v1 |
 | R-08 | Picker | Classification chosen explicitly with definitions inline; a deposit matching more than one type shows all, none preselected, with the "Why" line | v1 |
 | R-09 | Open, Setup (Rules) | **Write-off** form (user picks treatment) commits as a new event; recurring patterns have Active/Ended with an end note; Ended patterns stop proposing and stop the "pattern missing" hint | v1 |
-| R-10 | Picker, Detail (`household_contribution`) | Fixed two-row preview Dr receiving account / Cr Household contributions — <party> (one pair per deposit, glossary verbatim); the contributor's own single-entity recipe is not excluded and shows only as a Related recipes link; category tree parent "Household contributions" (non-taxable) with one leaf per party; chip "reports together with paycheck deposits and top-ups" | v1 |
+| R-10 | Picker, Detail (`household_contribution`) | Fixed two-row preview Dr receiving account / Cr Household contributions — <party> (one pair per deposit, glossary verbatim); the contributor's own single-entity recipe is not excluded: v1 shows only a **read-only Related in <Division> link, only when the viewer has access to the contributor's Division**; the contributor-side recipe flow is **post-v1**; category tree parent "Household contributions" (non-taxable) with one leaf per party; chip "reports together with paycheck deposits and top-ups" | v1 |
 | R-11 | Detail | Ratio line (Household contributions — <party> leaves) as a hint only ("found at different ratio"), checkbox **Different ratio, intended**; other side shown as a Party when not visible, not as a missing half | v1 |
 | R-12 | Picker, Close | Transfer into a business Division asks "Owner contributions (equity) or loan, reimbursement, other?" and shows the consequence; Close has the monthly "Did any funding move from Household into a business Division?" check (found / none found) | v1 |
 | R-13 | Blocked | **Only the settlement group missing its counterpart is Blocked** (sub-state of Interpreted); sibling groups still commit. Three resolutions with consequences and a journal-preview diff each, (c) labeled "Book as expense (Black-box destination)" with no contra-expense wording; future claim settlement never blocks; pass-through wallets skipped, no expected counterpart | v1; (b) depends on R-14 |
@@ -397,7 +501,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | A-11 | Strip, Review | Unassigned lane |
 | A-12 | Balance | Per-account opening + activity = closing with explained residual |
 | A-13 | Frame | Decisions & glossary drawer; info chip on every term |
-| A-14 | Open | Allocation tool with live residual |
+| A-14 | Open | **Apply a payment** tool with live residual (the brief's "allocation" wording is retired in the glossary) |
 
 ### 7.3 W and P items (brief sections 2 and 5)
 
@@ -405,7 +509,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 |---|---|---|
 | W-1 | Register, Detail | Group title, type, Division, tier, member Observations, Why line, open questions, missing slots |
 | W-2 | Detail | Balanced journal preview before every Commit |
-| W-3 | Detail | **Commit** (the brief's Accept), **Correct**, **Make a rule** (the brief's Specify), plus the two one-click reimbursement buttons (R-07) |
+| W-3 | Detail | **Commit** (the brief's Accept), **Correct**, **Make a rule** (the brief's Specify), plus the two one-click reimbursement buttons (R-07); Commit is enabled per settlement group |
 | W-4 | Strip | Computed counts that sum; as-of stamp |
 | W-5 | Detail, Setup | **Rule changed** flag with before/after; the Commit stands until the user re-Commits |
 | W-6 | Register, Triage | Next/previous, filter by state and flag, tier ordering, keyboard |
@@ -429,7 +533,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | 4 | Bulk accept stays suggestion-only | The user **selects** (filter then "Select all N matching"), the app shows a summary (count by recipe type and Division, total amount, flags excluded) and the user clicks **Commit N**. Only T1 or T2, no open question, no flag, and a simple recipe type are selectable. Each group gets its own verdict log entry. Nothing commits without that click |
 | 5 | Reopening after a rule change | Show the **Rule changed** flag per group; under about 25 groups list them inline with before/after. Above that, or more than 3 distinct effects, use a **batch view** grouped by (recipe type, Division, effect) with one representative diff per group and "Re-Commit group" with a summary. Committed groups stay Reconciled and unchanged until the user acts |
 | 6 | Viewer-relative visibility | Render a Division the viewer cannot open as a **Party** with an "Books not visible to you" info chip. It never counts as Missing half (ADR 0004: counterpart not visible is information). Ratio hints say "other side not visible", not "not found". Month 1 is one user with one grant, so v1 builds the rendering rule and tests it on a fixture; the multi-user UI stays deferred (MAP) |
-| 7 | Net settlement and clearing | **Not v1 by default; build scope Pending Doug.** The preview already shows both Divisions' AR/AP halves (display only). Represent it later as a two-half offset recipe that posts Dr payable / Cr receivable to the counterpart on each Division's books against two known claims (a complete group, zero residual, no clearing account, no missing counterpart). That conflicts with ADR 0001 as written, so it needs an ADR amendment first. Until then the net owed is display-only |
+| 7 | Net settlement and clearing (brief R-06) | **Not v1 by default; build scope Pending Doug.** The preview already shows both Divisions' AR/AP halves (display only). Represent it later as a two-half offset recipe that posts Dr payable / Cr receivable to the counterpart on each Division's books against two known claims (a complete group, zero residual, no clearing account, no missing counterpart). That conflicts with ADR 0001 as written, so it needs an ADR amendment first. Until then the net owed is display-only |
 | 8 | Decision log home | **Project decisions** (GLOSSARY, ADRs, MAP) stay in the repo and the app ships a read-only index built from them. **Review answers** (alias confirmed, different ratio intended) are stored in the app as rule or decision rows. Minimum record for a settled term: term, definition, status (settled / proposed), decided by, decision date, source link, supersedes. The app never edits repo files; "Change the decision" writes a draft decision record file for the user to commit |
 | 9 | What a correction commit looks like for "fix a label" | One screen: the group preview with the **Committed** postings struck through and the **Replacement**, "dated to the Observation's Occurred date, recorded-at = now", one confirm. The reversal pair is **Superseded** (hidden) and visible with the audit toggle. A display rename of a Category is a Names action with no Commit at all (confirm with the Architect that a ledger account name is not part of immutable history) |
 | 10 | Telemetry for November | Local only, no network, **counts and timings, no row content**: per verdict (group id, verdict, from → to, timestamp, active seconds capped by idle), reversals (Undo after Commit and Correct), bulk run sizes, free-text field counts (S-3), rule hit and accepted-as-proposed counts (S-6). Exported as aggregate counts only to the private data directory, never the repo (privacy guards) |
@@ -439,6 +543,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 - **U22/U23 feed seam**: ADR 0012 identity is feed id, external id and account. Statement-only accounts in the November test need an adapter (Monarch CSV alone is the only planned adapter); the UI treats any feed identically.
 - **U25/U30 recipe contract**: recipe types must declare slots (expected roles), Match hints, window and definition text so the picker, slots and Why line are generated, not hand-written.
 - **U26 settlement exclusivity**: the "Used in" disabled state reads the kernel rule.
+- **U25/U28 paystub staging**: how a Blocked deferral group's lines are staged relative to the paystub's committed lines is the recipe contract; the UI relies only on per-settlement-group Commit.
 - **U32**: Balance check needs occurred-date reconciliation and in-flight explanation in both directions.
 - **U34 read model**: Register, Triage and Journal views, derived flags, the strip sums, and the "as of" stamp come from one read model.
 - **U35**: Correct, Void, regroup and Clear are commands the UI calls; Undo after Commit is a Correct.
@@ -477,7 +582,7 @@ Run the whole month on the synthetic fixtures before any real data, as a script 
 |---|---|---|
 | 1 Card payoff, two payments, one case | Detail slots, `card_payoff`, statement comparison | One group, two payments, "equal" shown, no reimbursement leg |
 | 2 Paycheck with employer-paid benefits | Per-line groups, employer-paid group, fringe stamp; pay date day 7 as Source-document date (Pending Doug), Checking A Posted date day 6 shown as evidence only | Net pay matches bank row; employer-paid lines stay out of net pay; month may finish with tax lines open |
-| 3 Lump reimbursement across Divisions | Open items, Allocate (60 to claim 1), residual 40, display-only net owed | Residual shown live; both claims remain open; no clearing posted |
+| 3 Lump reimbursement across Divisions | Open items, Apply a payment (60 to claim 1), residual 40, both Divisions' halves previewed, display-only net owed | Residual shown live; both claims remain open; no clearing posted |
 | 4 Household contributions | Picker, fixed two-row preview, ratio hint, "Different ratio, intended" | One pair per deposit; hint never blocks |
 | 5 Blocked transfer | Blocked, three resolutions, preview diffs | Each resolution yields the expected diff; Blocked clears only through one |
 | 6 Split charge | Split editor, entity default beats a "personal" guess | Remainder 0; no claim prompt |
@@ -504,11 +609,25 @@ Run the whole month on the synthetic fixtures before any real data, as a script 
 | C-7 idempotence | Re-import the same files; re-run the export | New 0; same exception list |
 | E-3 UX defect list | In-app "Note a UX problem" free-text counted under notes | Written up in the brief's style |
 
+### 11.3 Keyboard walkthrough of the November test (designer input)
+
+For a fresh reviewer using only on-screen definitions. Rehearse on the synthetic month first (11.1).
+
+1. **Import** (`g i`). Choose the feed. Read the result line (new / unchanged / revised / skipped voids). Answer the fixture-8 collision form once. Land on Review. Spot-check that the strip sums and that no toast carries row content.
+2. **Review, Register** (`g w`). Filter T1 plus simple types, "Select all matching", read the Commit-run summary, **Commit N**. Then `]` through flagged rows. Paycheck (fixture 2): confirm fringe, Commit the Ready groups, use resolutions only on the Blocked deferral group; sibling groups must stay committable. Card payoff (fixture 1): two payments, "equal" to the statement, no reimbursement leg, no Acme Corp on that recipe. Retirement (fixture 7): contribution, conversion and dividends are three recipes, no cross-display.
+3. **Triage** (`t`) through Blocked, Needs answer and Unassigned; `s` skip changes nothing. Household contributions (fixture 4): the picker uses the PR #86 terms, a two-row Household preview, the ratio hint does not block, "Different ratio, intended"; the Related in <Division> link is read-only. Split (fixture 6): the default Household wins, no claim prompt, remainder 0. Leftover (fixture 9): Unassigned lane, new recipe from the row; later mark Ended.
+4. **Open items** (`g o`). Apply 60.00 to claim 1 (fixture 3): residual 40, both Divisions' halves shown, no clearing posted. Blocked transfer (fixture 5): three resolutions with `1` `2` `3`, (c) carries no contra-expense wording; pick one and check the preview diff.
+5. **Balance check** (`g b`). Per account, Occurred-date activity, In-flight items explain gaps, the Valuation snapshot residual is display-only, voided candidates listed (`g v`).
+6. **Close** (`g c`). Finish stays disabled while Unassigned is above 0. Open paycheck lines, if any, are listed with notes. Vocabulary spot check (S-4): Household contributions, Owner contributions, Reimbursement claim, Contra-expense, card payoff each match their info-chip definition.
+7. **Re-import** the same files (C-7): new 0. Telemetry (Q10) stays local aggregates.
+
+Keyboard-only pass (S-5 baseline): complete steps 2 to 6 without a mouse using the `g` jumps, `j/k`, `c`, `m`, `t`, `?`; record a verdict reversal if one happens.
+
 ## 12. First build slice
 
 1. U34 read model with the strip sums, flags and as-of stamp.
 2. Detail panel with slots, journal preview and Commit (U07 plus U08 acceptance: clear recipe, clear category, inline add category, sibling gaps).
 3. Register view with Unassigned lane, tiers and Commit run; frame with the spine (U43 answer N3).
-4. Open items (claims, allocation, Blocked, Expected movement) and the Balance check.
+4. Open items (claims, Apply a payment, Blocked, Expected movement) and the Balance check.
 5. Rules and Names with impact preview; Triage and Journal views over the same panel (U44 map).
 6. Test export and local telemetry; synthetic month rehearsal.
