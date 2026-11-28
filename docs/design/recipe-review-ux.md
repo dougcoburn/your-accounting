@@ -2,7 +2,7 @@
 
 Status: Proposal (PM), 2026-11-28. Nothing here changes a settled decision; where the input brief meets one, [section 3](#3-where-the-brief-meets-settled-decisions) says which way it is reconciled.
 Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0012, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
-Revision 3 (Architect review and designer input applied): items marked **Pending Doug** are open slots, not decisions.
+Revision 4 (Architect review, designer input and Doug's group-date answer applied). Decided: the settlement group header label is **Source-document date**, and the event date is the Source-document date if present, else the Occurred date (Doug, 2026-11-28). Items still marked **Pending Doug** (net-settlement build scope, Void without Restore) are open slots, not decisions. Anything labeled **PM interpretation** is not Doug's wording.
 **Designer input: Frontend Engineer (acting as designer)** — palette and shortcut keys, per-settlement-group Commit, both-halves AR/AP previews, the Close step (4.10), accessibility and density notes, the import and edge-state tables, and the keyboard walkthrough of the November test are the designer's, folded into the matching sections. Where the two drafts differed, the PM's decisions stand and the difference is stated in [section 3](#3-where-the-brief-meets-settled-decisions). Wireframes are text sketches of behavior, not a visual design.
 All examples are synthetic (Checking A, Card B, Brokerage C, Acme Corp, relative days).
 
@@ -83,10 +83,10 @@ Designer notes per view: the Register is a dense `role="grid"` with multi-select
 | Brief section 9 lists "Registry" and "Division" | Glossary: Division is the user-facing synonym of Accounting entity | UI shows **Division** with an info chip that opens the **Accounting entity** definition |
 | Net settlement vs reimbursement previews | Brief R-06 is net settlement (not v1); brief R-07 is the one-step "X reimburses Y" action (v1) | **Both-halves AR/AP previews** (both Divisions' postings, joined by `recipe_instance_id`) apply to the R-07 reimbursement preview and to Apply a payment in v1, and to the R-06 net settlement preview, which is display-only and not v1 ([4.4](#44-step-3-open-items)). The Architect's both-halves item is net settlement (R-06); R-07 is only the reimbursement preview |
 | "Allocate a payment", "Commit allocation" | Glossary: **Allocation** is retired (_Avoid_: allocation; say posting) | The UI says **Apply a payment** (designer input); the brief's R-06 and A-14 "allocation" wording is not used |
-| Sort key and Offset anchor | MAP: Occurred date decides the period; Posted date is evidence | Register sort uses **Occurred date** (the designer draft sorted by source-document date). Offset anchor is the group's **Source-document date** where the recipe has one (paystub, invoice) and otherwise the earliest member Occurred date; every Offset is an Occurred-date difference. Whether Source-document date is the group's date remains **Pending Doug** |
+| Sort key and Offset anchor | MAP: Occurred date decides the period; Posted date is evidence | Register sort uses **Occurred date** (the designer draft sorted by source-document date). **Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the group's event date is its Source-document date if present, else its Occurred date; offsets are measured against Occurred date. **PM interpretation, not Doug's words:** for a multi-member group with no source document, the event date is the earliest member's Occurred date (Doug's rule says only "Occurred date"); the fallback is kept for buildability and can be replaced by a different member rule without changing any other screen |
 | Flags vs sub-states (designer draft) | ADR 0006 states; Architect item 3 | The designer draft listed Blocked and Needs answer as derived flags and withdrew "Ready". This document keeps them as **sub-states of Interpreted** (Draft, Needs answer, Blocked, Ready), per settlement group, so counts sum; Rule changed and the health-check items stay flags |
 | R-10 "no contributing-entity side" | Glossary **Household contributions**: one debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe | The Household group shows exactly that pair, using the glossary term and leaf name (Household contributions — <party>) verbatim. The UI does **not** lock the absence of a contributor side: the contributor's own single-entity recipe, in the contributor's books, is allowed and appears only as a read-only **Related recipes** link, shown only when the viewer has access to the contributor's Division; the contributor-side recipe flow is post-v1. Owner contributions (owner equity in a business Division) are a different term and never offered for a Household deposit |
-| R-16 source-document date as the date of the group | MAP: Occurred date decides the period; Posted date is evidence only | Matching, window, Offset and period use **Occurred date**; Posted date is evidence only. The header shows a **Source-document date** field; whether it is the group's date is **Pending Doug** |
+| R-16 source-document date as the date of the group | MAP: Occurred date decides the period; Posted date is evidence only | Matching, window, Offset and period use **Occurred date**; Posted date is evidence only. The header shows a **Source-document date** field (label decided, Doug, 2026-11-28); the group's event date is the Source-document date if present, else the Occurred date |
 | W-4 Open/Blocked as states | ADR 0006: unreviewed, interpreted (draft), reconciled | Sub-states of Interpreted (Draft, Needs answer, Blocked, Ready); Blocked belongs to the single settlement group missing its counterpart ([section 5](#5-states-as-the-user-sees-them)) |
 | Nov test imports "November statements for all accounts" | MAP out of scope: statement extractor as a feed; month 1 uses manual offline extraction for accounts Monarch lacks | UI needs only a feed-adapter seam (ADR 0012 identity: feed id, external id, account). Which adapter feeds statement-only accounts is a dependency, not a UX call |
 
@@ -168,7 +168,7 @@ Lanes: [ Queue 40 ] [ Unassigned 4 ] [ Voided 4 ]     Filters: state ▾ entity 
 Recipe: Card payoff · card_payoff · Doug      2 settlement groups: G1 Interpreted · Ready    G2 Interpreted · Blocked
 Group G2 (100)                                  Review state: Interpreted · Blocked   Tier T3   [Related recipes: 1]
 Why: matched 2 hints: amount equal and opposite · Checking A → Card B (rule #4); inflow on Card B not found in window   ⓘ
-Source-document date: day 3  [Pending Doug: whether a group's date is the source-document date]    Window: ±3 days (Occurred date)
+Source-document date: — (none)   Event date: day 3 (Occurred date; no source document)    Window: ±3 days (Occurred date)
 Entity: Doug (default from Checking A) ⓘ
 Group members (slots)
   Slot            Status        Observation              Account     Amount  Occurred  Posted (evidence)  Offset (Occurred)
@@ -183,14 +183,14 @@ Expected / missing: 1 (see slot)                   Open questions: none         
 Verdict log: (timestamp · who · from → to)         [ Commit (disabled: slot missing) ]  [ Resolve block ▸ ]  [ Correct ]  [ Make a rule ]  [ Clear recipe ]  [ Undo ]
 ```
 
-- **Offsets and windows use Occurred date.** The Offset column is each member's Occurred date minus the group's anchor: its Source-document date where the recipe has one (paystub, invoice), otherwise the earliest member Occurred date (whether Source-document date is the group's date is **Pending Doug**). **Posted date** is shown only as evidence and never drives matching or the Offset (MAP statement cutoff: Occurred date decides the period; Posted date explains in-flight items).
+- **Offsets and windows use Occurred date.** The Offset column is each member's Occurred date minus the group's **event date**, which is its Source-document date if present, else its Occurred date (Doug, 2026-11-28). **PM interpretation, not Doug's words:** for a multi-member group with no source document the event date is the earliest member's Occurred date. **Posted date** is shown only as evidence and never drives matching or the Offset (MAP statement cutoff: Occurred date decides the period; Posted date explains in-flight items).
 
 **Per-line example (fixture 2, paycheck; designer).** The deferral line is missing, so only that settlement group is Blocked.
 
 ```
 Paycheck, Acme Corp · paycheck_gross_to_net · Doug     (Recipe header; 5 settlement groups)      Tier T2
 Why: matched 4 hints: party Acme Corp · amount window · account Checking A · pay-date rule    [i]
-Source-document date: day 7  [Pending Doug on this label]     Window: ±3 days (on Occurred date)     Division: Doug (default from Checking A) [i]
+Source-document date: day 7 (event date; decided, Doug, 2026-11-28)     Window: ±3 days (on Occurred date)     Division: Doug (default from Checking A) [i]
 Group members (slots)
   Slot                 Status     Observation       Account      Amount  Occurred  Posted (evidence)  Offset
   Net pay              Matched    deposit           Checking A   3,500   day 7     day 6               0
@@ -473,7 +473,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | R-13 | Blocked | **Only the settlement group missing its counterpart is Blocked** (sub-state of Interpreted); sibling groups still commit. Three resolutions with consequences and a journal-preview diff each, (c) labeled "Book as expense (Black-box destination)" with no contra-expense wording; future claim settlement never blocks; pass-through wallets skipped, no expected counterpart | v1; (b) depends on R-14 |
 | R-14 | Setup (Accounts), Import | **Accounts from statements**: create with opening balance, import statement lines, then appears on Balance | v1 shell; the feed adapter that supplies statement lines is a dependency |
 | R-15 | Import, Setup (Accounts) | Accounts identified by institution, name/type and feed id, never last-4 alone; name primary, identifier secondary; collisions and possible aliases asked once and stored as an alias rule | v1 |
-| R-16 | Detail | Per-Observation table with **Occurred date**, **Posted date** (evidence only) and Offset measured on Occurred date; per-recipe-type window setting on Occurred date; header shows a **Source-document date** field. Whether that date is the group's date: **Pending Doug** | v1 table and window; header date pending |
+| R-16 | Detail | Per-Observation table with **Occurred date**, **Posted date** (evidence only) and Offset measured on Occurred date; per-recipe-type window setting on Occurred date; header shows the **Source-document date** (label and rule decided, Doug, 2026-11-28): event date = Source-document date if present, else Occurred date; the earliest-member fallback for multi-member groups without a source document is a **PM interpretation** | v1 |
 | R-17 | Balance | In-transit asset | **Not v1**: default off in the brief, and no MAP/ADR treatment exists; legs post on occurred dates and in-flight items show on Balance both directions |
 | R-18 | Setup (Accounts), Balance | Book basis, last Valuation snapshot, unrealized residual (display only); "Add Valuation snapshot"; no gain/loss entry control anywhere | v1 |
 | R-19 | Detail (`paycheck_gross_to_net`) | Collapsible **employer-paid** group, per-line settlement groups, net pay equals the bank Observation, fringe treatment confirmed once with a stamp | v1 (month-1 allows tax and benefit lines to stay open) |
@@ -489,7 +489,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | ID | Screen | Behavior |
 |---|---|---|
 | A-01 | Review | Each recipe type runs its own Match hints and produces Suggested groups; queue ordered by tier then date; no global matcher (ADR 0006) |
-| A-02 | Detail | Window matcher: equal and opposite amount, opposite accounts, window of N days; the **Offset** column shows the Occurred-date difference |
+| A-02 | Detail | Window matcher: equal and opposite amount, opposite accounts, window of N days; the **Offset** column shows each member's Occurred date minus the group's event date (Source-document date if present, else Occurred date; Doug, 2026-11-28); multi-member groups with no source document use the earliest member's Occurred date (**PM interpretation**) |
 | A-03 | Picker | Ranked recipe-type suggestions from imported category hint, account types and rules; user chooses from the Recipe types list with definitions |
 | A-04 | Detail | "Why" line templated from the hints that matched and the rule id (no free text) |
 | A-05 | Setup (Rules) | Saved rules with scope, impact preview ("changes N, M already Reconciled"), reopen list; a rule only pre-fills |
@@ -562,7 +562,7 @@ Used in the UI only after a decision record exists; until then wording falls bac
 | Recipe (header) | The recipe applied, shown over several groups when it has several lines such as a paycheck | "case" |
 | Recipe instance | Existing term, kept for a cross-entity recipe whose halves, one per entity database, share a `recipe_instance_id` (ADR 0004) | using it for single-entity groups |
 | Interpreted sub-states (Draft, Needs answer, Blocked, Ready) | Per settlement group refinement of Interpreted; Blocked only on the group missing its counterpart | new Review states, "Open" as an end state |
-| Source-document date | Date printed on the supporting document (paystub pay date). Pending Doug whether it is a group's date | calling it Occurred date or Posted date |
+| Source-document date | Date printed on the supporting document (paystub pay date). **Decided (Doug, 2026-11-28):** it is the settlement group header label, and the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date | calling it Occurred date or Posted date |
 | Suggestion | A computed, unsaved group from a recipe's Match hints; becomes Interpreted when the user uses it | "proposal that commits" |
 | Tier (T1-T4) | Deterministic evidence level of a suggestion from declared hints and rules | "confidence" |
 | Saved rule | A scoped condition and effect that pre-fills a suggestion; never commits | "auto-accept" |
@@ -581,7 +581,7 @@ Run the whole month on the synthetic fixtures before any real data, as a script 
 | Brief fixture (synthetic) | Flow exercised | Pass signal |
 |---|---|---|
 | 1 Card payoff, two payments, one case | Detail slots, `card_payoff`, statement comparison | One group, two payments, "equal" shown, no reimbursement leg |
-| 2 Paycheck with employer-paid benefits | Per-line groups, employer-paid group, fringe stamp; pay date day 7 as Source-document date (Pending Doug), Checking A Posted date day 6 shown as evidence only | Net pay matches bank row; employer-paid lines stay out of net pay; month may finish with tax lines open |
+| 2 Paycheck with employer-paid benefits | Per-line groups, employer-paid group, fringe stamp; pay date day 7 as Source-document date (the event date, Doug, 2026-11-28), Checking A Posted date day 6 shown as evidence only | Net pay matches bank row; employer-paid lines stay out of net pay; month may finish with tax lines open |
 | 3 Lump reimbursement across Divisions | Open items, Apply a payment (60 to claim 1), residual 40, both Divisions' halves previewed, display-only net owed | Residual shown live; both claims remain open; no clearing posted |
 | 4 Household contributions | Picker, fixed two-row preview, ratio hint, "Different ratio, intended" | One pair per deposit; hint never blocks |
 | 5 Blocked transfer | Blocked, three resolutions, preview diffs | Each resolution yields the expected diff; Blocked clears only through one |
