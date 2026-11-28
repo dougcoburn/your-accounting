@@ -61,7 +61,10 @@ Spec v0.2's separate P&L record. Replaced by ordinary postings to Category accou
 A credit posting to the original expense category that reduces it rather than counting as income. _Avoid_: "income" or "reward" for card-perk credits (implies taxability).
 
 **Income**:
-Reserved for inflows that are genuinely earned or received (wages, interest, business revenue). Not refunds or reimbursements.
+Reserved for inflows that are genuinely earned or received (wages, interest, business revenue). Not refunds or reimbursements. Owner contributions are an income category flagged non-taxable (see **Owner contributions**).
+
+**Owner contributions** (non-taxable income):
+Money a party deposits into Household accounts to fund Household — paycheck direct-deposit shares and extra top-ups in the same ratio. Booked in Household's books as a credit to an income category, one leaf per party (Owner contributions — <party>), flagged non-taxable because it was already taxed (or not taxable) to the party. One debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe. _Avoid_: "equity" or "wages" for these in Household; "reimbursement" (a reimbursement settles a Reimbursement claim).
 
 **Match hint**:
 A rule a recipe declares to find candidate participants for its settlement group (amount, date window, party, memo pattern, max participants). Hints live on the recipe, not in a global matcher.
