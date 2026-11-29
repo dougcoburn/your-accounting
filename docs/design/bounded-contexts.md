@@ -98,7 +98,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 - **Purpose:** settlement groups (draft, reconcile, dissolve), obligations and reimbursement claims, balance assertions and statements.
 - **Interface:** `draft_group`, `reconcile_group`, `dissolve_group`, obligation open/settle/forgive, and `assert_balance(account, date, balance_minor)`.
 - **Errors:** `DraftHasPostings`, `ReconciledGroupEmpty`, `NonzeroClearingResidual`, `PostingAlreadySettled`, `InvalidGroupTransition`, `SettlementPostingNotCurrent`, `DissolveWithoutReversal`, `DissolveWithoutRepost`, `LegsNotRegrouped`, `RecipeIncomplete`, `ClaimAccountMismatch`, `ClaimSettlementExceedsOpen`, `TransitiveInvalid`, `ClosedMonthViolation`, `StatementNotAgreed`.
-- **Owns terms:** Reimbursement claim, Write-off, Expected movement, In-flight item, Date offset, and the claim rules INV-021 to INV-023 (ADR 0013, 2026-11-28).
+- **Owns terms:** Reimbursement claim, Write-off, Expected movement, In-flight item, Date offset, and the claim rules INV-021 to INV-023 (ADR 0013, 2026-11-28; deferred with the net-settlement commit), plus the ~3-month forgiveness review prompt.
 - **Load:** KIS §3.7, §3.8, §3.10, §8.3, §8.8, §8.10–§8.12. Delta §2.6 and §6. ADRs 0001 and 0006. Tables: `settlement_*`, `obligation*`, `statements`, `balance_assertions`.
 - **Must NOT need to know:** feed formats, the registry, or FX rates. FX Clearing rows are never settlement legs (ADR 0009).
 
@@ -116,7 +116,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 
 - **Purpose:** write and correct the two halves of a cross-entity recipe instance. Run the recipe check across the registry.
 - **Interface:** `write_instance(instance_id, half_a, half_b)` (ordered writes, retries are idempotent), `correct_instance(...)` (always both halves), and `recipe_check(registry) -> [status]`. Status is one of: ok, counterpart not visible, missing half, orphaned for 7 days, duplicate, mismatched counterpart, or mismatched amount (per currency).
-- **Owns terms:** Recipe-instance id, Counterpart entity id, Counterpart expectation, Intercompany account and half amount, Net settlement (ADR 0013), and the recipe-check half of "Health check". The intercompany definition stays receivable/payable only (not widened, 2026-11-28).
+- **Owns terms:** Recipe-instance id, Counterpart entity id, Counterpart expectation, Intercompany account and half amount, Net settlement (ADR 0013; display-only in v1, commit deferred), and the recipe-check half of "Health check". The intercompany definition stays receivable/payable only (not widened, 2026-11-28).
 - **Load:** ADR 0004. KIS §3.9 (the kernel's published language for one half), §8.9, §8.14, §8.15. The glossary "How these relate" paragraph. Tables: `accounting_events` (instance columns), `event_counterpart_expectations`, `entity`, `parties`.
 - **Upstream:** ledger core (§3.9), recipes, and the registry in the application shell.
 - **Must NOT need to know:** storage triggers, the commit seal internals, or FX rates. Under ADR 0009, cross-half FX is booked inside the converting side's own half, so this context sees only same-currency halves.

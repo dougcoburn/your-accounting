@@ -113,7 +113,7 @@ Each half's intercompany amount is its AR / Dragonfly or AP / Household line, 1,
 ## Amendment (2026-11-28, Doug): what is and is not a cross-entity recipe (ADR 0013)
 - **Contributions are not cross-entity recipes.** A Household contribution and a cash Owner contribution are two single-entity recipes, one in each entity's books: no `recipe_instance_id`, no `counterpart_entity_id`, no counterpart expectation, and no missing-half finding (ADR 0013 §1 and §2).
 - **The intercompany definition is not widened.** Only `receivable`/`payable` postings for the counterpart's party id count. Equity, expense and Investment-in lines never count.
-- **Net settlement** of claims in both directions is a cross-entity recipe: each half posts Dr AP / Cr AR for the offset in its own books, with no clearing account, subject to INV-021 to INV-023 (ADR 0013 §3). Forgiveness as capital contribution also stays a cross-entity recipe because it closes AR/AP.
+- **Net settlement** of claims in both directions is a cross-entity recipe: each half posts Dr AP / Cr AR for the offset in its own books, with no clearing account, subject to INV-021 to INV-023 (ADR 0013 §4). **Deferred: v1 only displays the proposed halves and posts nothing.** Forgiveness as capital contribution also stays a cross-entity recipe because it closes AR/AP.
 - **Both halves are shown.** Any one-step "X reimburses Y" action creates a claim on AR/AP in the paying entity and a mirrored half in the other entity; the journal preview shows both halves.
 
 ## History
