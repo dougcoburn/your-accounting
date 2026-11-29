@@ -1,0 +1,54 @@
+[project]
+name = "bankstmt"
+version = "0.3.0"
+description = "Deterministic bank statement PDF extractor (JSON + OFX)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pdfplumber==0.11.10",
+    "pdfminer.six==20260107",
+    "jsonschema==4.25.1",
+]
+
+[project.scripts]
+bankstmt = "bankstmt.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bankstmt"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"schema/bank-statement-1.0.0.schema.json" = "bankstmt/schemas/bank-statement-1.0.0.schema.json"
+"schema/bank-statement-1.1.0.schema.json" = "bankstmt/schemas/bank-statement-1.1.0.schema.json"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[[tool.mypy.overrides]]
+module = ["pdfplumber", "pdfplumber.*", "reportlab", "reportlab.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["local: needs real samples or goldens in gitignored local/ (skipped when absent)"]
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.3",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "ofxtools==1.1.1",
+    "reportlab==5.1.0",
+    "types-jsonschema==4.25.1.20251009",
+]

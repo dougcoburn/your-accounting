@@ -1,0 +1,57 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.passthrough",
+  "source": {
+    "sha256": "29a2ef988761480fe757214515405201a3bf3e221693177b5c8b164be051390a",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-09-01",
+    "end": "2026-09-30"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Clearing",
+        "kind": "deposit",
+        "account_key": "7770",
+        "number_last4": "7770"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {},
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "788034e902b00ba23dd84e9d5bc4e601",
+          "section": "deposits",
+          "date": "2026-09-04",
+          "description": "Acme Corp inflow",
+          "description_lines": [
+            "Acme Corp inflow"
+          ],
+          "amount": "20.00",
+          "direction": "credit"
+        },
+        {
+          "index": 1,
+          "transaction_id": "c24c46b5029f85edc0035950c3c9b938",
+          "section": "purchases",
+          "date": "2026-09-05",
+          "description": "Example Hardware",
+          "description_lines": [
+            "Example Hardware"
+          ],
+          "amount": "20.00",
+          "direction": "debit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}

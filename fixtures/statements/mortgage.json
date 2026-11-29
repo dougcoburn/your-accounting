@@ -1,0 +1,47 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.mortgage",
+  "source": {
+    "sha256": "09d9d4167a084f4c01c95b7cb717cc1c0e2b3ddadfde41f0f854bfb7ebe57694",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-09-01",
+    "end": "2026-09-30"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Mortgage",
+        "kind": "loan",
+        "account_key": "4321",
+        "number_last4": "4321"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {
+        "ending_balance": "900.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "b81437b97dc1c85c97c63964fbe3633d",
+          "section": "principal",
+          "date": "2026-09-15",
+          "description": "Principal payment",
+          "description_lines": [
+            "Principal payment"
+          ],
+          "amount": "100.00",
+          "direction": "credit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}

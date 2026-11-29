@@ -31,6 +31,9 @@ rustc-ice-*.txt
 # Real denylist terms stay in that file or in YA_DENYLIST. Never commit them.
 private/
 
+# Local statement inbox, extracted JSON, and the ledger. Never commit.
+local-data/
+
 # Local config and data (real financial data must never be committed)
 local.config.json
 local/

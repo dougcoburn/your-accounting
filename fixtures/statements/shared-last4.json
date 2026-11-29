@@ -1,0 +1,78 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.shared",
+  "source": {
+    "sha256": "1ccdf9ea6feffe6b996859c63989d974a840b2a9e3bd0d7400a78dd177aed39a",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-09-01",
+    "end": "2026-09-30"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Checking",
+        "kind": "deposit",
+        "account_key": "2468",
+        "number_last4": "2468"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {
+        "beginning_balance": "0.00",
+        "ending_balance": "10.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "494127bfe91d2e4c28772d4601268fb4",
+          "section": "deposits",
+          "date": "2026-09-06",
+          "description": "Acme Corp inflow",
+          "description_lines": [
+            "Acme Corp inflow"
+          ],
+          "amount": "10.00",
+          "direction": "credit"
+        }
+      ]
+    },
+    {
+      "account": {
+        "product": "Example Card",
+        "kind": "card",
+        "account_key": "2468",
+        "number_last4": "2468"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {
+        "beginning_balance": "0.00",
+        "ending_balance": "5.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "a64dbad248c5ac9e28f59c0e5822634e",
+          "section": "purchases",
+          "date": "2026-09-07",
+          "description": "Example Hardware",
+          "description_lines": [
+            "Example Hardware"
+          ],
+          "amount": "5.00",
+          "direction": "debit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}
