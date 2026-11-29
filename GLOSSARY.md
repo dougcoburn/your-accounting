@@ -51,7 +51,16 @@ Unreviewed (no recipe chosen), Interpreted (draft: recipe chosen, group not yet 
 Observed while at least one live observation link points at the line. Expected when none does. A link is live while its observation has no void tombstone. Voiding the only live link makes the line Expected. Voiding one of two duplicate observations leaves the line Observed.
 
 **Tracking mode** (of a financial account):
-Transparent (balance tracked; money between two transparent accounts is a **Transfer**) or Black box (an opaque account such as cash, also called a black-box account; nothing inside is tracked). A black-box account has no tracking asset and **always reads zero**. Money sent into it posts expense-like to **Black-box outflow**; money coming back posts to **Black-box inflow** (ADR 0005; Doug 2026-11-28). Changed only through the mode-switch wizard. The former separate entry "Black-box account" is folded in here.
+Transparent (balance tracked; money between two transparent accounts is a **Transfer**) or Black box (an opaque cash account, also called a black-box account; nothing inside is tracked). **Black box is for cash accounts only** (2026-11-29, reversing the earlier PR 91 answer); brokerage and every other kind are transparent. A black-box non-cash account written before this rule stays as created and is flagged. A black-box account has no tracking asset and **always reads zero**. Money sent into it posts expense-like to **Black-box outflow**; money coming back posts to **Black-box inflow** (ADR 0005; owner 2026-11-28). Changed only through the mode-switch wizard. The former separate entry "Black-box account" is folded in here.
+
+**Fixed asset** (ledger kind `fixed_asset`; 2026-11-29):
+Real property and vehicles (financial kinds `real_estate`, `vehicle`), whose value is tracked over time from estimates as valuation snapshots (ADR 0005). Book basis is purchase cost plus improvements. _Avoid_: using it for any other owned asset.
+
+**Other asset** (financial kind and ledger kind `other_asset`; 2026-11-29):
+Anything else owned that holds a balance and is not cash, an investment or a fixed asset, for example a balance held with a merchant. **Gift cards** (financial kind `gift_card`) use this ledger kind too. Its own ledger kind, never `fixed_asset` or `cash` (ADR 0008 amendment 2026-11-29). A gift card account created earlier with a `cash` ledger account is kept as created and flagged.
+
+**Pass-through service** ("via"; 2026-11-29):
+A service that only carries money between real accounts and keeps no balance, for example a payment courier. It is **not a financial account**: a payment through it is the real account's transaction, and the service's statement is evidence for that transaction (follow-up; not built). Its statements print no opening or closing balance, so the statement adapter reads them as pass-through (opening 0, closing 0). _Avoid_: creating a financial account for it.
 
 **Transfer** (2026-11-28, Doug):
 A movement between two transparent accounts within one entity, such as Checking A to Card B (`card_payoff`) or Checking A to Brokerage C (`internal_transfer`). It is never income, expense or contra-expense. `card_payoff` is kept as its own recipe type, a specialization of `internal_transfer` with the same posting shape plus its own match hints and statement-balance comparison (ADR 0006). _Avoid_: "transfer" for a movement between two entities (that is a Reimbursement claim, a Household contribution or an Owner contribution).
@@ -240,7 +249,7 @@ The review screen's view of one proposed settlement group. Not a kernel or recip
 This is where terms belong. The definitions stay above until the move after U22 (ADR 0010, decided item 3).
 
 - **Line**: the same thing as **Posting** (a `journal_postings` row). The kernel stages an event and its lines only (ADR 0011).
-- **Observation link** (`posting_observations`), **Observation**, **Feed**, **Void**, **Evidence** and **evidence (file) link** (`evidence_links`): observation import context. These are not kernel concepts.
+- **Observation link** (`posting_observations`), **Observation**, **Feed**, **Void**, **Evidence** and **evidence (file) link** (`evidence_links`), **Pass-through service**: observation import context. These are not kernel concepts.
 - **Refund link** (`refund_links`, the INV-015 cap): recipes context. **Contra-expense**, the posting pattern, stays in ledger core.
 - **Household contributions**, **Owner contributions**, **Owner distributions**, **Household gift**, **Transfer**, **Black-box outflow / Black-box inflow** and the **Non-taxable** flag and **black-box** marker: recipes context (single-entity recipe shapes, category metadata). **Net settlement**: cross-entity recipes context; its INV-021 to INV-023 claim rules sit with settlement and reconciliation (bounded-contexts.md §3.3 to §3.5).
 - **Case**: UI only (bounded-contexts.md §3.10).

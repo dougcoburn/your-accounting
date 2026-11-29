@@ -12,15 +12,17 @@ use accounting_kernel::v2::Kernel;
 use statement_adapter::{statement_accounts, ConfigAccount, ImportConfig};
 
 use crate::accounts::{
-    create_account, display_key, list_accounts, suggested_kind, AccountForm, AccountListing, KINDS,
+    create_account, display_key, legacy_note, list_accounts, suggested_kind, AccountForm,
+    AccountListing, KINDS,
 };
 use crate::error::AppError;
 use crate::extractor_map::{map_path, ExtractorMap};
 use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
-use crate::registry::{valid_slug, RegisteredEntity, Registry};
-use crate::routing::{import_routed, RoutedFile, SectionStatus};
+use crate::registry::{legacy_db_present, valid_slug, RegisteredEntity, Registry, LEGACY_DB_FILE};
+use crate::relocate::move_account;
+use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
 use crate::service::{Books, STATEMENT_KINDS};
 
 pub struct App {
@@ -138,6 +140,7 @@ impl App {
             (false, ["e", slug, "accounts"]) => self.accounts_page(slug, None, &request.query),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
+            (true, ["e", slug, "accounts", id, "move"]) => self.move_account(slug, id, request),
             (false, ["e", slug, "upload"]) => {
                 Ok(Response::redirect(&format!("/upload?entity={}", esc(slug))))
             }
@@ -227,6 +230,27 @@ impl App {
 
     // ----- entities -----------------------------------------------------
 
+    /// One line about the older version's `db/ledger.sqlite`, when it is
+    /// present and no registered entity uses that file. A stat only: the file
+    /// is never opened, migrated or deleted.
+    fn legacy_db_notice(&self, entities: &[RegisteredEntity]) -> String {
+        if !legacy_db_present(&self.data_dir)
+            || entities
+                .iter()
+                .any(|entity| entity.db_file == LEGACY_DB_FILE)
+        {
+            return String::new();
+        }
+        let path = self.data_dir.join("db").join(LEGACY_DB_FILE);
+        notice(
+            &format!(
+                "{} is from an older version, is unused, and is safe to delete.",
+                path.display()
+            ),
+            false,
+        )
+    }
+
     fn home(&self) -> Result<Response, AppError> {
         let entities = self.registry()?.list()?;
         if entities.is_empty() {
@@ -243,8 +267,9 @@ impl App {
             ));
         }
         let body = format!(
-            "<h1>Entities</h1><section><table><tr><th>Entity</th><th>Database</th><th></th></tr>{rows}</table>\
-<p><a href=\"/entities/new\">+ Add another entity</a></p></section>"
+            "<h1>Entities</h1>{}<section><table><tr><th>Entity</th><th>Database</th><th></th></tr>{rows}</table>\
+<p><a href=\"/entities/new\">+ Add another entity</a></p></section>",
+            self.legacy_db_notice(&entities)
         );
         Ok(Response::html(
             200,
@@ -253,7 +278,8 @@ impl App {
     }
 
     fn new_entity_page(&self, error: Option<&AppError>, name: &str) -> Result<Response, AppError> {
-        let first = self.registry()?.list()?.is_empty();
+        let entities = self.registry()?.list()?;
+        let first = entities.is_empty();
         let intro = if first {
             "<h1>Create your first entity</h1><p>An entity is one set of books, such as a household or a \
 business. Each entity gets its own database. You can add more entities later.</p>"
@@ -261,11 +287,12 @@ business. Each entity gets its own database. You can add more entities later.</p
             "<h1>Add an entity</h1><p>Each entity gets its own database.</p>"
         };
         let body = format!(
-            "{intro}{}<section><form method=\"post\" action=\"/entities\">\
+            "{intro}{}{}<section><form method=\"post\" action=\"/entities\">\
 <label><span>Name</span><input name=\"name\" required maxlength=\"120\" value=\"{}\" placeholder=\"Example Household\"></label>\
 <p class=\"muted\">The database file name comes from the name, for example \
 <code>Acme LLC</code> becomes <code>db/acme-llc.sqlite</code>.</p>\
 <button>Create entity</button></form></section>",
+            self.legacy_db_notice(&entities),
             error.map(|err| notice(&err.message, true)).unwrap_or_default(),
             esc(name)
         );
@@ -330,7 +357,13 @@ business. Each entity gets its own database. You can add more entities later.</p
             (None, "mapping") => body.push_str(&notice("Mapping saved.", false)),
             _ => {}
         }
-        body.push_str(&accounts_table(&accounts, &mappings));
+        let targets: Vec<RegisteredEntity> = self
+            .registry()?
+            .list()?
+            .into_iter()
+            .filter(|other| other.slug != slug)
+            .collect();
+        body.push_str(&accounts_table(slug, &accounts, &mappings, &targets));
         body.push_str("<div class=\"row\">");
         body.push_str(&create_account_form(slug, &AccountDefaults::default()));
         body.push_str(&map_existing_form(slug, &accounts));
@@ -395,6 +428,30 @@ business. Each entity gets its own database. You can add more entities later.</p
         Ok(Response::redirect(&format!(
             "/e/{slug}/accounts?created=account"
         )))
+    }
+
+    /// "Move to entity…": the account, its imported data and its mapping
+    /// rows go to another entity (see `relocate`).
+    fn move_account(&self, slug: &str, id: &str, request: &Request) -> Result<Response, AppError> {
+        // Same 404 as the other entity routes for an unknown source.
+        drop(self.entity_kernel(slug)?);
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let target = field(&form, "target");
+        match move_account(&self.data_dir, slug, target, id) {
+            Ok(outcome) => self.accounts_page(
+                target,
+                Some((
+                    &format!(
+                        "Moved “{}” here with {}.",
+                        outcome.account_name,
+                        outcome.summary()
+                    ),
+                    false,
+                )),
+                "",
+            ),
+            Err(err) => self.accounts_page(slug, Some((&err.message, true)), ""),
+        }
     }
 
     fn map_existing(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
@@ -805,8 +862,10 @@ fn account_fields(defaults: &AccountDefaults) -> String {
 <label><span>Kind</span><select name=\"kind\">{}</select></label>\
 <label><span>Currency</span><input value=\"USD\" disabled size=\"4\"></label>\
 <label><span>Tracking mode</span><select name=\"tracking_mode\">{}{}</select></label>\
-<p class=\"muted\">Black box is allowed for brokerage and cash only. HSA and all other kinds are transparent. \
-A transparent account also gets its ledger account.</p>\
+<p class=\"muted\">Black box is for cash only; every other kind, brokerage included, is transparent. \
+A transparent account also gets its ledger account. Real estate and vehicles are fixed assets, \
+whose value is tracked over time from estimates. Gift cards and other assets \
+(anything else you own that holds a balance) are other assets.</p>\
 <label><span>Institution</span><input name=\"institution\" maxlength=\"120\" value=\"{}\"></label>\
 <label><span>Last 4</span><input name=\"last4\" maxlength=\"4\" inputmode=\"numeric\" pattern=\"[0-9]{{4}}\" value=\"{}\"></label>",
         esc(&defaults.name),
@@ -870,7 +929,29 @@ fn map_existing_form(slug: &str, accounts: &[AccountListing]) -> String {
     )
 }
 
-fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> String {
+fn move_form(slug: &str, account_id: &str, targets: &[RegisteredEntity]) -> String {
+    if targets.is_empty() {
+        return "—".to_string();
+    }
+    let options: String = targets
+        .iter()
+        .map(|entity| option(&entity.slug, &entity.name, false))
+        .collect();
+    format!(
+        "<form method=\"post\" action=\"/e/{}/accounts/{}/move\" class=\"inline\">\
+<select name=\"target\" aria-label=\"Move to entity\" required>{options}</select> \
+<button type=\"submit\">Move</button></form>",
+        esc(slug),
+        esc(account_id)
+    )
+}
+
+fn accounts_table(
+    slug: &str,
+    accounts: &[AccountListing],
+    mappings: &[ConfigAccount],
+    targets: &[RegisteredEntity],
+) -> String {
     if accounts.is_empty() {
         return "<section><p class=\"muted\">No financial accounts yet.</p></section>".to_string();
     }
@@ -898,11 +979,18 @@ fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> St
             })
             .collect();
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(&account.name),
             esc(&account.kind),
             esc(&account.currency),
-            esc(&account.tracking_mode),
+            match legacy_note(account, &listing.ledger) {
+                Some(note) => format!(
+                    "{}<br><span class=\"muted\">{}</span>",
+                    esc(&account.tracking_mode),
+                    esc(&note)
+                ),
+                None => esc(&account.tracking_mode).to_string(),
+            },
             esc(account.institution.as_deref().unwrap_or("—")),
             account
                 .last4
@@ -910,12 +998,13 @@ fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> St
                 .map(|last4| format!("…{}", esc(last4)))
                 .unwrap_or_else(|| "—".to_string()),
             ledger,
-            if mapped.is_empty() { "—".to_string() } else { mapped.join("<br>") }
+            if mapped.is_empty() { "—".to_string() } else { mapped.join("<br>") },
+            move_form(slug, &account.id, targets)
         ));
     }
     format!(
         "<section><h2>Financial accounts</h2><table><tr><th>Name</th><th>Kind</th><th>Currency</th>\
-<th>Tracking</th><th>Institution</th><th>Last 4</th><th>Ledger account</th><th>Statement mappings</th></tr>{rows}</table></section>"
+<th>Tracking</th><th>Institution</th><th>Last 4</th><th>Ledger account</th><th>Statement mappings</th><th>Move to entity…</th></tr>{rows}</table></section>"
     )
 }
 
@@ -945,8 +1034,11 @@ fn failure_cell(column: &str, message: &str) -> String {
     )
 }
 
-fn section_cell(status: &SectionStatus) -> String {
-    match status {
+fn section_cell(section: &SectionResult) -> String {
+    if section.pass_through && section.status == SectionStatus::Unmapped {
+        return "<span class=\"skip\">not imported</span> <span class=\"muted\">pass-through service, not an account</span>".to_string();
+    }
+    match &section.status {
         SectionStatus::Imported {
             inserted,
             revised,
@@ -1004,7 +1096,7 @@ fn results_table(results: &[RoutedFile]) -> String {
                     .as_ref()
                     .map(|entity| esc(&entity.name))
                     .unwrap_or_else(|| "—".to_string()),
-                section_cell(&section.status)
+                section_cell(section)
             ));
         }
     }
@@ -1059,6 +1151,20 @@ fn unmapped_section(
                 continue;
             }
             seen.push(id);
+            if section.pass_through {
+                out.push_str(&format!(
+                    "<div class=\"fix\"><p><strong>{} · {} · {}</strong> <span class=\"muted\">{}</span></p>\
+<p class=\"muted\">No opening or closing balance is printed, so this is a pass-through (\"via\") service \
+that moves money between your accounts and keeps no balance. It is not a financial account, so no \
+account is suggested for it. Using such statements as evidence for the real accounts' transactions \
+is planned; until then this section is left unimported.</p></div>",
+                    esc(&section.bank),
+                    esc(&section.kind),
+                    esc(&display_key(&section.key)),
+                    esc(&section.product),
+                ));
+                continue;
+            }
             let mut common = hidden("file", stored);
             common.push_str(&hidden("account", &section.section.to_string()));
             common.push_str(&hidden("default_entity", default_slug.unwrap_or("")));
@@ -1107,7 +1213,7 @@ fn unmapped_section(
     if out.is_empty() {
         return String::new();
     }
-    format!("<section><h2>Unmapped accounts</h2>{out}</section>")
+    format!("<section><h2>Unmapped account sections</h2>{out}</section>")
 }
 
 /// A plain inbox name: ASCII letters, digits, `.`, `_`, `-`; a `.pdf` or

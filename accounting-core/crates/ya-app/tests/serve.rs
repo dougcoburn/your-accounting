@@ -547,18 +547,40 @@ fn creating_an_account_creates_its_ledger_account() {
     .expect_err("savings");
     assert_eq!(err.code, "tracking_mode");
 
-    let brokerage = create_account(
+    // Black box is for cash only; brokerage is always transparent.
+    let err = create_account(
         &mut kernel,
         &form("Example Brokerage", "brokerage", "black_box"),
     )
-    .expect("brokerage");
-    assert_eq!(brokerage.ledger_account_id, None);
+    .expect_err("brokerage black box");
+    assert_eq!(err.code, "tracking_mode");
+    let cash = create_account(&mut kernel, &form("Example Cash", "cash", "black_box"))
+        .expect("black-box cash");
+    assert_eq!(cash.ledger_account_id, None);
     let open_brokerage = create_account(
         &mut kernel,
         &form("Example Brokerage 2", "brokerage", "transparent"),
     )
     .expect("brokerage transparent");
     assert!(open_brokerage.ledger_account_id.is_some());
+
+    // Other asset has its own ledger kind; fixed_asset is property and vehicles.
+    for (name, kind, ledger_kind) in [
+        ("Example Other", "other_asset", "other_asset"),
+        ("Example Gift Card", "gift_card", "other_asset"),
+        ("Example House", "real_estate", "fixed_asset"),
+        ("Example Car", "vehicle", "fixed_asset"),
+    ] {
+        let created = create_account(&mut kernel, &form(name, kind, "")).expect(kind);
+        let rows = kernel
+            .ledger_accounts_for_financial_account(&created.financial_account_id)
+            .expect("rows");
+        assert_eq!(
+            (rows[0].account_type.as_str(), rows[0].kind.as_str()),
+            ("asset", ledger_kind),
+            "{kind}"
+        );
+    }
 
     let mut bad = form("Example Loan", "loan", "");
     bad.last4 = "12345".to_string();
@@ -568,21 +590,13 @@ fn creating_an_account_creates_its_ledger_account() {
     );
 
     let listed = kernel.list_financial_accounts().expect("list");
-    assert_eq!(listed.len(), 5);
-    let modes: Vec<_> = listed
+    assert_eq!(listed.len(), 9);
+    let black_box: Vec<_> = listed
         .iter()
-        .map(|row| row.tracking_mode.as_str())
+        .filter(|row| row.tracking_mode == "black_box")
+        .map(|row| row.kind.as_str())
         .collect();
-    assert_eq!(
-        modes,
-        [
-            "transparent",
-            "transparent",
-            "transparent",
-            "black_box",
-            "transparent"
-        ]
-    );
+    assert_eq!(black_box, ["cash"]);
     assert!(listed.iter().all(|row| row.currency == "USD"));
 }
 
@@ -721,7 +735,7 @@ fn upload_json_with_unmapped_account_then_create_map_and_retry() {
     assert_eq!(first.status, 200);
     let html = first.body_text();
     assert!(html.contains("column=account"), "{html}");
-    assert!(html.contains("Unmapped accounts"));
+    assert!(html.contains("Unmapped account sections"));
     assert!(html.contains("example · deposit · 9999"));
     assert!(html.contains("Create, map and retry"));
     assert!(
@@ -1111,7 +1125,7 @@ fn one_statement_lands_in_each_owning_entity() {
     assert!(html.contains("example · card · 5588"));
     assert!(html.contains("<td>Example Household</td>"));
     assert!(html.contains("<td>Acme LLC</td>"));
-    assert!(!html.contains("Unmapped accounts"));
+    assert!(!html.contains("Unmapped account sections"));
     assert!(!html.contains("Acme Corp payroll") && !html.contains("Example Hardware"));
     assert_eq!(observations(tmp.path(), &household), 2);
     assert_eq!(observations(tmp.path(), &business), 1);
@@ -1146,7 +1160,7 @@ fn an_unmapped_section_offers_create_and_map_while_the_rest_imports() {
     )
     .body_text();
     assert_eq!(html.matches(">imported<").count(), 1, "{html}");
-    assert!(html.contains("Unmapped accounts"));
+    assert!(html.contains("Unmapped account sections"));
     assert!(html.contains("<strong>example · card · 5588</strong>"));
     assert!(
         html.contains("<option value=\"acme-llc\" selected>Acme LLC</option>"),
@@ -1255,4 +1269,620 @@ fn a_mapping_row_without_entity_needs_a_default_when_several_exist() {
     .body_text();
     assert!(html.contains(">imported<"), "{html}");
     assert_eq!(observations(tmp.path(), &household), 2);
+}
+
+// ----- moving an account between entities ---------------------------------
+
+/// Rows in `table` of an entity database, read directly (test only).
+fn rows_in(dir: &Path, slug: &str, table: &str) -> i64 {
+    let conn =
+        rusqlite::Connection::open(dir.join("db").join(format!("{slug}.sqlite"))).expect("open");
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .expect("count")
+}
+
+fn account_id(dir: &Path, slug: &str, name: &str) -> Option<String> {
+    let (_, kernel) = Registry::open(dir)
+        .expect("registry")
+        .open_checked(slug)
+        .expect("open");
+    kernel
+        .list_financial_accounts()
+        .expect("list")
+        .into_iter()
+        .find(|row| row.name == name)
+        .map(|row| row.id)
+}
+
+fn doctor_clean(dir: &Path, slug: &str) {
+    let (_, mut kernel) = Registry::open(dir)
+        .expect("registry")
+        .open_checked(slug)
+        .expect("open");
+    let report = kernel.doctor(None).expect("doctor");
+    assert_eq!(report.exit_status, 0, "{slug}: {:?}", report.findings);
+}
+
+fn move_to(app: &App, slug: &str, id: &str, target: &str) -> Response {
+    post_form(
+        app,
+        &format!("/e/{slug}/accounts/{id}/move"),
+        &[("target", target)],
+    )
+}
+
+const MOVED_TABLES: &[&str] = &[
+    "financial_accounts",
+    "ledger_accounts",
+    "statements",
+    "observations",
+    "import_runs",
+    "balance_assertions",
+];
+
+#[test]
+fn an_account_moves_with_its_imported_data_and_mapping() {
+    let tmp = Tmp::new("move");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    // Created under the wrong entity, then imported there.
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    map(
+        &app,
+        &household,
+        "Example Card",
+        "credit_card",
+        "card",
+        "5588",
+    );
+    let first = upload(
+        &app,
+        "",
+        &[
+            ("october.json", &fixture("october.json")),
+            ("card-october.json", &fixture("card-october.json")),
+        ],
+    );
+    assert_eq!(first.status, 200, "{}", first.body_text());
+    let checking = account_id(tmp.path(), &household, "Example Checking").expect("id");
+    let config = tmp.path().join("accounts.toml");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).expect("chmod");
+    }
+    let config_before = fs::read_to_string(&config).expect("config");
+    let source_before: Vec<i64> = MOVED_TABLES
+        .iter()
+        .map(|table| rows_in(tmp.path(), &household, table))
+        .collect();
+    let source_commits = rows_in(tmp.path(), &household, "commits");
+    let target_commits = rows_in(tmp.path(), &business, "commits");
+    assert!(observations(tmp.path(), &household) > 2);
+
+    // The page offers the move; the POST carries it out.
+    let page = get(&app, &format!("/e/{household}/accounts"));
+    assert!(page.body_text().contains(&format!(
+        "action=\"/e/{household}/accounts/{checking}/move\""
+    )));
+    let moved = move_to(&app, &household, &checking, &business);
+    let html = moved.body_text();
+    assert_eq!(moved.status, 200, "{html}");
+    assert!(
+        html.contains("Moved “Example Checking” here with 1 statement, 2 imported transactions"),
+        "{html}"
+    );
+    assert!(html.contains("Acme LLC · Accounts"));
+
+    // Gone from the source, present in the target with the same id.
+    assert_eq!(account_id(tmp.path(), &household, "Example Checking"), None);
+    assert_eq!(
+        account_id(tmp.path(), &business, "Example Checking").as_deref(),
+        Some(checking.as_str())
+    );
+    assert!(account_id(tmp.path(), &household, "Example Card").is_some());
+    let source_after: Vec<i64> = MOVED_TABLES
+        .iter()
+        .map(|table| rows_in(tmp.path(), &household, table))
+        .collect();
+    let target_after: Vec<i64> = MOVED_TABLES
+        .iter()
+        .map(|table| rows_in(tmp.path(), &business, table))
+        .collect();
+    // Card data stays; the checking rows moved one for one.
+    for (index, table) in MOVED_TABLES.iter().enumerate() {
+        assert_eq!(
+            source_after[index] + target_after[index],
+            source_before[index],
+            "{table}"
+        );
+        assert!(target_after[index] > 0, "{table}");
+    }
+    assert_eq!(rows_in(tmp.path(), &business, "observations"), 2);
+    // The source keeps its (now empty) commits; the target re-seals them.
+    assert_eq!(rows_in(tmp.path(), &household, "commits"), source_commits);
+    assert_eq!(
+        rows_in(tmp.path(), &business, "commits"),
+        target_commits + 1
+    );
+    doctor_clean(tmp.path(), &household);
+    doctor_clean(tmp.path(), &business);
+
+    // Mapping repointed, everything else in the file kept, mode kept.
+    let config_after = fs::read_to_string(&config).expect("config");
+    let rows = load_config(&config).expect("parse").account;
+    let row = rows.iter().find(|row| row.key == "1234").expect("row");
+    assert_eq!(row.entity.as_deref(), Some(business.as_str()));
+    assert_eq!(row.financial_account_id, checking);
+    let card = rows.iter().find(|row| row.key == "5588").expect("card");
+    assert_eq!(card.entity.as_deref(), Some(household.as_str()));
+    assert_eq!(
+        config_after.replace(
+            &format!("entity = \"{business}\""),
+            &format!("entity = \"{household}\"")
+        ),
+        config_before
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&config).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    // Re-importing the same file dedupes in the target and leaves the source alone.
+    let again = upload(&app, "", &[("october.json", &fixture("october.json"))]);
+    let html = again.body_text();
+    assert_eq!(again.status, 200, "{html}");
+    assert!(
+        html.contains("Acme LLC") && html.contains("skipped"),
+        "{html}"
+    );
+    assert_eq!(rows_in(tmp.path(), &business, "observations"), 2);
+    assert_eq!(rows_in(tmp.path(), &business, "statements"), 1);
+    assert_eq!(
+        rows_in(tmp.path(), &household, "observations"),
+        source_after[3]
+    );
+
+    // And it can move back.
+    let back = move_to(&app, &business, &checking, &household);
+    assert_eq!(back.status, 200, "{}", back.body_text());
+    assert_eq!(rows_in(tmp.path(), &business, "observations"), 0);
+    assert_eq!(
+        rows_in(tmp.path(), &household, "observations"),
+        source_before[3]
+    );
+    doctor_clean(tmp.path(), &household);
+    doctor_clean(tmp.path(), &business);
+}
+
+fn assert_refused_unchanged(tmp: &Tmp, app: &App, from: &str, id: &str, to: &str, reason: &str) {
+    let config = tmp.path().join("accounts.toml");
+    let config_before = fs::read_to_string(&config).unwrap_or_default();
+    let before: Vec<i64> = MOVED_TABLES
+        .iter()
+        .chain(["commits"].iter())
+        .flat_map(|table| {
+            [
+                rows_in(tmp.path(), from, table),
+                rows_in(tmp.path(), to, table),
+            ]
+        })
+        .collect();
+    let response = move_to(app, from, id, to);
+    let html = response.body_text();
+    assert_eq!(response.status, 400, "{html}");
+    assert!(html.contains("Move refused, nothing was changed"), "{html}");
+    assert!(html.contains(reason), "{html}");
+    let after: Vec<i64> = MOVED_TABLES
+        .iter()
+        .chain(["commits"].iter())
+        .flat_map(|table| {
+            [
+                rows_in(tmp.path(), from, table),
+                rows_in(tmp.path(), to, table),
+            ]
+        })
+        .collect();
+    assert_eq!(before, after);
+    assert_eq!(
+        fs::read_to_string(&config).unwrap_or_default(),
+        config_before
+    );
+}
+
+#[test]
+fn a_move_is_refused_when_data_reaches_another_account() {
+    use accounting_kernel::v2::{NewEvent, NewPosting, Side};
+    let tmp = Tmp::new("move-blocked");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    map(
+        &app,
+        &household,
+        "Example Savings",
+        "savings",
+        "deposit",
+        "4321",
+    );
+    let checking = account_id(tmp.path(), &household, "Example Checking").expect("id");
+    let savings = account_id(tmp.path(), &household, "Example Savings").expect("id");
+
+    // A synthetic transfer posting between the two accounts.
+    {
+        let (_, mut kernel) = Registry::open(tmp.path())
+            .expect("registry")
+            .open_checked(&household)
+            .expect("open");
+        let from = kernel
+            .ledger_accounts_for_financial_account(&checking)
+            .expect("ledger")[0]
+            .id
+            .clone();
+        let to = kernel
+            .ledger_accounts_for_financial_account(&savings)
+            .expect("ledger")[0]
+            .id
+            .clone();
+        let revision = kernel.revision().expect("revision");
+        let mut tx = kernel.begin_transaction(Some(revision)).expect("tx");
+        tx.register_recipe("test.transfer", "1").expect("recipe");
+        let posting = |id: &str, side| NewPosting {
+            id: None,
+            ledger_account_id: id.to_string(),
+            currency: "USD".to_string(),
+            side,
+            amount_minor: 100,
+            party_id: None,
+        };
+        tx.append_event(NewEvent {
+            id: None,
+            recipe_id: "test.transfer".to_string(),
+            recipe_version: "1".to_string(),
+            effective_date: "2026-10-05".to_string(),
+            description: String::new(),
+            postings: vec![posting(&to, Side::Debit), posting(&from, Side::Credit)],
+            recipe_instance_id: None,
+            counterpart_entity_id: None,
+            expectations: Vec::new(),
+        })
+        .expect("event");
+        tx.commit().expect("commit");
+    }
+    assert_refused_unchanged(
+        &tmp,
+        &app,
+        &household,
+        &checking,
+        &business,
+        "linked to another account, “Example Savings”",
+    );
+    assert!(account_id(tmp.path(), &household, "Example Checking").is_some());
+    assert_eq!(account_id(tmp.path(), &business, "Example Checking"), None);
+}
+
+#[test]
+fn a_move_is_refused_when_one_import_commit_holds_two_accounts() {
+    // The single-entity import path seals every section of a file in one
+    // commit, so that commit cannot be split between entities.
+    let tmp = Tmp::new("move-shared-commit");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    map(
+        &app,
+        &household,
+        "Example Card",
+        "credit_card",
+        "card",
+        "5588",
+    );
+    let checking = account_id(tmp.path(), &household, "Example Checking").expect("id");
+    {
+        let config = load_config(&tmp.path().join("accounts.toml")).expect("config");
+        let (_, mut kernel) = Registry::open(tmp.path())
+            .expect("registry")
+            .open_checked(&household)
+            .expect("open");
+        let inbox = tmp.path().join("inbox");
+        fs::create_dir_all(&inbox).expect("inbox");
+        let path = inbox.join("multi-account.json");
+        fs::write(&path, fixture("multi-account.json")).expect("write");
+        statement_adapter::import_statement_files(
+            &mut kernel,
+            &config,
+            Some(&household),
+            tmp.path(),
+            &[path],
+            None,
+        )
+        .expect("import");
+    }
+    assert!(observations(tmp.path(), &household) > 0);
+    assert_refused_unchanged(&tmp, &app, &household, &checking, &business, "Example Card");
+}
+
+#[test]
+fn a_move_is_refused_when_the_target_has_the_same_account() {
+    let tmp = Tmp::new("move-identity");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    let checking = account_id(tmp.path(), &household, "Example Checking").expect("id");
+    let created = post_form(
+        &app,
+        &format!("/e/{business}/accounts"),
+        &[("name", "Example checking"), ("kind", "checking")],
+    );
+    assert_eq!(created.status, 303);
+    assert_refused_unchanged(
+        &tmp,
+        &app,
+        &household,
+        &checking,
+        &business,
+        "Acme LLC already has a checking account “Example checking”",
+    );
+    // Moving to the same entity, or an unknown account, changes nothing.
+    assert_eq!(move_to(&app, &household, &checking, &household).status, 400);
+    assert_eq!(
+        move_to(&app, &household, "01M8M07KSMJXR9M4MB33Y9V39Z", &business).status,
+        400
+    );
+}
+
+#[test]
+fn a_cross_site_move_is_refused() {
+    let tmp = Tmp::new("move-csrf");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    let checking = account_id(tmp.path(), &household, "Example Checking").expect("id");
+    for (origin, site) in [
+        (Some("http://evil.example"), Some("cross-site")),
+        (Some("null"), None),
+        (None, Some("cross-site")),
+        (Some("http://127.0.0.1:8080"), Some("same-site")),
+    ] {
+        let mut req = request(
+            "POST",
+            &format!("/e/{household}/accounts/{checking}/move"),
+            Some("application/x-www-form-urlencoded"),
+            format!("target={business}").into_bytes(),
+        );
+        req.headers.retain(|(key, _)| key != "Origin");
+        if let Some(origin) = origin {
+            req.headers.push(("Origin".to_string(), origin.to_string()));
+        }
+        if let Some(site) = site {
+            req.headers
+                .push(("Sec-Fetch-Site".to_string(), site.to_string()));
+        }
+        let response = app.handle(&req);
+        assert_eq!(response.status, 403);
+        assert_eq!(response.body_text(), "cross-site request refused");
+    }
+    assert!(account_id(tmp.path(), &household, "Example Checking").is_some());
+    assert_eq!(account_id(tmp.path(), &business, "Example Checking"), None);
+}
+
+// ----- owner decisions 2026-11-29: black box cash only; pass-through -----
+
+#[test]
+fn the_form_offers_no_brokerage_black_box_and_labels_fixed_assets() {
+    let tmp = Tmp::new("labels");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let html = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(html.contains("Black box is for cash only"), "{html}");
+    assert!(html.contains("Real estate (fixed asset)"));
+    assert!(!html.contains("brokerage and cash"));
+    assert!(!html.to_lowercase().contains("paypal"));
+    let refused = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Brokerage"),
+            ("kind", "brokerage"),
+            ("tracking_mode", "black_box"),
+        ],
+    );
+    assert_eq!(refused.status, 400);
+    assert!(refused
+        .body_text()
+        .contains("black box is for cash accounts only"));
+}
+
+#[test]
+fn existing_rows_from_earlier_rules_are_shown_and_not_rewritten() {
+    let tmp = Tmp::new("legacy-black-box");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    // A row the earlier rule allowed (written before the storage trigger).
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join(format!("db/{household}.sqlite")))
+            .expect("open");
+        let trigger: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'financial_accounts_black_box_cash'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("trigger");
+        let kind_trigger: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'ledger_accounts_financial_kind'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("kind trigger");
+        conn.execute_batch(&format!(
+            "BEGIN;
+             DROP TRIGGER financial_accounts_black_box_cash;
+             INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at)
+               VALUES('01J0000000000000000000FBR1','Example Brokerage','brokerage','USD','black_box','2026-01-02T03:04:05Z');
+             {trigger};
+             DROP TRIGGER ledger_accounts_financial_kind;
+             INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at)
+               VALUES('01J0000000000000000000FGC1','Example Gift Card','gift_card','USD','transparent','2026-01-02T03:04:05Z');
+             INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at)
+               VALUES('01J0000000000000000000GGC1','01J0000000000000000000FGC1','asset','cash','Example Gift Card','2026-01-02T03:04:05Z');
+             {kind_trigger};
+             COMMIT;"
+        ))
+        .expect("legacy row");
+    }
+    let page = get(&app, &format!("/e/{household}/accounts"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("Example Brokerage"), "{html}");
+    assert!(
+        html.contains("now for cash only; kept as created"),
+        "{html}"
+    );
+    let moved = move_to(&app, &household, "01J0000000000000000000FBR1", &business);
+    assert_eq!(moved.status, 400);
+    assert!(moved.body_text().contains("created under an earlier rule"));
+    // A gift card backed by cash under the earlier rule is flagged, not rewritten.
+    assert!(
+        html.contains("ledger kind cash was chosen under the earlier rule; new gift_card accounts get other_asset"),
+        "{html}"
+    );
+    let moved = move_to(&app, &household, "01J0000000000000000000FGC1", &business);
+    assert_eq!(moved.status, 400);
+    assert_eq!(rows_in(tmp.path(), &household, "financial_accounts"), 2);
+    let conn = rusqlite::Connection::open(tmp.path().join(format!("db/{household}.sqlite")))
+        .expect("open");
+    let kind: String = conn
+        .query_row(
+            "SELECT kind FROM ledger_accounts WHERE id = '01J0000000000000000000GGC1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("kind");
+    assert_eq!(kind, "cash");
+    assert_eq!(rows_in(tmp.path(), &business, "financial_accounts"), 0);
+}
+
+#[test]
+fn a_pass_through_section_is_not_offered_as_an_account() {
+    let tmp = Tmp::new("pass-through");
+    let app = app(tmp.path());
+    create_entity(&app, "Example Household");
+    let response = upload(
+        &app,
+        "",
+        &[("passthrough.json", &fixture("passthrough.json"))],
+    );
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert!(
+        html.contains("pass-through service, not an account"),
+        "{html}"
+    );
+    assert!(html.contains("keeps no balance"), "{html}");
+    assert!(!html.contains("Create, map and retry"), "{html}");
+    assert!(!html.contains("Map and retry"), "{html}");
+    // A section with balances in the same flow still gets the offer.
+    let other = upload(&app, "", &[("unmapped.json", &fixture("unmapped.json"))]);
+    assert!(other.body_text().contains("Create, map and retry"));
+}
+
+#[test]
+fn the_older_ledger_file_is_noticed_without_being_opened() {
+    let tmp = Tmp::new("legacy-ledger");
+    let app = app(tmp.path());
+    let notice = "db/ledger.sqlite is from an older version, is unused, and is safe to delete";
+    // Absent: no notice on the entities page or home.
+    assert!(!get(&app, "/entities/new").body_text().contains(notice));
+    create_entity(&app, "Example Household");
+    assert!(!get(&app, "/").body_text().contains(notice));
+    // Present: shown on both. The bytes are not SQLite, so any attempt to
+    // open it as a database would fail; it is left byte for byte.
+    let legacy = tmp.path().join("db/ledger.sqlite");
+    std::fs::write(&legacy, b"not a database").expect("write");
+    let home = get(&app, "/");
+    assert_eq!(home.status, 200);
+    assert!(home.body_text().contains(notice), "{}", home.body_text());
+    let entities = get(&app, "/entities/new");
+    assert_eq!(entities.status, 200);
+    assert!(entities.body_text().contains(notice));
+    assert_eq!(std::fs::read(&legacy).expect("read"), b"not a database");
+    std::fs::remove_file(&legacy).expect("remove");
+    assert!(!get(&app, "/").body_text().contains(notice));
+}
+
+#[test]
+fn no_entity_can_take_the_older_ledger_file_name() {
+    let tmp = Tmp::new("ledger-slug");
+    let app = app(tmp.path());
+    create_entity(&app, "Example Household");
+    for name in ["Ledger", "  LEDGER ", "ledger!"] {
+        let response = post_form(&app, "/entities", &[("name", name)]);
+        assert_eq!(response.status, 400, "{name}");
+        assert!(
+            response
+                .body_text()
+                .contains("the short name ledger is reserved"),
+            "{}",
+            response.body_text()
+        );
+        assert!(!tmp.path().join("db/ledger.sqlite").exists());
+    }
+    // Same with the older file present: it is refused and left alone.
+    std::fs::write(tmp.path().join("db/ledger.sqlite"), b"older").expect("write");
+    let response = post_form(&app, "/entities", &[("name", "Ledger")]);
+    assert_eq!(response.status, 400);
+    assert!(response.body_text().contains("reserved"));
+    assert_eq!(
+        std::fs::read(tmp.path().join("db/ledger.sqlite")).expect("read"),
+        b"older"
+    );
+    // A name that only starts with it is fine.
+    let slug = create_entity(&app, "Ledger Books");
+    assert_eq!(slug, "ledger-books");
+    assert_eq!(entity_count(tmp.path()), 2);
 }

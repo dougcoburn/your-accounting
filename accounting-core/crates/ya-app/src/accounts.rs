@@ -2,13 +2,15 @@
 //!
 //! Creating a transparent financial account also creates its ledger account
 //! in the same commit (owner decision for `ya serve`). The ledger kind
-//! follows ADR 0008: checking, savings, cash-like -> `cash` (asset); credit
+//! follows ADR 0008: checking, savings, cash, store credit -> `cash` (asset); credit
 //! card -> `card` (liability); loan -> `loan` (liability); brokerage,
-//! retirement, HSA -> `investment` (asset); real estate, vehicle, other asset
-//! -> `fixed_asset` (asset).
+//! retirement, HSA -> `investment` (asset); real estate, vehicle ->
+//! `fixed_asset` (asset: property whose value is tracked over time from
+//! estimates); gift card, other asset -> `other_asset` (asset; schema
+//! migration 2).
 //!
-//! Tracking mode (ADR 0005): HSA is always transparent. Brokerage and cash
-//! may be black box. Every other kind is transparent in month 1. A black-box
+//! Tracking mode (ADR 0005, amended 2026-11-29): black box is for cash only.
+//! Every other kind, brokerage and HSA included, is transparent. A black-box
 //! account "has no tracking asset; it always reads zero" (ADR 0005 amendment),
 //! so it gets no backing ledger account here.
 
@@ -33,8 +35,8 @@ pub const KINDS: &[(&str, &str)] = &[
     ("cash", "Cash"),
     ("gift_card", "Gift card"),
     ("store_credit", "Store credit"),
-    ("real_estate", "Real estate"),
-    ("vehicle", "Vehicle"),
+    ("real_estate", "Real estate (fixed asset)"),
+    ("vehicle", "Vehicle (fixed asset)"),
     ("other_asset", "Other asset"),
     ("other_liability", "Other liability"),
 ];
@@ -42,19 +44,47 @@ pub const KINDS: &[(&str, &str)] = &[
 pub fn ledger_for(kind: FinancialKind) -> (AccountType, LedgerKind) {
     use FinancialKind as F;
     match kind {
-        F::Checking | F::Savings | F::Cash | F::GiftCard | F::StoreCredit => {
+        F::Checking | F::Savings | F::Cash | F::StoreCredit => {
             (AccountType::Asset, LedgerKind::Cash)
         }
         F::CreditCard => (AccountType::Liability, LedgerKind::Card),
         F::Loan | F::OtherLiability => (AccountType::Liability, LedgerKind::Loan),
         F::Brokerage | F::Retirement | F::Hsa => (AccountType::Asset, LedgerKind::Investment),
-        F::RealEstate | F::Vehicle | F::OtherAsset => (AccountType::Asset, LedgerKind::FixedAsset),
+        F::RealEstate | F::Vehicle => (AccountType::Asset, LedgerKind::FixedAsset),
+        F::GiftCard | F::OtherAsset => (AccountType::Asset, LedgerKind::OtherAsset),
     }
 }
 
-/// Whether the user may pick black box for this kind.
+/// Whether the user may pick black box for this kind: cash only (the
+/// kernel's `TrackingMode::allowed_for` is the rule; this mirrors it).
 pub fn black_box_allowed(kind: FinancialKind) -> bool {
-    matches!(kind, FinancialKind::Brokerage | FinancialKind::Cash)
+    TrackingMode::BlackBox.allowed_for(kind)
+}
+
+/// Why an existing row no longer fits the current rules, if it does not:
+/// a black-box account of a kind other than cash, or a ledger account of a
+/// kind the current mapping would not choose (both allowed by migration 1).
+/// Such rows stay as created; nothing rewrites them.
+pub fn legacy_note(account: &FinancialAccountRow, ledger: &[LedgerAccountRow]) -> Option<String> {
+    let kind = FinancialKind::parse(&account.kind).ok()?;
+    if account.tracking_mode == TrackingMode::BlackBox.as_str() && !black_box_allowed(kind) {
+        return Some(format!(
+            "black box, which is now for cash only; kept as created ({} accounts are transparent)",
+            account.kind
+        ));
+    }
+    let (_, expected) = ledger_for(kind);
+    ledger
+        .iter()
+        .find(|row| row.kind != expected.as_str())
+        .map(|row| {
+            format!(
+                "ledger kind {} was chosen under the earlier rule; new {} accounts get {}",
+                row.kind,
+                account.kind,
+                expected.as_str()
+            )
+        })
 }
 
 /// The financial kind a statement's `kind` suggests (`deposit`, `card`, `loan`).
@@ -101,7 +131,7 @@ pub fn create_account(kernel: &mut Kernel, form: &AccountForm) -> Result<Created
     if mode == TrackingMode::BlackBox && !black_box_allowed(kind) {
         return Err(AppError::new(
             "tracking_mode",
-            "only brokerage and cash accounts can be black box; HSA and the rest are transparent",
+            "black box is for cash accounts only; brokerage, HSA and every other kind are transparent",
         ));
     }
     let last4 = form.last4.trim();

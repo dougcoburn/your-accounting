@@ -1105,3 +1105,30 @@ fn import_statement_sections_imports_only_the_chosen_sections() {
     assert_eq!(report.inserted, 2);
     assert_eq!(kernel.observation_count().expect("count"), 2);
 }
+
+#[test]
+fn repoint_config_text_changes_only_that_accounts_entity_lines() {
+    let text = "# local mapping\nfeed_id = \"01M8M07KSVA7BFX8QBENV0AE14\"\nfeed_name = \"Bank statements\"\n\n\
+[[account]]\nbank = \"example\"\nkind = \"deposit\"\nkey = \"1234\" # printed last 4\n\
+financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+[[account]]\nbank = \"example\"\nkind = \"card\"\nkey = \"5588\"\n\
+financial_account_id = \"01M8M07KT6RXKFDZQ9PEQDSKQQ\"\n\n\
+[[account]]\nbank = \"other\"\nkind = \"deposit\"\nkey = \"acct-a\"\n\
+financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\n";
+    let (out, changed) =
+        statement_adapter::repoint_config_text(text, "01M8M07KSMJXR9M4MB33Y9V39M", "acme-llc")
+            .expect("repoint");
+    assert_eq!(changed, 2);
+    let expected = text
+        .replace("entity = \"example-household\"", "entity = \"acme-llc\"")
+        .replace(
+            "key = \"acct-a\"\nfinancial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\n",
+            "key = \"acct-a\"\nfinancial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"acme-llc\"\n",
+        );
+    assert_eq!(out, expected);
+    let (same, none) =
+        statement_adapter::repoint_config_text(text, "01M8M07KSMJXR9M4MB33Y9V39Z", "acme-llc")
+            .expect("no rows");
+    assert_eq!((same.as_str(), none), (text, 0));
+    assert!(statement_adapter::repoint_config_text(text, "x", "bad\"slug").is_err());
+}

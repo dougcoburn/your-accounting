@@ -49,6 +49,10 @@ pub struct SectionResult {
     pub last4: Option<String>,
     /// The entity this section was routed to, when routing got that far.
     pub entity: Option<RegisteredEntity>,
+    /// No opening and no closing balance printed: a pass-through ("via")
+    /// service such as a payment courier, not an account that holds money.
+    /// The upload page does not offer to create an account for it.
+    pub pass_through: bool,
     pub status: SectionStatus,
 }
 
@@ -68,6 +72,32 @@ impl RoutedFile {
             .iter()
             .any(|section| section.status == SectionStatus::Unmapped)
     }
+}
+
+/// Per account section of an extracted statement: true when its summary
+/// prints none of the opening, closing or new balance (the statement
+/// adapter's pass-through case: opening 0, closing 0). Read-only; the
+/// adapter itself is unchanged.
+pub fn pass_through_sections(json: &str) -> Vec<bool> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(accounts) = doc.get("accounts").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    accounts
+        .iter()
+        .map(|account| {
+            let summary = account.get("summary");
+            ["beginning_balance", "ending_balance", "new_balance"]
+                .iter()
+                .all(|key| {
+                    summary
+                        .and_then(|map| map.get(*key))
+                        .is_none_or(|v| v.is_null())
+                })
+        })
+        .collect()
 }
 
 /// The entity a config row routes to: its own `entity`, else the default,
@@ -120,8 +150,10 @@ pub fn import_routed(
                 continue;
             }
         };
+        let pass_through = pass_through_sections(&json);
         for (section, account) in accounts.into_iter().enumerate() {
             let mut result = SectionResult {
+                pass_through: pass_through.get(section).copied().unwrap_or(false),
                 section,
                 bank: account.bank.clone(),
                 kind: account.kind.clone(),

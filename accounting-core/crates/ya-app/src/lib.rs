@@ -24,6 +24,7 @@ pub mod intake;
 pub mod mcp;
 pub mod multipart;
 pub mod registry;
+pub mod relocate;
 pub mod routing;
 pub mod service;
 pub mod web;
