@@ -1,6 +1,7 @@
 # ADR 0008: Kernel is pure double-entry; categories are income/expense ledger accounts
 
 Status: Accepted (2026-11-22, Doug; amended 2026-11-26, Doug; non-taxable flag 2026-11-28)
+Amended: 2026-11-29 (owner): ledger kind `other_asset`.
 
 ## Context
 Spec v0.2 split the books in two: balance-sheet lines lived in `journal_postings`, while income and expense lived in a separate `allocations` table keyed to a `categories` tree. A purchase therefore never appeared in the journal as "debit expense, credit card liability", and the balance (Assets = Liabilities + Equity + Income - Expenses) could not be proved from postings alone. Doug expected ordinary double-entry in the kernel.
@@ -37,3 +38,9 @@ This follows ADR 0004's 2026-11-26 amendment: one database is one entity, so led
 ## Amendment (2026-11-28, Doug): home of the non-taxable flag
 - Tax treatment (non-taxable income such as Household contributions or a Non-taxable fringe benefit; non-deductible expense such as the contributor's Household contribution) is **category metadata in the recipes context's category registry**. The **black-box** marker on Black-box outflow and Black-box inflow (ADR 0013 §5), which reports them separately from regular spending, lives in the same place. It is not a sixth Account type and not a kernel column, and the kernel never reads it. Its storage is specified when the registry is built.
 - The fringe-benefit gross-up stays as decided: compensation plus an equal expense or transfer, one balanced pair inside the earner's own books (INV-001).
+
+## Amendment (2026-11-29, owner, PR 91): ledger kind `other_asset`
+- New asset sub-kind `other_asset`, which may back a financial account. Financial kind `other_asset` maps to it and only to it.
+- `fixed_asset` now backs `real_estate` and `vehicle` only (ADR 0005 amendment 2026-11-29). `cash` no longer backs `other_asset`.
+- Mapping (financial kind → ledger kind): checking, savings, cash, gift_card, store_credit → `cash`; credit_card → `card`; loan, other_liability → `loan`; brokerage, retirement, hsa → `investment`; real_estate, vehicle → `fixed_asset`; other_asset → `other_asset`.
+- Schema migration 2 (`docs/schema-v2-migration-2.sql`) rebuilds `ledger_accounts` to widen its CHECKs; rows are copied unchanged. A migration-1 ledger account that backed an `other_asset` account with `cash` or `fixed_asset` stays as it is.

@@ -1,5 +1,5 @@
 -- =============================================================================
--- your-accounting kernel schema v2 (migration 1)
+-- your-accounting kernel schema v2 (migration 2)
 -- =============================================================================
 -- Status: Proposed (U15, 2026-11-22). Replaces docs/schema-v0.2.sql.
 -- U17 (2026-11-26): adds kernel_state and commits.kind 'freeze' (kernel spec §3.13).
@@ -7,6 +7,14 @@
 -- 2026-11-26). ledger_accounts and journal_postings do not carry entity_id.
 -- Fresh migration 1: no real database exists, so there is no data migration
 -- from v0.2. The SPEC "upgraded DB" acceptance runs start at v2.
+-- Migration 2 (2026-11-29, owner decisions on PR 91): ledger kind
+-- 'other_asset' for the financial kind other_asset (no longer cash or
+-- fixed_asset); fixed_asset is real estate and vehicles only; black box is for
+-- cash accounts only (ADR 0005 amendment 2026-11-29). This file is the full
+-- schema for a NEW database (user_version 2). An existing migration-1 database
+-- is upgraded by docs/schema-v2-migration-2.sql, which the kernel applies on
+-- open; it must leave the same schema as this file (kernel test
+-- migration_2_matches_the_fresh_schema).
 --
 -- Applies:
 --   ADR 0002 + amendment  append-only journal; recorded_at, reverses_id, and a
@@ -61,7 +69,7 @@
 -- =============================================================================
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE schema_migrations (
     version     INTEGER PRIMARY KEY CHECK (version >= 1),
@@ -201,7 +209,7 @@ CREATE TABLE ledger_accounts (
     id                   TEXT PRIMARY KEY CHECK (length(id) = 26 AND id NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*'),
     financial_account_id TEXT REFERENCES financial_accounts(id),
     account_type         TEXT NOT NULL CHECK (account_type IN ('asset','liability','equity','income','expense')),
-    kind                 TEXT NOT NULL CHECK (kind IN ('cash','card','loan','investment','fixed_asset','receivable','payable','clearing','opening_equity','equity','category')),
+    kind                 TEXT NOT NULL CHECK (kind IN ('cash','card','loan','investment','fixed_asset','other_asset','receivable','payable','clearing','opening_equity','equity','category')),
     parent_id            TEXT REFERENCES ledger_accounts(id),
     name                 TEXT NOT NULL CHECK (length(name) > 0),
     created_at           TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
@@ -211,12 +219,12 @@ CREATE TABLE ledger_accounts (
     CHECK (parent_id IS NULL OR kind = 'category'),
     CHECK (parent_id IS NULL OR parent_id <> id),
     -- ADR 0008: kind is consistent with the account type
-    CHECK (kind NOT IN ('cash','investment','fixed_asset','receivable') OR account_type = 'asset'),
+    CHECK (kind NOT IN ('cash','investment','fixed_asset','other_asset','receivable') OR account_type = 'asset'),
     CHECK (kind NOT IN ('card','loan','payable') OR account_type = 'liability'),
     CHECK (kind NOT IN ('opening_equity','equity') OR account_type = 'equity'),
     CHECK (kind <> 'clearing' OR account_type IN ('asset','liability')),
     -- ADR 0008: only balance-sheet account kinds are backed by a financial account
-    CHECK (financial_account_id IS NULL OR kind IN ('cash','card','loan','investment','fixed_asset'))
+    CHECK (financial_account_id IS NULL OR kind IN ('cash','card','loan','investment','fixed_asset','other_asset'))
 ) STRICT;
 CREATE INDEX ledger_accounts_children ON ledger_accounts(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX ledger_accounts_financial ON ledger_accounts(financial_account_id) WHERE financial_account_id IS NOT NULL;
@@ -652,14 +660,23 @@ WHEN NEW.parent_id IS NOT NULL AND (
 BEGIN SELECT RAISE(ABORT, 'INV-003/ADR 0008: category parent must be a same-type category with no postings'); END;
 
 -- ADR 0008: a financial-account-backed ledger account matches the account's nature.
+-- Migration 2: other_asset has its own ledger kind; fixed_asset is real estate
+-- and vehicles only (values tracked over time from estimates, ADR 0005).
 CREATE TRIGGER ledger_accounts_financial_kind BEFORE INSERT ON ledger_accounts
 WHEN NEW.financial_account_id IS NOT NULL AND NOT (
-     (NEW.kind = 'cash'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('checking','savings','cash','gift_card','store_credit','other_asset'))
+     (NEW.kind = 'cash'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('checking','savings','cash','gift_card','store_credit'))
   OR (NEW.kind = 'card'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) = 'credit_card')
   OR (NEW.kind = 'loan'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('loan','other_liability'))
   OR (NEW.kind = 'investment'  AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('brokerage','retirement','hsa'))
-  OR (NEW.kind = 'fixed_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('real_estate','vehicle','other_asset')))
+  OR (NEW.kind = 'fixed_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('real_estate','vehicle'))
+  OR (NEW.kind = 'other_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) = 'other_asset'))
 BEGIN SELECT RAISE(ABORT, 'ADR 0008: ledger kind does not match the financial account kind'); END;
+
+-- ADR 0005 amendment 2026-11-29 (migration 2): black box is for cash accounts
+-- only. Insert-only, so a black-box row written under migration 1 stays readable.
+CREATE TRIGGER financial_accounts_black_box_cash BEFORE INSERT ON financial_accounts
+WHEN NEW.tracking_mode = 'black_box' AND NEW.kind <> 'cash'
+BEGIN SELECT RAISE(ABORT, 'ADR 0005: black box is for cash accounts only'); END;
 
 
 -- --- Append-only tables: no UPDATE, no DELETE (ADR 0002) ----------------------

@@ -792,6 +792,12 @@ pub fn move_account(
             ));
         }
     }
+    let ledger = source_kernel.ledger_accounts_for_financial_account(account_id)?;
+    if let Some(note) = crate::accounts::legacy_note(&account, &ledger) {
+        reasons.push(format!(
+            "it was created under an earlier rule ({note}), and a new copy in another entity must follow the current one"
+        ));
+    }
     drop(source_kernel);
     drop(target_kernel);
 

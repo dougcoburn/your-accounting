@@ -1,7 +1,7 @@
 # Kernel interface specification
 
 **Status:** Proposed (U16, 2026-11-26). Docs only. No implementation in this change.
-**Storage:** `docs/schema-v2.sql` (migration 1). Smoke backstop: `docs/schema-v2-smoke.sh` (synthetic data only).
+**Storage:** `docs/schema-v2.sql` (migration 2; a migration-1 database is upgraded on open by `docs/schema-v2-migration-2.sql`, see §8.17). Smoke backstop: `docs/schema-v2-smoke.sh` (synthetic data only).
 **Normative neighbors:** `docs/SPEC-v2-delta.md` (especially §3 and §5), `docs/adr/0001`–`0008`, `docs/SPEC.md`, `GLOSSARY.md`, `docs/design/MAP.md`.
 
 **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative. This file is the contract for the per-entity kernel that sits on schema v2. It is not a recipe catalog and it is not a storage driver.
@@ -583,6 +583,7 @@ RAISE text is matched as a substring. The adapter maps it and then discards it.
 | `opposite-side posting to the purchase` | `RefundShapeInvalid` | user error |
 | `INV-015: refund links exceed` | `RefundCapExceeded` | user error |
 | `valuation snapshots only on non-cash` | `ValuationNotAllowed` | user error |
+| `black box is for cash accounts only` | `InvalidShape` token `tracking_mode` | user error. The kernel checks first (`TrackingMode::allowed_for`, ADR 0005 amendment 2026-11-29); the trigger is the backstop. |
 | `rename target does not exist` | `RenameTargetMissing` | user error |
 | `commit already sealed` | `CommitSealed` | user error |
 | `are never updated` or `are never deleted` or `is immutable` or `is never deleted` or `are immutable` | `AppendOnlyViolation` | user error |
@@ -795,7 +796,15 @@ Doug, 2026-11-26: tags, evidence (file) links, observation links, and refund lin
 
 Choice: owners are observation import (`feeds`, `import_runs`, `observations`, `observation_voids`, `posting_observations`, evidence tables and `evidence_links`), recipes (`refund_links`), and the application (`tags`, `posting_tags`). `docs/schema-v2.sql` is unchanged; its triggers on those tables are storage backstops owned by those contexts. Decided (Doug, 2026-11-26, ADR 0011 option (i)): context rows commit in the kernel's transaction through the two-method participant hook in §3.14. A separate post-commit transaction and a separate application database were rejected.
 
+### 8.17 Schema migrations
+
+`docs/schema-v2.sql` is the full schema for a new database and sets `PRAGMA user_version` to the current version (2). Each later change ships as `docs/schema-v2-migration-N.sql`, which upgrades a version N-1 database to exactly that schema. `open()` reads `user_version`: the current version opens as before; version 1 gets migration 2 in one transaction (foreign keys off and legacy ALTER TABLE on, SQLite's table-rebuild procedure), then `PRAGMA foreign_key_check` must be empty, and a `schema_migrations` row with the injected clock's time is appended; any failure rolls back and `open()` returns `StorageFault`. Any other version, including a newer one, is refused with `StorageFault` and never written. Migrations copy rows unchanged; they never rewrite history. The prior-version schema is kept as a test fixture (`accounting-kernel/tests/fixtures/schema-v2-at-migration-1.sql`), and both the kernel test `migration_2_matches_the_fresh_schema` and `docs/schema-v2-smoke.sh` check that a migrated database and a fresh one have the same schema.
+
 ## 9. Changelog
+
+### 2026-11-29 — Migration 2: `other_asset` ledger kind; black box is cash only
+
+Owner decisions on PR 91 (Q2 reversed, Q5). Ledger kind `other_asset` (asset; may back a financial account) is added, and financial kind `other_asset` maps only to it. `fixed_asset` backs `real_estate` and `vehicle` only. `create_financial_account` refuses black box for any kind but `cash` (`InvalidShape` token `tracking_mode`), with the insert-only trigger `financial_accounts_black_box_cash` as backstop (§4.3 RAISE row added). Existing rows are kept. See §8.17, ADR 0005 and ADR 0008 amendments of 2026-11-29.
 
 ### 2026-11-27 — ADR 0012 accepted
 

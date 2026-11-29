@@ -26,6 +26,10 @@ use crate::v2::types::{
 };
 
 const SCHEMA_SQL: &str = include_str!("../../../../../docs/schema-v2.sql");
+/// Upgrades a migration-1 database to `SCHEMA_SQL` (user_version 2).
+const MIGRATION_2_SQL: &str = include_str!("../../../../../docs/schema-v2-migration-2.sql");
+/// The `PRAGMA user_version` that `SCHEMA_SQL` sets.
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub use crate::v2::participant::Subject;
 
@@ -398,7 +402,8 @@ impl Kernel {
             Connection::open(path).map_err(|_| Error::new(Code::StorageFault, &[], vec![]))?;
         conn.busy_timeout(Duration::from_millis(0))
             .map_err(|_| Error::new(Code::StorageFault, &[], vec![]))?;
-        ensure_schema(&conn)?;
+        let mut clock = clock;
+        ensure_schema(&conn, clock.as_mut())?;
         let pragma = if enable_foreign_keys {
             "PRAGMA foreign_keys = ON"
         } else {
@@ -1427,6 +1432,9 @@ impl Transaction<'_> {
             None => {}
             Some(last4) if last4.len() == 4 && last4.bytes().all(|b| b.is_ascii_digit()) => {}
             Some(_) => return Err(self.fail(shape("last4"))),
+        }
+        if !new.tracking_mode.allowed_for(new.kind) {
+            return Err(self.fail(shape("tracking_mode")));
         }
         let institution = new.institution.filter(|value| !value.is_empty());
         let id = self.allocate(new.id)?;
@@ -2750,7 +2758,7 @@ fn owned_tables(participant: &dyn ContextParticipant) -> Vec<String> {
         .collect()
 }
 
-fn ensure_schema(conn: &Connection) -> Result<(), Error> {
+fn ensure_schema(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> {
     let tables: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -2770,11 +2778,56 @@ fn ensure_schema(conn: &Connection) -> Result<(), Error> {
             |row| row.get(0),
         )
         .map_err(|_| Error::new(Code::StorageFault, &[], vec![]))?;
-    if freeze == 1 {
-        Ok(())
-    } else {
-        Err(Error::new(Code::StorageFault, &[], vec![]))
+    if freeze != 1 {
+        return Err(Error::new(Code::StorageFault, &[], vec![]));
     }
+    let fault = |_| Error::new(Code::StorageFault, &[], vec![]);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(fault)?;
+    match version {
+        SCHEMA_VERSION => Ok(()),
+        1 => migrate_to_2(conn, clock),
+        // 0 or a newer schema than this binary knows: never write to it.
+        _ => Err(Error::new(Code::StorageFault, &[], vec![])),
+    }
+}
+
+/// Apply docs/schema-v2-migration-2.sql in one transaction (SQLite's table
+/// rebuild procedure: foreign keys off, legacy ALTER TABLE on), check foreign
+/// keys, and record it in `schema_migrations`. Any failure rolls back and
+/// leaves the migration-1 database as it was.
+fn migrate_to_2(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> {
+    let fault = |_| Error::new(Code::StorageFault, &["migration 2"], vec![]);
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;")
+        .map_err(fault)?;
+    let applied = (|| -> Result<(), Error> {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(fault)?;
+        let body = (|| -> Result<(), Error> {
+            conn.execute_batch(MIGRATION_2_SQL).map_err(fault)?;
+            let broken: i64 = conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
+                .map_err(fault)?;
+            if broken != 0 {
+                return Err(Error::new(Code::StorageFault, &["migration 2"], vec![]));
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
+                [clock.now_utc()],
+            )
+            .map_err(fault)?;
+            conn.execute_batch("COMMIT").map_err(fault)
+        })();
+        if body.is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        body
+    })();
+    conn.execute_batch("PRAGMA legacy_alter_table = OFF;")
+        .map_err(fault)?;
+    applied
 }
 
 fn read_fk(conn: &Connection) -> Result<i64, Error> {

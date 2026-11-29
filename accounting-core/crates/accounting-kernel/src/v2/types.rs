@@ -143,7 +143,10 @@ pub enum LedgerKind {
     Card,
     Loan,
     Investment,
+    /// Real estate and vehicles: values tracked over time from estimates (ADR 0005).
     FixedAsset,
+    /// Any other owned asset, e.g. a balance held with a merchant (migration 2).
+    OtherAsset,
     Receivable,
     Payable,
     Clearing,
@@ -160,6 +163,7 @@ impl LedgerKind {
             Self::Loan => "loan",
             Self::Investment => "investment",
             Self::FixedAsset => "fixed_asset",
+            Self::OtherAsset => "other_asset",
             Self::Receivable => "receivable",
             Self::Payable => "payable",
             Self::Clearing => "clearing",
@@ -176,6 +180,7 @@ impl LedgerKind {
             "loan" => Ok(Self::Loan),
             "investment" => Ok(Self::Investment),
             "fixed_asset" => Ok(Self::FixedAsset),
+            "other_asset" => Ok(Self::OtherAsset),
             "receivable" => Ok(Self::Receivable),
             "payable" => Ok(Self::Payable),
             "clearing" => Ok(Self::Clearing),
@@ -190,9 +195,11 @@ impl LedgerKind {
         let category = matches!(account_type, AccountType::Income | AccountType::Expense);
         match self {
             Self::Category => category,
-            Self::Cash | Self::Investment | Self::FixedAsset | Self::Receivable => {
-                account_type == AccountType::Asset
-            }
+            Self::Cash
+            | Self::Investment
+            | Self::FixedAsset
+            | Self::OtherAsset
+            | Self::Receivable => account_type == AccountType::Asset,
             Self::Card | Self::Loan | Self::Payable => account_type == AccountType::Liability,
             Self::OpeningEquity | Self::Equity => account_type == AccountType::Equity,
             Self::Clearing => matches!(account_type, AccountType::Asset | AccountType::Liability),
@@ -202,7 +209,12 @@ impl LedgerKind {
     pub fn allows_financial_account(self) -> bool {
         matches!(
             self,
-            Self::Cash | Self::Card | Self::Loan | Self::Investment | Self::FixedAsset
+            Self::Cash
+                | Self::Card
+                | Self::Loan
+                | Self::Investment
+                | Self::FixedAsset
+                | Self::OtherAsset
         )
     }
 }
@@ -275,7 +287,6 @@ pub fn ledger_matches_financial(ledger: LedgerKind, financial: FinancialKind) ->
                 | FinancialKind::Cash
                 | FinancialKind::GiftCard
                 | FinancialKind::StoreCredit
-                | FinancialKind::OtherAsset
         ),
         LedgerKind::Card => financial == FinancialKind::CreditCard,
         LedgerKind::Loan => matches!(
@@ -286,10 +297,13 @@ pub fn ledger_matches_financial(ledger: LedgerKind, financial: FinancialKind) ->
             financial,
             FinancialKind::Brokerage | FinancialKind::Retirement | FinancialKind::Hsa
         ),
-        LedgerKind::FixedAsset => matches!(
-            financial,
-            FinancialKind::RealEstate | FinancialKind::Vehicle | FinancialKind::OtherAsset
-        ),
+        LedgerKind::FixedAsset => {
+            matches!(
+                financial,
+                FinancialKind::RealEstate | FinancialKind::Vehicle
+            )
+        }
+        LedgerKind::OtherAsset => financial == FinancialKind::OtherAsset,
         _ => false,
     }
 }
@@ -301,6 +315,12 @@ pub enum TrackingMode {
 }
 
 impl TrackingMode {
+    /// ADR 0005 amendment 2026-11-29: black box is for cash accounts only;
+    /// every other kind (brokerage included) is transparent.
+    pub fn allowed_for(self, kind: FinancialKind) -> bool {
+        self == Self::Transparent || kind == FinancialKind::Cash
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Transparent => "transparent",
