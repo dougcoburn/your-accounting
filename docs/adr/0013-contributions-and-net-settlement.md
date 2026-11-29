@@ -1,6 +1,6 @@
-# ADR 0013: Contributions are single-entity recipes; forgiveness policy; net settlement is display-only in v1
+# ADR 0013: Contributions are single-entity recipes; forgiveness by direction; net settlement is display-only in v1; black-box flows
 
-Status: Accepted (Doug, 2026-11-28, relayed by Captain after the 2026-11-28 architecture review, findings 1, 2 and 7; addendum the same day: net-settlement commit deferred, forgiveness policy)
+Status: Accepted (Doug, 2026-11-28, relayed by Captain after the 2026-11-28 architecture review, findings 1, 2 and 7; addenda the same day: net-settlement commit deferred, forgiveness policy, forgiveness by direction, black-box correction)
 
 ## Context
 PR #86 added two glossary terms: **Household contributions** (non-taxable income in Household) and **Owner contributions** (equity in a business entity such as Dragonfly). The review found that the contributing entity's side was undefined. Doug is an entity with books, so his outflow, or a paycheck share deposited into a Household account, had no recipe in his own books and would stay in his Worklist. The review also asked how a net settlement of claims running in both directions is booked without a clearing account.
@@ -26,10 +26,20 @@ _Synthetic example_: Doug moves 500 from Checking D (Doug) to Checking A (Househ
 - **Forgiveness as capital contribution (ADR 0001)** is an Owner contribution. Because it closes a claim, both halves post to AR/AP, so it stays a cross-entity recipe: Household Dr Investment in Dragonfly / Cr AR / Dragonfly; Dragonfly Dr AP / Household / Cr Owner contributions. The AR/AP lines are its intercompany postings.
 - **The intercompany definition is not widened.** Only `receivable`/`payable` postings for the counterpart count (ADR 0004). Equity and Investment-in lines never count, so a cash Owner contribution is invisible to the recipe check by design.
 
-### 3. Forgiveness policy (addendum, Doug 2026-11-28)
-- A claim not reimbursed within about **3 months** will most likely be forgiven as a gift to the other entity, per ADR 0001 forgiveness. The 3 months is a **review prompt**: the Open reimbursements panel flags claims older than about 3 months and asks the reviewer to forgive, keep open, or chase payment. Nothing posts automatically; forgiveness is a new event the reviewer commits (ADR 0001, INV-012).
-- **Household forgives a claim on Dragonfly**: booked as an Owner contribution (§2): Household Dr Investment in Dragonfly / Cr AR / Dragonfly; Dragonfly Dr AP / Household / Cr Owner contributions.
-- **Other directions** (Dragonfly forgiving Household, Doug and Household forgiving each other, Doug and Dragonfly forgiving each other) have **no defined booking yet**. ADR 0001 says only that the user picks the treatment at decision time. They are open questions for Doug; recipes must not assume a category for them.
+### 3. Forgiveness policy and booking by direction (addenda, Doug 2026-11-28)
+- A claim not reimbursed within about **3 months** will most likely be forgiven as a gift to the other entity, per ADR 0001 forgiveness. The 3 months is a **review prompt**: the Open reimbursements panel flags claims older than about 3 months, asks the reviewer to forgive, keep open, or chase payment, and **suggests the category by direction** (table below). Nothing posts automatically; forgiveness is a new event the reviewer commits (ADR 0001, INV-012).
+- Every forgiveness closes AR in the forgiving (creditor) entity and AP in the owing (debtor) entity, so it is a cross-entity recipe (ADR 0004): two halves, one `recipe_instance_id`, and the AR/AP lines are the intercompany postings. The intercompany definition is unchanged.
+- Booking by direction (approved, Doug 2026-11-28). "Forgiver" holds the AR; "owing side" holds the AP.
+
+| Direction (forgiver → owing side) | Treatment | Forgiver's half | Owing side's half |
+|---|---|---|---|
+| Doug or Household → Dragonfly | Owner contribution | Dr Investment in Dragonfly / Cr AR / Dragonfly | Dragonfly: Dr AP / <forgiver> / Cr Owner contributions (equity) |
+| Dragonfly → Doug or Household | Owner distribution | Dragonfly: Dr Owner distributions (equity) / Cr AR / <owing side> | Dr AP / Dragonfly / Cr Investment in Dragonfly (return of basis) |
+| Doug → Household | Household contribution | Doug: Dr Household contribution (non-deductible expense) / Cr AR / Household | Household: Dr AP / Doug / Cr Household contributions — Doug (non-taxable income) |
+| Household → Doug | Household gift | Household: Dr Household gift (non-deductible expense) / Cr AR / Doug | Doug: Dr AP / Household / Cr Gift received — Household (non-taxable income) |
+
+- **One-entity viewers.** A viewer who can see only one entity sees only that entity's half, with the other entity shown as a Party (ADR 0003). The recipe check reports the other half as "counterpart not visible", which is information, not a failure. _Synthetic_: Household forgives Dragonfly 300. A Dragonfly-only viewer sees "Dr AP / Household 300, Cr Owner contributions 300; counterparty: Household (party)" and no Household accounts. A Household-only viewer sees "Dr Investment in Dragonfly 300, Cr AR / Dragonfly 300; counterparty: Dragonfly (party)".
+- Parties without books (Esther, Acme Corp) keep ADR 0001's rule: the user picks the treatment at decision time, and only the visible entity's half exists.
 
 ### 4. Net settlement: AR/AP halves, no clearing account (commit deferred; v1 is display-only)
 - **v1 posts nothing** (addendum, Doug 2026-11-28). The app shows the proposed net settlement: both entities' AR/AP halves and the net remainder, as a preview only. Claims are settled in v1 only by reimbursement payments or forgiveness.
@@ -44,20 +54,34 @@ _Synthetic example_: Doug moves 500 from Checking D (Doug) to Checking A (Househ
 
 _Synthetic example_ (future commit; in v1 this is a preview only): Claim 1: Doug owes Household 100. Claim 2: Household owes Doug 40. Household's half: Dr AP / Doug 40 (claim 2), Cr AR / Doug 40 (claim 1). Doug's half mirrors it. A payment of 60 from Doug then settles claim 1's remaining 60. Afterwards both entities' AR/AP with each other are 0, and every AR/AP row names claim 1 or claim 2.
 
+### 5. Black-box flows: no tracking asset (correction, Doug 2026-11-28)
+This supersedes the first relay of decision D, which spoke of a "tracking asset".
+- A black-box account has **no value at any time**; it always reads zero. It has no ledger account of its own, no balance and no valuation snapshot. Its `financial_accounts` row (tracking mode `black_box`) stays only as an identity for feeds and match hints.
+- Money moving from a transparent account into a black-box account is a **transfer-out** cash flow; money coming back is a **transfer-in**. Both are recorded on the transparent account's side only. The treatment is symmetric, with no asset in either direction.
+- **The non-cash leg (INV-001).** Every event still balances. The other leg is a per-entity nominal flow category, reusing the existing black-box category of ADR 0005 and the 2026-11-20 MAP answer (for example "investment contribution"), now split by direction:
+  - **Transfers out (black-box)**: an expense-type Category. A transfer-out posts Dr Transfers out (black-box) / Cr transparent account.
+  - **Transfers in (black-box)**: an income-type Category. A transfer-in posts Dr transparent account / Cr Transfers in (black-box).
+  - Both are ordinary leaf categories (ADR 0008), one per entity and per currency (ADR 0009), with leaves allowed per black-box account (e.g. Transfers out (black-box) — Cash). They carry the category flag **black-box flow**, which excludes them from income and expense totals in reports. The flag lives with the non-taxable flag: category metadata in the recipes context, never read by the kernel (ADR 0008 amendment).
+  - They are not balance-sheet accounts and are never reported as a value held. Their balance is only a period flow total.
+- No balance-sheet account is added, and none is needed: income- and expense-type categories balance every event under INV-001 today. The one consequence is open question 4.
+- _Synthetic_: Checking A sends 200 to Cash (black box) on day 4: Dr Transfers out (black-box) — Cash 200 / Cr Checking A 200. 50 comes back on day 20: Dr Checking A 50 / Cr Transfers in (black-box) — Cash 50. Cash reads 0 throughout.
+
 ## Consequences
 - No new recipe-check status and no change to `event_counterpart_expectations`.
 - Two new expense or asset categories per contributing pair (Household contribution, Investment in Dragonfly). Both are ordinary ledger accounts (ADR 0008).
 - The UX shows both halves of any cross-entity recipe in its journal preview, and only one entity's pair for a contribution.
 - `obligation_settlements` today links a claim to an **event**, not a posting, and has kinds `payment` and `forgiveness` only. INV-021 needs a posting-level link, and the offset needs a kind. Those schema changes wait for the deferred net-settlement commit; v1 needs neither.
-- The Open reimbursements panel needs a claim age and a ~3-month forgiveness prompt (§3).
+- The Open reimbursements panel needs a claim age and a ~3-month forgiveness prompt that suggests the category by direction (§3).
+- New categories: Owner distributions (equity, Dragonfly), Household gift (non-deductible expense, Household), Gift received — Household (non-taxable income, Doug), and Transfers out / Transfers in (black-box) per entity (§5).
 
 ## Open questions for Doug
 Deferred with the net-settlement commit (not needed for v1; one-way doors when that work starts):
 1. **Posting-level claim link.** Default proposal: add `posting_id` to `obligation_settlements` (one row per AR/AP posting) and record the opening AR/AP posting on `obligations`. This is a schema shape change on append-only tables.
 2. **Offset kind.** Default proposal: add settlement kind `offset` beside `payment` and `forgiveness`, rather than recording an offset as a `payment`.
 
-Needed now (forgiveness bookings, §3):
-3. How does a forgiven claim book in each entity's books when the direction is not Household → Dragonfly: Dragonfly → Household, Doug → Household, Household → Doug, Doug → Dragonfly, Dragonfly → Doug?
+Needed now:
+3. **Distribution above basis.** An Owner distribution credits the receiver's Investment in Dragonfly as a return of basis. If a forgiven claim from Dragonfly exceeds the receiver's basis, that asset would go negative. Default until Doug decides: the review prompt warns and does not propose the commit.
+4. **Black-box flows reach equity at close (confirm, reversible).** The black-box flow categories (§5) are nominal accounts, so like every income or expense account their period totals reach equity only through closing (retained earnings per currency, still open in MAP). Confirm that a net outflow to a black box reducing equity at close is intended.
 
 ## Alternatives considered
 - **Contributions as cross-entity recipes with equity or expense lines as intercompany.** Rejected: it widens the ADR 0004 intercompany definition and the recipe check for no gain, since nothing is owed back.

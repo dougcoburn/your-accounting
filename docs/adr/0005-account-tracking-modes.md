@@ -15,8 +15,9 @@ Some destinations (HSA, 401k, brokerage) can be tracked in full or treated as a 
 ## Consequences
 Removes the risk of a plug absorbing unresolved expected items. Pre-tax vs Roth sub-accounts, holdings detail and taxable brokerage dividends are deferred.
 
-## Amendment (2026-11-28, Doug): transfers, transfer-in and transfer-out; dividends
-- **Transfer** = a movement between two transparent accounts within one entity. **Transfer-in / Transfer-out** = a movement into or out of an opaque (black-box) account within the entity, for example cash (GLOSSARY).
-- A **black-box inflow** (money coming back out of a black-box account, UX brief R-13 resolution (c)) is a transfer-out of the black-box account's tracking asset: Dr receiving account, Cr the black-box account. It is not income and not contra-expense.
-- **Open (for Doug):** the Decision above books money sent into a black box "expense-like". A transfer-out credits the black-box account's tracking asset, which implies a transfer-in debits that same asset rather than an expense. Until Doug confirms, recipes keep the expense-like booking for outflows that are expensed on purpose (for example UX brief R-20, an untracked loan), and the mode-switch wizard stays deferred.
+## Amendment (2026-11-28, Doug): transfers, transfer-in and transfer-out; black-box accounts have no value; dividends
+- **Transfer** = a movement between two transparent accounts within one entity.
+- **A black-box account has no value at any time**; it always reads zero. There is no tracking asset and no ledger account for it (this corrects the first relay of this amendment). Money moving into it is a **transfer-out** cash flow and money coming back is a **transfer-in**, both recorded on the transparent account's side only. The treatment is symmetric.
+- The balancing leg is a nominal flow category, not an asset: Dr **Transfers out (black-box)** (expense type) / Cr transparent account, or Dr transparent account / Cr **Transfers in (black-box)** (income type). Both carry the black-box flow flag and are excluded from income and expense totals (ADR 0013 §5). This refines "booked expense-like, e.g. investment contribution" above: that category becomes a leaf of Transfers out (black-box). A black-box inflow is not income and not contra-expense.
+- An untracked loan paid off whole (UX brief R-20) is a real expense, not a black-box flow, and keeps its expense category.
 - **Taxable brokerage dividends stay deferred** (Consequences above, unchanged). Month-1 dividends and interest in tax-advantaged accounts post Dr account (book basis) / Cr investment income on the event's effective date.

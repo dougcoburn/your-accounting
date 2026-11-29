@@ -7,7 +7,7 @@ One imported record of money moving in one account, as reported by a feed. For m
 _Avoid_: transaction (ambiguous with journal entry)
 
 **Feed**:
-A source of Observations (month 1: Monarch CSV export; manual offline extraction for accounts Monarch lacks).
+A source of Observations (month 1: Monarch CSV export; manual offline extraction for accounts Monarch lacks; November, 2026-11-28: the statement extractor, for all accounts).
 
 **Evidence**:
 A document supporting an Observation or interpretation (later: saved bank statements). Not a feed in month 1.
@@ -22,13 +22,18 @@ Determined by a user's access grants, not by the entity. An entity a viewer cann
 Monarch tag Doug uses to fake entities; import maps e-* tags to Accounting entities.
 
 **Reimbursement claim**:
-A receivable (AR), or on the other side a payable (AP), created when an expense is paid on behalf of another entity or party. It is settled by a linked reimbursement payment or closed by a Write-off (forgiveness). A claim not reimbursed within about 3 months will most likely be forgiven as a gift to the other entity; the 3 months is a review prompt, never an automatic posting (Doug 2026-11-28, ADR 0013 §3). Household forgiving a claim on Dragonfly books as an Owner contribution; other forgiveness directions have no defined booking yet. A net settlement offset (below) is display-only in v1. The rules a future net-settlement commit must satisfy (deferred, not v1): every AR/AP posting carries the amount it opens, settles, offsets or writes off on one specific claim and links to that claim, including a payment made out of AP (INV-021); a completed net settlement between two entities leaves each entity's AR/AP with that counterparty at exactly zero per currency (INV-022); no residual may carry from month to month disconnected from its claim (INV-023). _Avoid_: "income", "contra-expense" or "contribution" for a reimbursement.
+A receivable (AR), or on the other side a payable (AP), created when an expense is paid on behalf of another entity or party. It is settled by a linked reimbursement payment or closed by a Write-off (forgiveness). A claim not reimbursed within about 3 months will most likely be forgiven as a gift to the other entity; the 3 months is a review prompt, never an automatic posting (Doug 2026-11-28, ADR 0013 §3). The prompt suggests the forgiveness category by direction (see **Write-off**). A net settlement offset (below) is display-only in v1. The rules a future net-settlement commit must satisfy (deferred, not v1): every AR/AP posting carries the amount it opens, settles, offsets or writes off on one specific claim and links to that claim, including a payment made out of AP (INV-021); a completed net settlement between two entities leaves each entity's AR/AP with that counterparty at exactly zero per currency (INV-022); no residual may carry from month to month disconnected from its claim (INV-023). _Avoid_: "income", "contra-expense" or "contribution" for a reimbursement.
 
 **Net settlement** (ADR 0013, 2026-11-28; **display-only in v1**, commit deferred):
 In v1 the app shows the proposed halves and the net remainder and posts nothing. The future commit is a cross-entity recipe (ADR 0004: two halves, one `recipe_instance_id`) that offsets open claims running in both directions between two entities. Each half posts Dr AP / <other entity>, Cr AR / <other entity> in its own books for the offset amount, with no cash and no clearing account; only the net remainder moves as a normal reimbursement payment. _Example_ (synthetic): A owes B 100 and B owes A 30. Offset 30, then a payment of 70 settles the rest, and both entities' AR/AP with each other end at 0.
 
 **Write-off**:
-Closing (forgiving) an unpaid Reimbursement claim by reclassifying it as a new event (e.g. as a gift to the other entity, or as a capital contribution, which is an Owner contribution; ADR 0001, ADR 0013 §3). Policy: claims unpaid after about 3 months are prompted for review and most likely forgiven as a gift; nothing posts automatically. Defined booking so far: Household forgiving Dragonfly = Owner contribution (Household Dr Investment in Dragonfly / Cr AR / Dragonfly; Dragonfly Dr AP / Household / Cr Owner contributions). Other directions are open questions for Doug.
+Closing (forgiving) an unpaid Reimbursement claim by reclassifying it as a new event (e.g. as a gift to the other entity, or as a capital contribution, which is an Owner contribution; ADR 0001, ADR 0013 §3). Policy: claims unpaid after about 3 months are prompted for review and most likely forgiven as a gift; nothing posts automatically. Booking by direction (Doug 2026-11-28; the forgiver holds the AR, the owing side the AP; each is a cross-entity recipe, ADR 0013 §3):
+- **Toward Dragonfly** (from Doug or Household) = **Owner contribution**: forgiver Dr Investment in Dragonfly / Cr AR / Dragonfly; Dragonfly Dr AP / <forgiver> / Cr Owner contributions.
+- **From Dragonfly** (to Doug or Household) = **Owner distribution**: Dragonfly Dr Owner distributions / Cr AR / <owing side>; owing side Dr AP / Dragonfly / Cr Investment in Dragonfly (return of basis).
+- **Doug → Household** = **Household contribution**: Doug Dr Household contribution (non-deductible expense) / Cr AR / Household; Household Dr AP / Doug / Cr Household contributions — Doug (non-taxable income).
+- **Household → Doug** = **Household gift**: Household Dr Household gift (non-deductible expense) / Cr AR / Doug; Doug Dr AP / Household / Cr Gift received — Household (non-taxable income).
+A viewer who sees only one entity sees only that entity's half, with the other entity as a Party label. Parties without books (Esther, Acme Corp): the user picks the treatment (ADR 0001).
 
 **Expected movement**:
 A movement a recipe says must exist in another account (e.g. HSA receipt for a payroll deduction) that has not been observed. Shown as an unreviewed (draft) register item in its own uncommitted group until its counterpart exists; never parked in committed clearing (ADR 0006).
@@ -40,13 +45,16 @@ Unreviewed (no recipe chosen), Interpreted (draft: recipe chosen, group not yet 
 Observed while at least one live observation link points at the line. Expected when none does. A link is live while its observation has no void tombstone. Voiding the only live link makes the line Expected. Voiding one of two duplicate observations leaves the line Observed.
 
 **Tracking mode** (of a financial account):
-Transparent (balance tracked; money in and out between two transparent accounts is a **Transfer**) or Black box (an opaque account such as cash, also called a black-box account; nothing inside is tracked). Money into a black-box account is a **Transfer-in**; money back out of it is a **Transfer-out** of its tracking asset (2026-11-28; see the ADR 0005 amendment). Changed only through the mode-switch wizard. The former separate entry "Black-box account" is folded in here.
+Transparent (balance tracked; money between two transparent accounts is a **Transfer**) or Black box (an opaque account such as cash, also called a black-box account). A black-box account **has no value at any time and always reads zero**: no ledger account, no tracking asset, no valuation snapshot (Doug 2026-11-28). Money moving into it is a **Transfer-out** and money coming back is a **Transfer-in**, recorded on the transparent account's side only. Changed only through the mode-switch wizard. The former separate entry "Black-box account" is folded in here.
 
 **Transfer** (2026-11-28, Doug):
 A movement between two transparent accounts within one entity, such as Checking A to Card B (`card_payoff`) or Checking A to Brokerage C (`internal_transfer`). It is never income, expense or contra-expense. `card_payoff` is kept as its own recipe type, a specialization of `internal_transfer` with the same posting shape plus its own match hints and statement-balance comparison (ADR 0006). _Avoid_: "transfer" for a movement between two entities (that is a Reimbursement claim, a Household contribution or an Owner contribution).
 
-**Transfer-in / Transfer-out** (2026-11-28, Doug):
-A movement into (transfer-in) or out of (transfer-out) an opaque, black-box account within the same entity, such as cash. A black-box inflow, for example cash deposited back into Checking A, is a transfer-out of the black-box account's tracking asset: Dr Checking A, Cr <black-box account>. It is not income and not contra-expense (R-13 resolution (c)).
+**Transfer-out / Transfer-in** (black-box flows; 2026-11-28, Doug, corrected the same day):
+A cash flow between a transparent account and a black-box account in the same entity, recorded on the transparent side only. **Transfer-out**: money leaves the transparent account into the black box (Dr Transfers out (black-box) / Cr transparent account). **Transfer-in**: money comes back (Dr transparent account / Cr Transfers in (black-box)). Not income, not expense in totals, not contra-expense. _Synthetic_: Checking A to Cash 200 is a transfer-out; 50 back is a transfer-in; Cash reads 0 throughout.
+
+**Black-box flow category** (Transfers out (black-box), Transfers in (black-box); ADR 0013 §5):
+The balancing leg of a black-box flow, so every event still balances (INV-001). Transfers out (black-box) is an expense-type Category and Transfers in (black-box) an income-type Category, one per entity and currency, with optional leaves per black-box account (e.g. "investment contribution", "— Cash"). They carry the **black-box flow** flag (category metadata, like the Non-taxable flag), which excludes them from income and expense totals. They are nominal: never a balance-sheet account, never reported as a value held.
 
 **Ledger account**:
 An account in one entity's books that postings hit. Has exactly one Account type. Financial accounts (checking, card) map to asset/liability ledger accounts; Categories are income/expense ledger accounts (ADR 0008).
@@ -67,7 +75,7 @@ Spec v0.2's separate P&L record. Replaced by ordinary postings to Category accou
 A credit posting to the original expense category that reduces it rather than counting as income. _Avoid_: "income" or "reward" for card-perk credits (implies taxability).
 
 **Income**:
-Reserved for inflows that are genuinely earned or received (wages, interest, business revenue). Not refunds, reimbursements, transfers or transfer-outs. In Household, party deposits that fund Household are a separate non-taxable income category (see **Household contributions**). In Dragonfly, income is reserved for business revenue such as rent; owner funding is equity, not income (see **Owner contributions**).
+Reserved for inflows that are genuinely earned or received (wages, interest, business revenue). Not refunds, reimbursements, transfers or black-box transfer-ins (those post to Transfers in (black-box), excluded from income totals). In Household, party deposits that fund Household are a separate non-taxable income category (see **Household contributions**). In Dragonfly, income is reserved for business revenue such as rent; owner funding is equity, not income (see **Owner contributions**).
 
 **Household contributions** (non-taxable income):
 Money a party deposits into Household accounts to fund Household — paycheck direct-deposit shares and extra top-ups in the same ratio. Household is not a taxable entity (it holds married-filing-jointly household expenses), so these are booked in Household's books as a credit to an income category, one leaf per party (Household contributions — <party>), flagged non-taxable because the money was already taxed (or not taxable) to the party. One debit/credit pair per deposit.
@@ -76,6 +84,12 @@ A contribution is **two single-entity recipes**, not an ADR 0004 cross-entity re
 **Owner contributions** (owner equity):
 Money an owner or another entity (for example Household) puts into a business entity such as Dragonfly to fund it, such as a needed capital infusion. Booked in the business entity's own books as a credit to owner equity, not to income; Dragonfly income stays reserved for business revenue such as rent. One debit/credit pair per infusion.
 A cash infusion is **two single-entity recipes** (ADR 0013, Doug 2026-11-28). Household debits an asset ledger account **Investment in Dragonfly**, which carries Household's basis in Dragonfly; Dragonfly's business gains and losses stay in Dragonfly's books and are never posted to it. Dragonfly debits the receiving account and credits Owner contributions (equity). Forgiving a Reimbursement claim as a capital contribution (ADR 0001) is an Owner contribution: it closes AR/AP on both sides, so it stays a cross-entity recipe, with the AR/AP lines as its intercompany postings. The intercompany definition (ADR 0004) is not widened: equity and Investment-in lines never count as intercompany. _Synthetic_: Household: Dr Investment in Dragonfly 2,000 / Cr Checking A 2,000. Dragonfly: Dr Checking E 2,000 / Cr Owner contributions 2,000. _Avoid_: "income" for these; using this term for Household deposits (those are **Household contributions**).
+
+**Owner distributions** (owner equity; 2026-11-28):
+Value a business entity such as Dragonfly passes back to an owner (Doug or Household). Booked in Dragonfly's books as a debit to Owner distributions (equity), not an expense. The owner's side credits Investment in Dragonfly as a return of basis. Month 1 use: Dragonfly forgiving a claim on Doug or Household (see **Write-off**). _Synthetic_: Dragonfly forgives Household 150: Dragonfly Dr Owner distributions 150 / Cr AR / Household 150; Household Dr AP / Dragonfly 150 / Cr Investment in Dragonfly 150.
+
+**Household gift / Gift received — Household** (2026-11-28):
+Household forgiving a claim on Doug. Household debits Household gift (non-deductible expense); Doug credits Gift received — Household (non-taxable income). Both carry the Non-taxable flag family (non-deductible / non-taxable).
 
 **Match hint**:
 A rule a recipe declares to find candidate participants for its settlement group (amount, date window, party, memo pattern, max participants). Hints live on the recipe, not in a global matcher.
@@ -96,7 +110,7 @@ Money stored as an integer count of the currency's smallest unit (cents for USD)
 Employer-paid value received but excluded from taxable wages (e.g. employer health premiums, IRC §106; employer HSA contributions, §223/W-2 box 12 W). Grossed up as compensation plus an equal expense or transfer, as one balanced pair inside the earner's own books (INV-001); no posting lands in another entity. _Avoid_: plain "income" (implies taxable).
 
 **Non-taxable flag** (of a Category; 2026-11-28):
-A tax-treatment attribute on an income or expense Category, such as Household contributions (non-taxable income), Non-taxable fringe benefit, or the contributor's non-deductible Household contribution expense. It is category metadata in the recipes context's category registry, not a sixth Account type and not a kernel column; the kernel never reads it (ADR 0008 amendment 2026-11-28).
+A tax-treatment attribute on an income or expense Category, such as Household contributions (non-taxable income), Non-taxable fringe benefit, or the contributor's non-deductible Household contribution expense. The **black-box flow** flag (Transfers out / Transfers in (black-box)) lives in the same place. Both are category metadata in the recipes context's category registry, not a sixth Account type and not a kernel column; the kernel never reads it (ADR 0008 amendment 2026-11-28).
 
 **Investment income** (dividends, interest, distributions):
 A real event inside an investment account, journaled as a transaction with its own `recorded_at`. Part of book basis. _Avoid_: lumping it into gain/loss.
@@ -225,7 +239,7 @@ This is where terms belong. The definitions stay above until the move after U22 
 - **Line**: the same thing as **Posting** (a `journal_postings` row). The kernel stages an event and its lines only (ADR 0011).
 - **Observation link** (`posting_observations`), **Observation**, **Feed**, **Void**, **Evidence** and **evidence (file) link** (`evidence_links`): observation import context. These are not kernel concepts.
 - **Refund link** (`refund_links`, the INV-015 cap): recipes context. **Contra-expense**, the posting pattern, stays in ledger core.
-- **Household contributions**, **Owner contributions**, **Transfer**, **Transfer-in / Transfer-out** and the **Non-taxable flag**: recipes context (single-entity recipe shapes, category metadata). **Net settlement**: cross-entity recipes context; its INV-021 to INV-023 claim rules sit with settlement and reconciliation (bounded-contexts.md §3.3 to §3.5).
+- **Household contributions**, **Owner contributions**, **Owner distributions**, **Household gift**, **Transfer**, **Transfer-out / Transfer-in**, **Black-box flow category** and the **Non-taxable** and **black-box flow** flags: recipes context (single-entity recipe shapes, category metadata). **Net settlement**: cross-entity recipes context; its INV-021 to INV-023 claim rules sit with settlement and reconciliation (bounded-contexts.md §3.3 to §3.5).
 - **Case**: UI only (bounded-contexts.md §3.10).
 - **Tag** (`tags`, `posting_tags`): application context. **Entity tag** (e-*) hints come from adapters and recipes.
 - Context rows reference a kernel event or line **by id**, and they commit in the kernel's transaction.
