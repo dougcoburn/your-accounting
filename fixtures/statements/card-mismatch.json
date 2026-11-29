@@ -1,0 +1,48 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.card",
+  "source": {
+    "sha256": "17561a8ce870d3bcd7d885b319ca01cd30ee579e34978e5489e747e9d4c827d6",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-10-01",
+    "end": "2026-10-31"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Card",
+        "kind": "card",
+        "account_key": "5588",
+        "number_last4": "5588"
+      },
+      "period": {
+        "start": "2026-10-01",
+        "end": "2026-10-31"
+      },
+      "summary": {
+        "beginning_balance": "1.00",
+        "ending_balance": "11.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f805",
+          "section": "purchases",
+          "date": "2026-10-06",
+          "description": "Example Hardware",
+          "description_lines": [
+            "Example Hardware"
+          ],
+          "amount": "10.00",
+          "direction": "debit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}

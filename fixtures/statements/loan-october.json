@@ -1,0 +1,60 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.mortgage",
+  "source": {
+    "sha256": "b0b60d442a16d5dea801e6aadc9dc42c87ec0ba261c0537e653770bd74d2c7bc",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-10-01",
+    "end": "2026-10-31"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Mortgage",
+        "kind": "loan",
+        "account_key": "4321",
+        "number_last4": "4321"
+      },
+      "period": {
+        "start": "2026-10-01",
+        "end": "2026-10-31"
+      },
+      "summary": {
+        "beginning_balance": "900.00",
+        "ending_balance": "855.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f806",
+          "section": "payments",
+          "date": "2026-10-08",
+          "description": "Principal payment",
+          "description_lines": [
+            "Principal payment"
+          ],
+          "amount": "50.00",
+          "direction": "credit"
+        },
+        {
+          "index": 1,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f807",
+          "section": "interest",
+          "date": "2026-10-08",
+          "description": "Loan interest",
+          "description_lines": [
+            "Loan interest"
+          ],
+          "amount": "5.00",
+          "direction": "debit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}
