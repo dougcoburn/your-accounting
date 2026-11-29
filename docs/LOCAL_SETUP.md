@@ -40,25 +40,59 @@ To run the extractor's synthetic tests:
 ./scripts/test-bankstmt.sh
 ```
 
-## One command
+## Main path: `./scripts/local.sh`, then `ya serve`
 
 From the repository root:
 
 ```bash
 ./scripts/local.sh
+./accounting-core/target/debug/ya serve
 ```
 
-That installs `bankstmt` from `./tools/bankstmt` with `uv tool install --reinstall` (safe to repeat), builds the `ya` binary, and creates `local-data/inbox/`, `local-data/extracted/`, `local-data/db/`, and `local-data/accounts.toml` from the synthetic example when the file is missing. Edit `local-data/accounts.toml` so each `(bank, kind, key)` points at a financial account that already exists. `key` is the last 4, or `account_key` when the statement prints no last 4. `kind` is `deposit`, `loan`, or `card`. The adapter does not create financial accounts.
+Then open <http://127.0.0.1:5170/>. You do not need any other command.
 
-## Import
+`./scripts/local.sh` installs `bankstmt` from `./tools/bankstmt` with `uv tool install --reinstall` (safe to repeat), builds the `ya` binary, and creates `local-data/inbox/`, `local-data/extracted/`, `local-data/db/`, `local-data/evidence/`, and an empty entity registry, `local-data/registry.sqlite`.
+
+`ya serve` listens on 127.0.0.1 only (`--port N` picks another port; the default is 5170). It answers only requests addressed to `127.0.0.1:<port>` or `localhost:<port>`, refuses cross-site form posts, makes no outbound connections, uses no JavaScript or CDN, and does not log requests, statement text, descriptions, or amounts. Stop it with Ctrl-C.
+
+### First launch: create an entity
+
+The registry starts with **no entities**. The first page asks for the name of your first entity, for example `Example Household`. Each entity is one set of books in its own SQLite database (ADR 0004), named from a safe slug of the name: `Acme LLC` becomes `local-data/db/acme-llc.sqlite`. Add more entities from **+ Add entity**; the switcher in the header lists every registered entity. A database file that already exists but is not registered is never adopted.
+
+### Accounts page
+
+For the selected entity: list its financial accounts and create new ones (name, kind, currency USD, tracking mode, institution, last 4). Creating a transparent account also creates its backing ledger account (checking, savings and cash-like kinds → asset `cash`; credit card → liability `card`; loan → liability `loan`; brokerage, retirement, HSA → asset `investment`; real estate, vehicle, other asset → asset `fixed_asset`). HSA is always transparent. Brokerage and cash can be black box; a black-box account gets no ledger account (ADR 0005: it has no tracking asset). Last 4 is the only part of a number that is stored or shown.
+
+The same page writes the statement map, `local-data/accounts.toml`: each row maps `(bank, kind, key)` to a financial account and names the entity it routes to:
+
+```toml
+[[account]]
+bank = "example"
+kind = "deposit"
+key = "1234"
+financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GACCT"
+entity = "example-household"
+```
+
+`key` is the last 4, or `account_key` when the statement prints no last 4. `kind` is `deposit`, `loan`, or `card`. A row without `entity` (written before `ya serve`) applies to every entity. `ya serve` creates the file, with a fresh `feed_id`, the first time you map an account.
+
+### Upload page
+
+Choose one or more PDF statements or extracted `bank-statement` JSON files. They are saved in `local-data/inbox/` and imported into the selected entity. Each file gets its own result: **imported** (new, revised and unchanged row counts), **skipped** (already imported, nothing changed), or an error column such as `column=account` (unmapped), `column=chain`, `column=extractor`, `column=reconciliation`, or `column=unsupported`. For an unmapped account the page offers **Create, map and retry** (prefilled from the statement's bank, kind and key) or **Map and retry** to an existing account; both write the row to `local-data/accounts.toml` and retry the whole upload.
+
+### Extractor map page
+
+AFCU statements print account headings without numbers, so the extractor needs `local-data/local/accounts.toml` to map each heading to a stable key (see `tools/bankstmt/README.md`). **Extractor map** lists the heading entries (key, last 4, and whether an OFX bank id is set, never its value) and adds or updates one. Other entries are kept as they are. The file is written with mode 600. If the file uses TOML the page cannot round-trip, the page shows it read-only; edit it by hand.
+
+## Import from the command line (optional)
 
 ```bash
 ./accounting-core/target/debug/ya import-statements statement.pdf
-./accounting-core/target/debug/ya import-statements local-data/inbox
-./accounting-core/target/debug/ya import-statements local-data/extracted/statement.json
+./accounting-core/target/debug/ya import-statements --entity example-household local-data/inbox
+./accounting-core/target/debug/ya import-statements --entity acme-llc local-data/extracted/statement.json
 ```
 
-A PDF is copied into `local-data/inbox/` and extracted with:
+`--entity` is required when more than one entity is registered. A PDF is copied into `local-data/inbox/` and extracted with:
 
 ```text
 bankstmt extract <pdf> -o local-data/extracted/<name>.json
@@ -70,7 +104,7 @@ The extractor runs from the data directory with absolute paths. Its own account 
 
 Exit 2 from the extractor (`column=reconciliation`) and exit 3 (`column=unsupported`) are per-file errors. The other files still import. A missing `bankstmt` prints the install hint and does not pretend the PDF was imported.
 
-`YA_DATA_DIR` overrides the data directory. The default is `./local-data`.
+`YA_DATA_DIR` overrides the data directory for every `ya` command. The default is `./local-data`.
 
 ## What the adapter checks
 

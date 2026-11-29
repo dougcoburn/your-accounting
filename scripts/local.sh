@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build ya, install the vendored extractor (tools/bankstmt) with uv, and create
-# the local data directory. Safe to run again after every pull.
+# the local data directory and the empty entity registry. Safe to run again
+# after every pull. Then run: ./accounting-core/target/debug/ya serve
 # bankstmt requires Python 3.12 and pins pdfplumber==0.11.10, pdfminer.six==20260107, jsonschema==4.25.1.
 set -euo pipefail
 
@@ -27,11 +28,7 @@ fi
 
 mkdir -p local-data/inbox local-data/extracted local-data/db local-data/evidence
 
-if [[ ! -f local-data/accounts.toml ]]; then
-  cp fixtures/statements/accounts.example.toml local-data/accounts.toml
-  echo "Wrote local-data/accounts.toml from the synthetic example. Edit the account ids before importing."
-fi
-
-cargo build --manifest-path accounting-core/Cargo.toml -p statement-adapter --bin ya
+# ya serve writes local-data/accounts.toml the first time an account is mapped.
+cargo build --manifest-path accounting-core/Cargo.toml -p ya-app --bin ya
 ./accounting-core/target/debug/ya init
-echo "Next: edit local-data/accounts.toml, then ya import-statements <pdf-or-json-or-dir>..."
+echo "Next: ./accounting-core/target/debug/ya serve, then open http://127.0.0.1:5170/"

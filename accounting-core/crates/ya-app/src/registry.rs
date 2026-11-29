@@ -1,0 +1,208 @@
+//! The entity registry (ADR 0004, layer 3).
+//!
+//! `<data>/registry.sqlite` maps each registered entity's `entity.id` and
+//! `entity.party_id` to its database file `<data>/db/<slug>.sqlite`. It starts
+//! with zero entities. A database enters it only when the user creates an
+//! entity here: nothing scans `db/`. Before every write the application opens
+//! the entity database and checks that its `entity` row still has the
+//! registered ids (`RegistryMismatch` otherwise).
+
+use std::path::{Path, PathBuf};
+
+use accounting_kernel::v2::{Kernel, NewEntity};
+use rusqlite::{params, Connection, OptionalExtension};
+use statement_adapter::open_entity;
+
+use crate::error::AppError;
+
+const MAX_SLUG: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredEntity {
+    pub slug: String,
+    pub name: String,
+    pub entity_id: String,
+    pub party_id: String,
+    pub db_file: String,
+}
+
+/// A filesystem-safe slug: lowercase ASCII letters and digits, runs of
+/// anything else become one `-`, trimmed, at most 48 bytes.
+pub fn slugify(name: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            dash = false;
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            dash = true;
+        }
+        if out.len() >= MAX_SLUG {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= MAX_SLUG
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub struct Registry {
+    conn: Connection,
+    data_dir: PathBuf,
+}
+
+impl Registry {
+    pub fn open(data_dir: &Path) -> Result<Self, AppError> {
+        std::fs::create_dir_all(data_dir.join("db"))
+            .map_err(|_| AppError::new("registry", "cannot create the data directory"))?;
+        let conn = Connection::open(data_dir.join("registry.sqlite"))
+            .map_err(|_| AppError::new("registry", "cannot open registry.sqlite"))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entities (
+                slug          TEXT PRIMARY KEY,
+                entity_id     TEXT NOT NULL UNIQUE,
+                party_id      TEXT NOT NULL UNIQUE,
+                name          TEXT NOT NULL,
+                db_file       TEXT NOT NULL UNIQUE,
+                registered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );",
+        )
+        .map_err(|_| AppError::new("registry", "cannot initialise registry.sqlite"))?;
+        Ok(Self {
+            conn,
+            data_dir: data_dir.to_path_buf(),
+        })
+    }
+
+    pub fn list(&self) -> Result<Vec<RegisteredEntity>, AppError> {
+        let read = |_| AppError::new("registry", "cannot read registry.sqlite");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT slug, name, entity_id, party_id, db_file FROM entities
+                 ORDER BY registered_at, slug",
+            )
+            .map_err(read)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RegisteredEntity {
+                    slug: row.get(0)?,
+                    name: row.get(1)?,
+                    entity_id: row.get(2)?,
+                    party_id: row.get(3)?,
+                    db_file: row.get(4)?,
+                })
+            })
+            .map_err(read)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(read)
+    }
+
+    pub fn get(&self, slug: &str) -> Result<Option<RegisteredEntity>, AppError> {
+        self.conn
+            .query_row(
+                "SELECT slug, name, entity_id, party_id, db_file FROM entities WHERE slug = ?1",
+                [slug],
+                |row| {
+                    Ok(RegisteredEntity {
+                        slug: row.get(0)?,
+                        name: row.get(1)?,
+                        entity_id: row.get(2)?,
+                        party_id: row.get(3)?,
+                        db_file: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| AppError::new("registry", "cannot read registry.sqlite"))
+    }
+
+    /// Create a new entity database and register it. Refuses a name whose
+    /// slug is taken, and a database file that exists but is not registered
+    /// (explicit registration only; nothing is adopted).
+    pub fn create_entity(&mut self, name: &str) -> Result<RegisteredEntity, AppError> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
+            return Err(AppError::new("name", "enter a name of 1 to 120 characters"));
+        }
+        let slug = slugify(name)
+            .ok_or_else(|| AppError::new("name", "the name needs at least one letter or digit"))?;
+        if self.get(&slug)?.is_some() {
+            return Err(AppError::new(
+                "duplicate",
+                format!("an entity with the short name {slug} already exists"),
+            ));
+        }
+        let db_file = format!("{slug}.sqlite");
+        let db_path = self.data_dir.join("db").join(&db_file);
+        if db_path.exists() {
+            return Err(AppError::new(
+                "db_exists",
+                format!(
+                    "db/{db_file} exists but is not registered; move it aside or pick another name"
+                ),
+            ));
+        }
+        let mut kernel = open_entity(&self.data_dir, &slug)?;
+        let revision = kernel.revision()?;
+        let mut tx = kernel.begin_transaction(Some(revision))?;
+        tx.create_entity(NewEntity {
+            id: None,
+            party_id: None,
+            name: name.to_string(),
+        })?;
+        tx.commit()?;
+        let row = kernel
+            .entity()?
+            .ok_or_else(|| AppError::new("registry", "the new database has no entity row"))?;
+        self.conn
+            .execute(
+                "INSERT INTO entities(slug, entity_id, party_id, name, db_file)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![slug, row.id, row.party_id, name, db_file],
+            )
+            .map_err(|_| AppError::new("registry", "cannot write registry.sqlite"))?;
+        Ok(RegisteredEntity {
+            slug,
+            name: name.to_string(),
+            entity_id: row.id,
+            party_id: row.party_id,
+            db_file,
+        })
+    }
+
+    /// Open a registered entity's database after checking its `entity` row.
+    pub fn open_checked(&self, slug: &str) -> Result<(RegisteredEntity, Kernel), AppError> {
+        let entity = self
+            .get(slug)?
+            .ok_or_else(|| AppError::new("entity", "no registered entity has that short name"))?;
+        if !self.data_dir.join("db").join(&entity.db_file).is_file() {
+            return Err(AppError::new(
+                "RegistryMismatch",
+                "the entity database file is missing",
+            ));
+        }
+        let kernel = open_entity(&self.data_dir, &entity.slug)?;
+        match kernel.entity()? {
+            Some(row) if row.id == entity.entity_id && row.party_id == entity.party_id => {
+                Ok((entity, kernel))
+            }
+            _ => Err(AppError::new(
+                "RegistryMismatch",
+                "the entity database does not match the registry; nothing was written",
+            )),
+        }
+    }
+}

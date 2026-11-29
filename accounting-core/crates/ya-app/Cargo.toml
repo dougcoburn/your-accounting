@@ -1,0 +1,18 @@
+[package]
+name = "ya-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local application layer: entity registry, account setup, and the ya serve web UI"
+
+[dependencies]
+accounting-kernel.workspace = true
+rusqlite.workspace = true
+statement-adapter = { path = "../statement-adapter" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ya"
+path = "src/bin/ya.rs"

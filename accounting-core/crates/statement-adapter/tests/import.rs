@@ -942,6 +942,7 @@ fn extractor_failures_are_per_file_and_a_missing_tool_names_the_setup() {
             kind: "deposit".to_string(),
             key: "1234".to_string(),
             financial_account_id: ids[0].clone(),
+            entity: None,
         }],
     };
     let outcome = import_statement_paths(
@@ -1011,4 +1012,60 @@ fn example_config_parses() {
     assert_eq!(config.account.len(), 1);
     assert_eq!(config.account[0].key, "1234");
     assert!(!config.bankstmt_debug);
+}
+
+#[test]
+fn append_config_account_round_trips_and_refuses_duplicates() {
+    let tmp = Tmp::new("append-config");
+    let path = tmp.path().join("accounts.toml");
+    let row = |key: &str, entity: Option<&str>| statement_adapter::ConfigAccount {
+        bank: "example".to_string(),
+        kind: "deposit".to_string(),
+        key: key.to_string(),
+        financial_account_id: "01ARZ3NDEKTSV4RRFFQ69GACCT".to_string(),
+        entity: entity.map(str::to_string),
+    };
+    statement_adapter::append_config_account(&path, &row("1234", Some("example-household")), FEED)
+        .expect("create");
+    statement_adapter::append_config_account(&path, &row("1234", Some("acme-llc")), FEED)
+        .expect("other entity");
+    let config = statement_adapter::load_config(&path).expect("load");
+    assert_eq!(config.feed_id, FEED);
+    assert_eq!(config.account.len(), 2);
+    assert_eq!(
+        config.account[0].entity.as_deref(),
+        Some("example-household")
+    );
+    let dup = statement_adapter::append_config_account(
+        &path,
+        &row("1234", Some("example-household")),
+        FEED,
+    )
+    .expect_err("duplicate");
+    assert_eq!(dup.to_string(), "column=duplicate");
+    let legacy = statement_adapter::append_config_account(&path, &row("1234", None), FEED)
+        .expect_err("a row without an entity collides with every entity");
+    assert_eq!(legacy.to_string(), "column=duplicate");
+    let bad =
+        statement_adapter::append_config_account(&path, &row("12\"34", Some("acme-llc")), FEED)
+            .expect_err("quote");
+    assert_eq!(bad.to_string(), "column=config_value");
+    assert_eq!(
+        statement_adapter::load_config(&path)
+            .expect("load")
+            .account
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn statement_accounts_lists_map_keys_only() {
+    let accounts = statement_adapter::statement_accounts(&fixture("unmapped.json")).expect("parse");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].bank, "example");
+    assert_eq!(accounts[0].kind, "deposit");
+    assert_eq!(accounts[0].key, "9999");
+    assert_eq!(accounts[0].last4.as_deref(), Some("9999"));
+    assert!(!format!("{accounts:?}").contains("Acme Corp inflow"));
 }
