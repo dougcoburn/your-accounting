@@ -84,6 +84,23 @@ pub struct FinancialAccountRow {
     pub last4: Option<String>,
 }
 
+/// Ending balance of a statement, stored on the existing `balance_assertions` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementClosing {
+    pub financial_account_id: String,
+    pub period_start: String,
+    pub period_end: String,
+    pub closing_minor: i64,
+    pub currency: String,
+}
+
+/// Closing of the latest stored statement whose period ends before another start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorClosing {
+    pub period_end: String,
+    pub closing_minor: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerAccountRow {
     pub id: String,
@@ -477,6 +494,67 @@ impl Kernel {
             )
             .optional()
             .map_err(|e| map_sql(e, SqlSite::Read))
+    }
+
+    /// Latest statement closing for this account whose period ends before `before_start`.
+    /// A statement for the same period is not its own prior.
+    pub fn prior_statement_closing(
+        &self,
+        account_id: &str,
+        before_start: &str,
+    ) -> Result<Option<PriorClosing>, Error> {
+        self.conn
+            .query_row(
+                "SELECT s.period_end, b.balance_minor
+                 FROM statements s
+                 JOIN balance_assertions b ON b.statement_id = s.id AND b.cutoff = s.period_end
+                 WHERE s.financial_account_id = ?1
+                   AND s.period_end < ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM balance_assertions n WHERE n.supersedes_id = b.id
+                   )
+                 ORDER BY s.period_end DESC
+                 LIMIT 1",
+                params![account_id, before_start],
+                |row| {
+                    Ok(PriorClosing {
+                        period_end: row.get(0)?,
+                        closing_minor: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|err| map_sql(err, SqlSite::Read))
+    }
+
+    /// Current ending assertion for one account and statement period.
+    pub fn statement_closing(
+        &self,
+        account_id: &str,
+        period_start: &str,
+        period_end: &str,
+    ) -> Result<Option<i64>, Error> {
+        self.conn
+            .query_row(
+                "SELECT b.balance_minor
+                 FROM statements s
+                 JOIN balance_assertions b ON b.statement_id = s.id AND b.cutoff = s.period_end
+                 WHERE s.financial_account_id = ?1
+                   AND s.period_start = ?2
+                   AND s.period_end = ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM balance_assertions n WHERE n.supersedes_id = b.id
+                   )
+                 LIMIT 1",
+                params![account_id, period_start, period_end],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sql(err, SqlSite::Read))
+    }
+
+    pub fn statement_count(&self) -> Result<i64, Error> {
+        self.scalar("SELECT count(*) FROM statements")
     }
 
     pub fn financial_accounts_with_last4(
@@ -1352,6 +1430,154 @@ impl Transaction<'_> {
         )?;
         self.staged.new_rows += 1;
         Ok(id)
+    }
+
+    /// Insert a statement and its ending assertion, or leave both unchanged when
+    /// this period already has the same closing. A different closing appends an
+    /// assertion that supersedes the previous one. Nothing is updated in place.
+    pub fn record_statement_closing(&mut self, closing: &StatementClosing) -> Result<(), Error> {
+        self.ensure_open()?;
+        if closing.period_start > closing.period_end {
+            return Err(self.fail(shape("statement_period")));
+        }
+        let currency = self.account_currency(&closing.financial_account_id)?;
+        let Some(currency) = currency else {
+            return Err(self.fail(Error::new(Code::UnknownTarget, &[], vec![])));
+        };
+        if currency != closing.currency {
+            return Err(self.fail(Error::new(Code::CurrencyMismatch, &[], vec![])));
+        }
+        let statement_id = match self.statement_id(closing)? {
+            Some(id) => id,
+            None => self.insert_statement(closing)?,
+        };
+        let current = self.current_assertion(&statement_id, &closing.period_end)?;
+        if let Some((_, balance)) = &current {
+            if *balance == closing.closing_minor {
+                return Ok(());
+            }
+        }
+        self.insert_assertion(closing, &statement_id, current.map(|(id, _)| id))
+    }
+
+    fn account_currency(&mut self, account_id: &str) -> Result<Option<String>, Error> {
+        match self
+            .kernel
+            .conn
+            .query_row(
+                "SELECT currency FROM financial_accounts WHERE id = ?1",
+                [account_id],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(value) => Ok(value),
+            Err(err) => Err(self.fail(map_sql(err, SqlSite::Read))),
+        }
+    }
+
+    fn statement_id(&mut self, closing: &StatementClosing) -> Result<Option<String>, Error> {
+        match self
+            .kernel
+            .conn
+            .query_row(
+                "SELECT id FROM statements
+                 WHERE financial_account_id = ?1 AND period_start = ?2 AND period_end = ?3
+                 LIMIT 1",
+                params![
+                    closing.financial_account_id,
+                    closing.period_start,
+                    closing.period_end
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(value) => Ok(value),
+            Err(err) => Err(self.fail(map_sql(err, SqlSite::Read))),
+        }
+    }
+
+    fn insert_statement(&mut self, closing: &StatementClosing) -> Result<String, Error> {
+        let id = self.allocate(None)?;
+        let recorded_at = self.recorded_at.clone();
+        let commit_id = self.commit_id.clone();
+        self.exec(
+            "INSERT INTO statements(
+                id, financial_account_id, period_start, period_end, commit_id, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                closing.financial_account_id,
+                closing.period_start,
+                closing.period_end,
+                commit_id,
+                recorded_at
+            ],
+        )?;
+        self.note_context_row();
+        Ok(id)
+    }
+
+    fn current_assertion(
+        &mut self,
+        statement_id: &str,
+        cutoff: &str,
+    ) -> Result<Option<(String, i64)>, Error> {
+        match self
+            .kernel
+            .conn
+            .query_row(
+                "SELECT b.id, b.balance_minor
+                 FROM balance_assertions b
+                 WHERE b.statement_id = ?1 AND b.cutoff = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM balance_assertions n WHERE n.supersedes_id = b.id
+                   )
+                 LIMIT 1",
+                params![statement_id, cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        {
+            Ok(value) => Ok(value),
+            Err(err) => Err(self.fail(map_sql(err, SqlSite::Read))),
+        }
+    }
+
+    fn insert_assertion(
+        &mut self,
+        closing: &StatementClosing,
+        statement_id: &str,
+        supersedes: Option<String>,
+    ) -> Result<(), Error> {
+        let id = self.allocate(None)?;
+        let recorded_at = self.recorded_at.clone();
+        let commit_id = self.commit_id.clone();
+        self.exec(
+            "INSERT INTO balance_assertions(
+                id, financial_account_id, cutoff, balance_minor, currency, source,
+                statement_id, supersedes_id, commit_id, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'statement', ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                closing.financial_account_id,
+                closing.period_end,
+                closing.closing_minor,
+                closing.currency,
+                statement_id,
+                supersedes,
+                commit_id,
+                recorded_at
+            ],
+        )?;
+        self.note_context_row();
+        Ok(())
+    }
+
+    fn note_context_row(&mut self) {
+        self.staged.new_rows += 1;
+        self.staged.context_rows += 1;
     }
 
     pub fn ledger_categories_named(&self, name: &str) -> Result<Vec<LedgerAccountRow>, Error> {

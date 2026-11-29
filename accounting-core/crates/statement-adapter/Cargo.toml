@@ -1,0 +1,19 @@
+[package]
+name = "statement-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Import canonical bank-statement JSON as observations"
+
+[dependencies]
+accounting-kernel.workspace = true
+serde = { version = "=1.0.217", features = ["derive"] }
+serde_json = "=1.0.138"
+sha2 = "0.10"
+
+[dev-dependencies]
+fancy-regex = "=0.11.0"
+
+[[bin]]
+name = "ya"
+path = "src/bin/ya.rs"

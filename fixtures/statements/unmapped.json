@@ -1,0 +1,48 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.unmapped",
+  "source": {
+    "sha256": "a47e08b1dd6ad3373c82142b2e653253f43769679e9597830f7ed11adcc904c0",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-09-01",
+    "end": "2026-09-30"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Checking",
+        "kind": "deposit",
+        "account_key": "9999",
+        "number_last4": "9999"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {
+        "beginning_balance": "0.00",
+        "ending_balance": "5.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "b12ecf671cb7f04a56028c9410903508",
+          "section": "deposits",
+          "date": "2026-09-08",
+          "description": "Acme Corp inflow",
+          "description_lines": [
+            "Acme Corp inflow"
+          ],
+          "amount": "5.00",
+          "direction": "credit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}

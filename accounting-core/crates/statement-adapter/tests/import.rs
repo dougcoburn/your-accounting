@@ -1,0 +1,918 @@
+//! Synthetic statement imports. No real statement text is asserted in errors.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use accounting_kernel::v2::{
+    FinancialKind, FixedClock, Kernel, NewEntity, NewFinancialAccount, ObservationImport,
+    SequenceIds, TrackingMode,
+};
+use statement_adapter::{
+    import_statement_json, import_statement_paths, AccountBinding, ImportConfig, ImportRequest,
+};
+
+const WHEN: &str = "2026-01-02T03:04:05Z";
+const FEED: &str = "01ARZ3NDEKTSV4RRFFQ69GFEED";
+const PAYROLL_ID: &str = "55d5e10bdc12c7b70e0b365cea91277e";
+const PURCHASE_ID: &str = "cad99505ced7876148d8779ac4ff8128";
+
+struct Tmp {
+    dir: PathBuf,
+}
+
+impl Tmp {
+    fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ya-stmt-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        Self { dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn open(dir: &Path) -> Kernel {
+    let evidence = dir.join("evidence");
+    fs::create_dir_all(&evidence).expect("evidence");
+    let import = ObservationImport::new(&evidence);
+    let mut kernel = Kernel::open_with(
+        dir.join("entity.sqlite"),
+        Box::new(FixedClock {
+            timestamp: WHEN.to_string(),
+        }),
+        Box::new(SequenceIds::new()),
+        "u45",
+        vec![import.participant()],
+    )
+    .expect("open");
+    import.register_doctor_checks(&mut kernel);
+    kernel
+}
+
+struct Book {
+    name: &'static str,
+    kind: FinancialKind,
+    last4: Option<&'static str>,
+    currency: &'static str,
+}
+
+fn create_accounts(kernel: &mut Kernel, books: &[Book]) -> (i64, Vec<String>) {
+    let mut tx = kernel.begin_transaction(Some(0)).expect("begin");
+    tx.create_entity(NewEntity {
+        id: None,
+        party_id: None,
+        name: "Household".to_string(),
+    })
+    .expect("entity");
+    let mut ids = Vec::new();
+    for book in books {
+        ids.push(
+            tx.create_financial_account(NewFinancialAccount {
+                id: None,
+                name: book.name.to_string(),
+                kind: book.kind,
+                currency: book.currency.to_string(),
+                tracking_mode: TrackingMode::Transparent,
+                institution: None,
+                last4: book.last4.map(str::to_string),
+            })
+            .expect("account"),
+        );
+    }
+    let seq = tx.commit().expect("commit").seq;
+    (seq, ids)
+}
+
+struct MapRow {
+    bank: &'static str,
+    kind: &'static str,
+    key: &'static str,
+    id: String,
+}
+
+fn bindings(rows: &[MapRow]) -> Vec<AccountBinding<'_>> {
+    rows.iter()
+        .map(|row| AccountBinding {
+            bank: row.bank,
+            kind: row.kind,
+            key: row.key,
+            financial_account_id: &row.id,
+        })
+        .collect()
+}
+
+fn fixture(name: &str) -> String {
+    fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../../fixtures/statements/{name}")),
+    )
+    .expect("fixture")
+}
+
+fn import(
+    kernel: &mut Kernel,
+    revision: i64,
+    json: &str,
+    rows: &[MapRow],
+) -> Result<statement_adapter::ImportReport, statement_adapter::ImportError> {
+    let bound = bindings(rows);
+    import_statement_json(
+        kernel,
+        &ImportRequest {
+            json,
+            feed_id: FEED,
+            feed_name: "Synthetic statements",
+            expected_revision: revision,
+            accounts: &bound,
+        },
+    )
+}
+
+fn checking(id: String) -> MapRow {
+    MapRow {
+        bank: "example",
+        kind: "deposit",
+        key: "1234",
+        id,
+    }
+}
+
+#[test]
+fn fixtures_match_the_vendored_schemas() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let schema_dir = root.join("schema");
+    let fixture_dir = root.join("../../../fixtures/statements");
+    for entry in fs::read_dir(&fixture_dir).expect("fixtures") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let instance: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+        let version = instance["schema_version"].as_str().expect("version");
+        let schema_name = format!("bank-statement-{version}.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(schema_dir.join(schema_name)).expect("schema"),
+        )
+        .expect("schema json");
+        if let Err(err) = validate_schema(&schema, &instance) {
+            panic!("{} failed schema: {err}", path.display());
+        }
+    }
+}
+
+fn validate_schema(schema: &serde_json::Value, instance: &serde_json::Value) -> Result<(), String> {
+    check_node(schema, schema, instance, "$")
+}
+
+fn check_node(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(reference) = schema.get("$ref").and_then(|value| value.as_str()) {
+        let target = resolve_ref(root, reference)?;
+        return check_node(root, target, instance, path);
+    }
+    if let Some(expected) = schema.get("const") {
+        if expected != instance {
+            return Err(format!("{path} const"));
+        }
+    }
+    if let Some(choices) = schema.get("enum").and_then(|value| value.as_array()) {
+        if !choices.iter().any(|choice| choice == instance) {
+            return Err(format!("{path} enum"));
+        }
+    }
+    let Some(kind) = schema.get("type").and_then(|value| value.as_str()) else {
+        return Ok(());
+    };
+    match kind {
+        "object" => check_object(root, schema, instance, path),
+        "array" => check_array(root, schema, instance, path),
+        "string" => check_string(schema, instance, path),
+        "integer" => check_integer(schema, instance, path),
+        other => Err(format!("{path} unsupported type {other}")),
+    }
+}
+
+fn check_object(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(object) = instance.as_object() else {
+        return Err(format!("{path} object"));
+    };
+    if let Some(required) = schema.get("required").and_then(|value| value.as_array()) {
+        for key in required {
+            let Some(name) = key.as_str() else {
+                continue;
+            };
+            if !object.contains_key(name) {
+                return Err(format!("{path}.{name} required"));
+            }
+        }
+    }
+    if let Some(names) = schema.get("propertyNames") {
+        for name in object.keys() {
+            check_node(root, names, &serde_json::Value::String(name.clone()), path)?;
+        }
+    }
+    let properties = schema.get("properties").and_then(|value| value.as_object());
+    let patterns = schema
+        .get("patternProperties")
+        .and_then(|value| value.as_object());
+    for (name, value) in object {
+        let mut matched = false;
+        if let Some(properties) = properties {
+            if let Some(child) = properties.get(name) {
+                check_node(root, child, value, &format!("{path}.{name}"))?;
+                matched = true;
+            }
+        }
+        if let Some(patterns) = patterns {
+            for (pattern, child) in patterns {
+                if pattern_match(pattern, name)? {
+                    check_node(root, child, value, &format!("{path}.{name}"))?;
+                    matched = true;
+                }
+            }
+        }
+        if !matched
+            && schema
+                .get("additionalProperties")
+                .and_then(|value| value.as_bool())
+                == Some(false)
+        {
+            return Err(format!("{path}.{name} additional"));
+        }
+    }
+    Ok(())
+}
+
+fn check_array(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(items) = instance.as_array() else {
+        return Err(format!("{path} array"));
+    };
+    if let Some(min) = schema.get("minItems").and_then(|value| value.as_u64()) {
+        if (items.len() as u64) < min {
+            return Err(format!("{path} minItems"));
+        }
+    }
+    if let Some(item_schema) = schema.get("items") {
+        for (index, item) in items.iter().enumerate() {
+            check_node(root, item_schema, item, &format!("{path}[{index}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_string(
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(text) = instance.as_str() else {
+        return Err(format!("{path} string"));
+    };
+    if let Some(min) = schema.get("minLength").and_then(|value| value.as_u64()) {
+        if (text.chars().count() as u64) < min {
+            return Err(format!("{path} minLength"));
+        }
+    }
+    if let Some(pattern) = schema.get("pattern").and_then(|value| value.as_str()) {
+        if !pattern_match(pattern, text)? {
+            return Err(format!("{path} pattern"));
+        }
+    }
+    if schema.get("format").and_then(|value| value.as_str()) == Some("date") && !calendar_date(text)
+    {
+        return Err(format!("{path} date"));
+    }
+    Ok(())
+}
+
+fn check_integer(
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(number) = instance.as_i64() else {
+        return Err(format!("{path} integer"));
+    };
+    if let Some(min) = schema.get("minimum").and_then(|value| value.as_i64()) {
+        if number < min {
+            return Err(format!("{path} minimum"));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_ref<'a>(
+    root: &'a serde_json::Value,
+    reference: &str,
+) -> Result<&'a serde_json::Value, String> {
+    let rest = reference
+        .strip_prefix("#/")
+        .ok_or_else(|| reference.to_string())?;
+    let mut node = root;
+    for part in rest.split('/') {
+        node = node.get(part).ok_or_else(|| reference.to_string())?;
+    }
+    Ok(node)
+}
+
+fn pattern_match(pattern: &str, text: &str) -> Result<bool, String> {
+    let expression = format!("^(?:{pattern})$");
+    let compiled = fancy_regex::Regex::new(&expression).map_err(|err| err.to_string())?;
+    compiled.is_match(text).map_err(|err| err.to_string())
+}
+
+fn calendar_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = value[0..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<usize>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u32>() else {
+        return false;
+    };
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        0,
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    day >= 1 && day <= days[month]
+}
+
+#[test]
+fn consecutive_statements_chain_and_reimport_is_a_noop() {
+    let tmp = Tmp::new("chain");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    let first = import(&mut kernel, revision, &fixture("september.json"), &rows).expect("sept");
+    assert_eq!(first.inserted, 1);
+    assert!(!first.noop);
+    assert_eq!(kernel.observation_count().expect("count"), 1);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-09-01", "2026-09-30")
+            .expect("closing"),
+        Some(110_000)
+    );
+
+    let second = import(&mut kernel, first.seq, &fixture("october.json"), &rows).expect("oct");
+    assert_eq!(second.inserted, 1);
+    assert_eq!(second.unchanged, 1);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-10-01", "2026-10-31")
+            .expect("closing"),
+        Some(116_000)
+    );
+    let purchase = kernel
+        .observation_by_external_id(FEED, PURCHASE_ID)
+        .expect("read")
+        .expect("purchase");
+    assert_eq!(purchase.occurred_date, "2026-10-01");
+    assert_eq!(purchase.posted_date.as_deref(), Some("2026-10-03"));
+    assert_eq!(purchase.direction, "outflow");
+    assert_eq!(purchase.amount_minor, 4_000);
+    assert!(purchase.payload_json.contains("transaction_date"));
+
+    let again = import(&mut kernel, second.seq, &fixture("october.json"), &rows).expect("again");
+    assert!(again.noop);
+    assert_eq!(again.inserted, 0);
+    assert_eq!(again.revised, 0);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+    assert_eq!(kernel.statement_count().expect("statements"), 2);
+
+    let payroll = kernel
+        .observation_by_external_id(FEED, PAYROLL_ID)
+        .expect("read")
+        .expect("payroll");
+    assert_eq!(payroll.occurred_date, "2026-09-02");
+    assert_eq!(payroll.posted_date.as_deref(), Some("2026-09-02"));
+
+    let november = r#"{
+        "schema_version": "1.0.0",
+        "bank": "example",
+        "layout": "example.checking",
+        "accounts": [{
+            "account": {"product": "Example Checking", "kind": "deposit", "account_key": "1234", "number_last4": "1234"},
+            "period": {"start": "2026-11-01", "end": "2026-11-30"},
+            "summary": {"beginning_balance": "1160.00", "ending_balance": "1160.00"},
+            "transactions": []
+        }]
+    }"#;
+    let third = import(&mut kernel, again.seq, november, &rows).expect("nov");
+    assert_eq!(third.inserted, 0);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+    assert_eq!(kernel.statement_count().expect("statements"), 3);
+
+    let doctor = kernel.doctor(None).expect("doctor");
+    assert_eq!(doctor.exit_status, 0);
+}
+
+#[test]
+fn a_changed_row_appends_a_revision() {
+    let tmp = Tmp::new("revise");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    let first = import(&mut kernel, revision, &fixture("september.json"), &rows).expect("sept");
+    let original = fixture("october.json");
+    let second = import(&mut kernel, first.seq, &original, &rows).expect("oct");
+    let mut october: serde_json::Value = serde_json::from_str(&original).expect("json");
+    october["accounts"][0]["transactions"][1]["description"] = serde_json::json!("Example Market");
+    october["accounts"][0]["transactions"][1]["description_lines"][0] =
+        serde_json::json!("Example Market");
+    let third = import(&mut kernel, second.seq, &october.to_string(), &rows).expect("revise");
+    let fact = kernel
+        .observation_by_external_id(FEED, PURCHASE_ID)
+        .expect("read")
+        .expect("row");
+    let base = kernel
+        .observation_base_row_hash(&fact.id)
+        .expect("base")
+        .expect("hash");
+    assert_ne!(base, fact.row_hash);
+    assert_eq!(
+        kernel
+            .observation_revision_count(&fact.id)
+            .expect("revisions"),
+        1
+    );
+    assert!(fact.payload_json.contains("Example Market"));
+    assert_eq!(third.revised, 1);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+}
+
+#[test]
+fn mortgage_opening_is_computed_and_pass_through_must_net_to_zero() {
+    let tmp = Tmp::new("special");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[
+            Book {
+                name: "Example Mortgage ...4321",
+                kind: FinancialKind::Loan,
+                last4: Some("4321"),
+                currency: "USD",
+            },
+            Book {
+                name: "Example Clearing ...7770",
+                kind: FinancialKind::Checking,
+                last4: Some("7770"),
+                currency: "USD",
+            },
+        ],
+    );
+    let rows = vec![
+        MapRow {
+            bank: "example",
+            kind: "loan",
+            key: "4321",
+            id: ids[0].clone(),
+        },
+        MapRow {
+            bank: "example",
+            kind: "deposit",
+            key: "7770",
+            id: ids[1].clone(),
+        },
+    ];
+    let mortgage = import(&mut kernel, revision, &fixture("mortgage.json"), &rows).expect("loan");
+    assert_eq!(mortgage.computed_opening, 1);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-09-01", "2026-09-30")
+            .expect("close"),
+        Some(90_000)
+    );
+    let clearing = import(
+        &mut kernel,
+        mortgage.seq,
+        &fixture("passthrough.json"),
+        &rows,
+    )
+    .expect("pass");
+    assert_eq!(clearing.pass_through, 1);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[1], "2026-09-01", "2026-09-30")
+            .expect("close"),
+        Some(0)
+    );
+
+    let broken = r#"{
+        "schema_version": "1.0.0",
+        "bank": "example",
+        "layout": "example.passthrough",
+        "accounts": [{
+            "account": {"product": "Example Clearing", "kind": "deposit", "account_key": "7770", "number_last4": "7770"},
+            "period": {"start": "2026-10-01", "end": "2026-10-31"},
+            "summary": {},
+            "transactions": [{
+                "index": 0,
+                "transaction_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "section": "deposits",
+                "date": "2026-10-02",
+                "description": "Acme Corp inflow",
+                "description_lines": ["Acme Corp inflow"],
+                "amount": "20.00",
+                "direction": "credit"
+            }]
+        }]
+    }"#;
+    let err = import(&mut kernel, clearing.seq, broken, &rows).expect_err("net");
+    let text = err.to_string();
+    assert!(text.contains("account_key=7770"));
+    assert!(text.contains("column=summary"));
+    assert!(!text.contains("Acme"));
+    assert!(!text.contains("20.00"));
+    assert_eq!(kernel.observation_count().expect("count"), 3);
+}
+
+#[test]
+fn shared_last4_stays_two_accounts_and_an_unmapped_file_writes_nothing() {
+    let tmp = Tmp::new("map");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[
+            Book {
+                name: "Example Checking ...2468",
+                kind: FinancialKind::Checking,
+                last4: Some("2468"),
+                currency: "USD",
+            },
+            Book {
+                name: "Example Card ...2468",
+                kind: FinancialKind::CreditCard,
+                last4: Some("2468"),
+                currency: "USD",
+            },
+        ],
+    );
+    let rows = vec![
+        MapRow {
+            bank: "example",
+            kind: "deposit",
+            key: "2468",
+            id: ids[0].clone(),
+        },
+        MapRow {
+            bank: "example",
+            kind: "card",
+            key: "2468",
+            id: ids[1].clone(),
+        },
+    ];
+    let shared =
+        import(&mut kernel, revision, &fixture("shared-last4.json"), &rows).expect("shared");
+    assert_eq!(shared.inserted, 2);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[1], "2026-09-01", "2026-09-30")
+            .expect("card"),
+        Some(-500)
+    );
+    let before = kernel.observation_count().expect("count");
+    let err = import(&mut kernel, shared.seq, &fixture("unmapped.json"), &rows).expect_err("map");
+    let text = err.to_string();
+    assert!(text.contains("account_key=9999"));
+    assert!(text.contains("map this account to an existing financial account or create one"));
+    assert!(!text.contains("Example"));
+    assert_eq!(kernel.observation_count().expect("count"), before);
+    assert_eq!(kernel.statement_count().expect("statements"), 2);
+}
+
+#[test]
+fn account_key_maps_when_no_last4_is_printed() {
+    let tmp = Tmp::new("key");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Share",
+            kind: FinancialKind::Checking,
+            last4: None,
+            currency: "USD",
+        }],
+    );
+    let rows = vec![MapRow {
+        bank: "example",
+        kind: "deposit",
+        key: "share",
+        id: ids[0].clone(),
+    }];
+    let imported = import(&mut kernel, revision, &fixture("no-last4.json"), &rows).expect("key");
+    assert_eq!(imported.inserted, 1);
+}
+
+#[test]
+fn a_non_usd_account_fails_the_file() {
+    let tmp = Tmp::new("eur");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "EUR",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    let err = import(&mut kernel, revision, &fixture("september.json"), &rows).expect_err("eur");
+    assert!(err.to_string().contains("column=account"));
+    assert_eq!(kernel.observation_count().expect("count"), 0);
+}
+
+#[test]
+fn chain_mismatch_and_a_duplicate_id_write_nothing() {
+    let tmp = Tmp::new("bad");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    let first = import(&mut kernel, revision, &fixture("september.json"), &rows).expect("sept");
+    let err = import(
+        &mut kernel,
+        first.seq,
+        &fixture("chain-mismatch.json"),
+        &rows,
+    )
+    .expect_err("chain");
+    let text = err.to_string();
+    assert!(text.contains("account_key=1234"));
+    assert!(text.contains("period=2026-10-01..2026-10-31"));
+    assert!(text.contains("column=chain"));
+    assert!(!text.contains("Example"));
+    assert!(!text.contains("1.00"));
+    assert!(!text.contains("61.00"));
+    assert_eq!(kernel.observation_count().expect("count"), 1);
+    assert_eq!(kernel.statement_count().expect("statements"), 1);
+
+    let duplicate = r#"{
+        "schema_version": "1.0.0",
+        "bank": "example",
+        "layout": "example.checking",
+        "accounts": [{
+            "account": {"product": "Example Checking", "kind": "deposit", "account_key": "1234", "number_last4": "1234"},
+            "period": {"start": "2026-12-01", "end": "2026-12-31"},
+            "summary": {"beginning_balance": "0.00", "ending_balance": "0.00"},
+            "transactions": [
+                {
+                    "index": 0,
+                    "transaction_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "section": "deposits",
+                    "date": "2026-12-02",
+                    "description": "Acme Corp inflow",
+                    "description_lines": ["Acme Corp inflow"],
+                    "amount": "4.00",
+                    "direction": "credit"
+                },
+                {
+                    "index": 1,
+                    "transaction_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "section": "purchases",
+                    "date": "2026-12-03",
+                    "description": "Example Hardware",
+                    "description_lines": ["Example Hardware"],
+                    "amount": "4.00",
+                    "direction": "debit"
+                }
+            ]
+        }]
+    }"#;
+    let err = import(&mut kernel, first.seq, duplicate, &rows).expect_err("dup");
+    assert!(err.to_string().contains("column=transaction_id"));
+    assert!(!err.to_string().contains("Example Hardware"));
+    assert_eq!(kernel.observation_count().expect("count"), 1);
+}
+
+#[test]
+fn unparsed_sections_reject_the_file() {
+    let tmp = Tmp::new("unparsed");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("september.json")).expect("json");
+    body["unparsed_sections"] = serde_json::json!(["page"]);
+    let rows = vec![checking(ids[0].clone())];
+    let err = import(&mut kernel, revision, &body.to_string(), &rows).expect_err("unparsed");
+    assert_eq!(err.to_string(), "column=unparsed_sections");
+    assert_eq!(kernel.observation_count().expect("count"), 0);
+}
+
+#[test]
+fn importing_the_later_statement_first_checks_the_chain_on_the_next_pull() {
+    let tmp = Tmp::new("order");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    let later = import(&mut kernel, revision, &fixture("october.json"), &rows).expect("oct");
+    let earlier = import(&mut kernel, later.seq, &fixture("september.json"), &rows).expect("sept");
+    let checked = import(&mut kernel, earlier.seq, &fixture("october.json"), &rows).expect("again");
+    assert!(checked.noop);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+}
+
+#[test]
+fn extractor_failures_are_per_file_and_a_missing_tool_names_the_setup() {
+    let tmp = Tmp::new("local");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    assert!(revision >= 1);
+    let data = tmp.path().join("data");
+    fs::create_dir_all(data.join("inbox")).expect("inbox");
+    let stub = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/statements/fake-bankstmt");
+    let mut perms = fs::metadata(&stub).expect("stub").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub, perms).expect("chmod");
+    }
+    let good_pdf = data.join("good.pdf");
+    let bad_pdf = data.join("one-reconcile-fail.pdf");
+    fs::write(&good_pdf, b"%PDF-1.4 synthetic\n").expect("pdf");
+    fs::write(&bad_pdf, b"%PDF-1.4 synthetic\n").expect("pdf");
+    fs::write(
+        data.join("inbox").join("stub-output.json"),
+        fixture("september.json"),
+    )
+    .expect("stub json");
+    let config = ImportConfig {
+        feed_id: FEED.to_string(),
+        feed_name: "Synthetic statements".to_string(),
+        bankstmt_cmd: None,
+        bankstmt_debug: false,
+        account: vec![statement_adapter::ConfigAccount {
+            bank: "example".to_string(),
+            kind: "deposit".to_string(),
+            key: "1234".to_string(),
+            financial_account_id: ids[0].clone(),
+        }],
+    };
+    let outcome = import_statement_paths(
+        &mut kernel,
+        &config,
+        &data,
+        &[bad_pdf, good_pdf.clone()],
+        Some(stub.to_str().expect("utf8")),
+    )
+    .expect("local");
+    assert_eq!(outcome.imported, 1);
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(outcome.errors[0].contains("file=1"));
+    assert!(outcome.errors[0].contains("column=reconciliation"));
+    assert!(!outcome.errors[0].contains("Acme"));
+    assert_eq!(kernel.observation_count().expect("count"), 1);
+
+    let unsupported = data.join("two-unsupported.pdf");
+    fs::write(&unsupported, b"%PDF-1.4 synthetic\n").expect("pdf");
+    let json = data.join("already.json");
+    fs::write(&json, fixture("october.json")).expect("json");
+    let again = import_statement_paths(
+        &mut kernel,
+        &config,
+        &data,
+        &[unsupported, json],
+        Some(stub.to_str().expect("utf8")),
+    )
+    .expect("continue");
+    assert_eq!(again.imported, 1);
+    assert!(again.errors[0].contains("column=unsupported"));
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+
+    let third = import_statement_paths(
+        &mut kernel,
+        &config,
+        &data,
+        &[good_pdf],
+        Some(stub.to_str().expect("utf8")),
+    )
+    .expect("rerun");
+    assert_eq!(third.imported, 1);
+    assert!(third.errors.is_empty());
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+
+    let missing = import_statement_paths(
+        &mut kernel,
+        &config,
+        &data,
+        &[data.join("good.pdf")],
+        Some("ya-bankstmt-missing"),
+    )
+    .expect("missing");
+    assert_eq!(missing.imported, 0);
+    let hint = &missing.errors[0];
+    assert!(hint.contains("uv tool install"));
+    assert!(hint.contains("Get the bank-statements checkout"));
+    assert!(hint.contains("m5-all-october-formats"));
+    assert!(!hint.contains("Acme"));
+}
+
+#[test]
+fn example_config_parses() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/statements/accounts.example.toml");
+    let config = statement_adapter::load_config(&path).expect("config");
+    assert_eq!(config.account.len(), 1);
+    assert_eq!(config.account[0].key, "1234");
+    assert!(!config.bankstmt_debug);
+}

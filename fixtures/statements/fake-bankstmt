@@ -1,0 +1,33 @@
+#!/bin/sh
+# synthetic extractor stub. CI uses this instead of the real bankstmt package.
+set -eu
+if [ "${1:-}" = "--debug" ]; then
+  shift
+fi
+cmd="${1:-}"
+if [ "$cmd" != "extract" ]; then
+  exit 1
+fi
+shift
+pdf="${1:-}"
+shift
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ] || [ "$1" = "--output" ]; then
+    out="${2:-}"
+    shift 2
+  else
+    shift
+  fi
+done
+case "$pdf" in
+  *reconcile-fail*) exit 2 ;;
+  *unsupported*) exit 3 ;;
+esac
+dir=$(dirname "$pdf")
+src="${BANKSTMT_STUB_JSON:-$dir/stub-output.json}"
+if [ -z "$out" ] || [ ! -f "$src" ]; then
+  exit 1
+fi
+cp "$src" "$out"
+exit 0

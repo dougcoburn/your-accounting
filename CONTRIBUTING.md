@@ -14,8 +14,9 @@ The `privacy` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs
 
 | Guard | Command | What it rejects |
 | --- | --- | --- |
-| Data files | `bash scripts/check-privacy.sh data-files` | CSV, QFX, OFX, PDF, DB, and SQLite tracked outside a `fixtures/` directory at any depth (`fixtures/`, `prototypes/name/fixtures/`). JSON counts only under a `fixtures/` directory, or when it carries a synthetic-data marker. `package.json`, `package-lock.json`, and `tsconfig.json` are not data files. |
+| Data files | `bash scripts/check-privacy.sh data-files` | CSV, QFX, OFX, PDF, DB, and SQLite tracked outside a `fixtures/` directory at any depth (`fixtures/`, `prototypes/name/fixtures/`). JSON counts only under a `fixtures/` directory, or when it carries a synthetic-data marker. Extractor JSON (`schema_version` `1.0.0` or `1.1.0` with `accounts`) outside `fixtures/` fails even without a marker. `package.json`, `package-lock.json`, and `tsconfig.json` are not data files. |
 | `private/` | `bash scripts/check-privacy.sh private` | A `private/` path that is not gitignored, or any tracked file under `private/`. Real statements and `private/denylist.txt` live there at runtime. |
+| `local-data/` | `bash scripts/check-privacy.sh local-data` | A `local-data/` path that is not gitignored, or any tracked file under `local-data/`. The local inbox, extracted JSON, and ledger live there at runtime. |
 | Denylist | `bash scripts/check-privacy.sh denylist` | Identifying strings in tracked text. Also `bash scripts/check-denylist.sh`. |
 | Account numbers | `bash scripts/check-privacy.sh account-numbers` | Account-number-like digit runs in tracked text data, markdown, `docs/`, and `prototypes/`. Masked last-4 forms such as `****1234` are allowed. A JSON value of at most six digits on a key ending in `minor` is a minor-unit amount. |
 | Logs | `bash scripts/check-privacy.sh logs` | A log line from transaction processing that still contains the payee, description, or memo. Skips with exit 0 when `accounting-privacy` or `cargo` is absent. |
