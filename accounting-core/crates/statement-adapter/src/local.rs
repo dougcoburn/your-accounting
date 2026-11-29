@@ -47,6 +47,9 @@ pub struct ConfigAccount {
     pub kind: String,
     pub key: String,
     pub financial_account_id: String,
+    /// Registry slug of the entity database this row routes to. A row without
+    /// one applies to every entity (configs written before `ya serve`).
+    pub entity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +96,7 @@ fn parse_config(text: &str) -> Result<ImportConfig, ()> {
                 "kind" => account.kind = text,
                 "key" => account.key = text,
                 "financial_account_id" => account.financial_account_id = text,
+                "entity" => account.entity = Some(text),
                 _ => return Err(()),
             }
         } else {
@@ -116,6 +120,7 @@ fn parse_config(text: &str) -> Result<ImportConfig, ()> {
             || account.kind.is_empty()
             || account.key.is_empty()
             || account.financial_account_id.is_empty()
+            || account.entity.as_deref() == Some("")
         {
             return Err(());
         }
@@ -129,6 +134,7 @@ fn empty_account() -> ConfigAccount {
         kind: String::new(),
         key: String::new(),
         financial_account_id: String::new(),
+        entity: None,
     }
 }
 
@@ -164,6 +170,136 @@ fn bool_value(value: &str) -> Result<bool, ()> {
     }
 }
 
+/// A value that `parse_config` reads back unchanged inside double quotes.
+fn plain_value(value: &str) -> bool {
+    !value.is_empty() && !value.contains(['\\', '"', '\n', '\r', '#'])
+}
+
+/// Text of one `[[account]]` table in the format `parse_config` reads.
+fn account_block(row: &ConfigAccount) -> String {
+    let mut out = format!(
+        "\n[[account]]\nbank = \"{}\"\nkind = \"{}\"\nkey = \"{}\"\nfinancial_account_id = \"{}\"\n",
+        row.bank, row.kind, row.key, row.financial_account_id
+    );
+    if let Some(entity) = &row.entity {
+        out.push_str(&format!("entity = \"{entity}\"\n"));
+    }
+    out
+}
+
+/// Append one `(bank, kind, key) -> financial account` row to the config,
+/// creating the file (fresh feed id) when it is missing. Existing text and
+/// comments are kept. A row whose `(bank, kind, key)` is already mapped for
+/// the same entity (or by a row without an entity) is refused with
+/// `column=duplicate`; nothing is written.
+pub fn append_config_account(
+    path: &Path,
+    row: &ConfigAccount,
+    new_feed_id: &str,
+) -> Result<(), ImportError> {
+    let values = [
+        row.bank.as_str(),
+        row.kind.as_str(),
+        row.key.as_str(),
+        row.financial_account_id.as_str(),
+    ];
+    if values.iter().any(|value| !plain_value(value))
+        || row
+            .entity
+            .as_deref()
+            .is_some_and(|entity| !plain_value(entity))
+    {
+        return Err(ImportError::file("config_value"));
+    }
+    let mut text = if path.is_file() {
+        let text = fs::read_to_string(path).map_err(|_| ImportError::file("config"))?;
+        let config = parse_config(&text).map_err(|_| ImportError::file("config"))?;
+        // A row without an entity binds in every entity, so it collides too.
+        if config.account.iter().any(|existing| {
+            existing.bank == row.bank
+                && existing.kind == row.kind
+                && existing.key == row.key
+                && (existing.entity == row.entity
+                    || existing.entity.is_none()
+                    || row.entity.is_none())
+        }) {
+            return Err(ImportError::file("duplicate"));
+        }
+        text
+    } else {
+        if !plain_value(new_feed_id) {
+            return Err(ImportError::file("config_value"));
+        }
+        format!(
+            "# Written by ya serve. Rows map (bank, kind, key) to a financial account\n\
+             # in the entity database named by entity.\n\
+             feed_id = \"{new_feed_id}\"\nfeed_name = \"Bank statements\"\n"
+        )
+    };
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&account_block(row));
+    parse_config(&text).map_err(|_| ImportError::file("config"))?;
+    write_replacing(path, text.as_bytes()).map_err(|_| ImportError::file("config"))
+}
+
+/// Write to a sibling temp file, keep the old file's permissions, then rename.
+pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config");
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&tmp, bytes)?;
+    if let Ok(meta) = fs::metadata(path) {
+        fs::set_permissions(&tmp, meta.permissions())?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Outcome of one input file. Carries counts, columns, and account keys only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileStatus {
+    /// Committed. `inserted + revised` may be zero only when the file had no rows.
+    Imported {
+        inserted: u32,
+        revised: u32,
+        unchanged: u32,
+    },
+    /// Already imported and unchanged: the commit was a no-op.
+    Skipped,
+    /// Nothing was written for this file.
+    Failed { column: String, message: String },
+}
+
+/// One statement account that no `[[account]]` row maps. `key` is the map key
+/// (last 4 when printed, else `account_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmappedAccount {
+    pub bank: String,
+    pub kind: String,
+    pub key: String,
+    pub product: String,
+    pub last4: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileResult {
+    /// 1-based position in the expanded input list.
+    pub index: u32,
+    pub path: PathBuf,
+    pub status: FileStatus,
+    /// Filled when `status` failed with `column=account` and the extracted
+    /// JSON names accounts that no configured row maps.
+    pub unmapped: Vec<UnmappedAccount>,
+}
+
+/// Import every file and keep going after a per-file error. Errors are
+/// `file=<n> <reason>` lines that name columns and account keys only.
 pub fn import_statement_paths(
     kernel: &mut Kernel,
     config: &ImportConfig,
@@ -171,72 +307,182 @@ pub fn import_statement_paths(
     paths: &[PathBuf],
     command: Option<&str>,
 ) -> Result<LocalOutcome, ImportError> {
+    let results = import_statement_files(kernel, config, None, data_dir, paths, command)?;
+    let mut imported = 0;
+    let mut errors = Vec::new();
+    for result in results {
+        match result.status {
+            FileStatus::Imported { .. } | FileStatus::Skipped => imported += 1,
+            FileStatus::Failed { message, .. } => {
+                errors.push(format!("file={} {message}", result.index))
+            }
+        }
+    }
+    Ok(LocalOutcome { imported, errors })
+}
+
+/// `import_statement_paths` with one result per file. With `entity` set, only
+/// `[[account]]` rows for that entity (or with no entity) are bindings.
+pub fn import_statement_files(
+    kernel: &mut Kernel,
+    config: &ImportConfig,
+    entity: Option<&str>,
+    data_dir: &Path,
+    paths: &[PathBuf],
+    command: Option<&str>,
+) -> Result<Vec<FileResult>, ImportError> {
     fs::create_dir_all(data_dir.join("inbox")).map_err(|_| ImportError::file("inbox"))?;
     fs::create_dir_all(data_dir.join("extracted")).map_err(|_| ImportError::file("extracted"))?;
     let files = expand(paths).map_err(|_| ImportError::file("path"))?;
     let executable = resolve_command(config, command);
-    let bindings = bindings(config);
-    let mut imported = 0;
-    let mut errors = Vec::new();
+    let bindings = bindings(config, entity);
+    let mut results = Vec::with_capacity(files.len());
     let mut tool_missing = false;
     for (index, path) in files.iter().enumerate() {
         let file_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let failed = |column: &str, message: String| FileResult {
+            index: file_no,
+            path: path.clone(),
+            status: FileStatus::Failed {
+                column: column.to_string(),
+                message,
+            },
+            unmapped: Vec::new(),
+        };
         if !path.exists() {
-            errors.push(format!("file={file_no} column=missing"));
+            results.push(failed("missing", "column=missing".to_string()));
             continue;
         }
         let json_path = if is_json(path) {
             path.clone()
         } else if tool_missing {
-            errors.push(format!("file={file_no} column=extractor"));
+            results.push(failed("extractor", "column=extractor".to_string()));
             continue;
         } else {
             match extract_pdf(&executable, config.bankstmt_debug, data_dir, path) {
                 Ok(extracted) => extracted,
                 Err(ExtractError::MissingTool) => {
                     tool_missing = true;
-                    errors.push(format!("file={file_no} {SETUP_HINT}"));
+                    results.push(failed("extractor", SETUP_HINT.to_string()));
                     continue;
                 }
                 Err(ExtractError::Column(column)) => {
-                    errors.push(format!("file={file_no} column={column}"));
+                    results.push(failed(column, format!("column={column}")));
                     continue;
                 }
             }
         };
-        match import_one(kernel, config, &bindings, &json_path) {
-            Ok(_) => imported += 1,
-            Err(err) => errors.push(format!("file={file_no} {err}")),
+        let json = match fs::read_to_string(&json_path) {
+            Ok(json) => json,
+            Err(_) => {
+                results.push(failed("json", "column=json".to_string()));
+                continue;
+            }
+        };
+        match import_one(kernel, config, &bindings, &json) {
+            Ok(report) => results.push(FileResult {
+                index: file_no,
+                path: path.clone(),
+                status: if report.noop {
+                    FileStatus::Skipped
+                } else {
+                    FileStatus::Imported {
+                        inserted: report.inserted,
+                        revised: report.revised,
+                        unchanged: report.unchanged,
+                    }
+                },
+                unmapped: Vec::new(),
+            }),
+            Err(err) => {
+                let column = error_column(&err);
+                let unmapped = if column == "account" {
+                    unmapped_accounts(&json, &bindings)
+                } else {
+                    Vec::new()
+                };
+                let mut result = failed(column, err.to_string());
+                result.unmapped = unmapped;
+                results.push(result);
+            }
         }
     }
-    Ok(LocalOutcome { imported, errors })
+    Ok(results)
+}
+
+fn error_column(err: &ImportError) -> &'static str {
+    match err {
+        ImportError::File { column } => column,
+        ImportError::Accounts(faults) => faults
+            .first()
+            .map(|fault| fault.column)
+            .unwrap_or("account"),
+        ImportError::Kernel(_) => "kernel",
+    }
+}
+
+/// Accounts in a statement document that no binding maps by `(bank, kind, key)`.
+fn unmapped_accounts(json: &str, bindings: &[AccountBinding<'_>]) -> Vec<UnmappedAccount> {
+    statement_accounts(json)
+        .map(|accounts| {
+            accounts
+                .into_iter()
+                .filter(|account| {
+                    !bindings.iter().any(|binding| {
+                        binding.bank == account.bank
+                            && binding.kind == account.kind
+                            && binding.key == account.key
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The accounts a statement document names, keyed the way `[[account]]` rows
+/// map them. No transactions, amounts, or descriptions.
+pub fn statement_accounts(json: &str) -> Result<Vec<UnmappedAccount>, ImportError> {
+    let doc = crate::parse::parse_document(json)?;
+    Ok(doc
+        .accounts
+        .iter()
+        .map(|account| UnmappedAccount {
+            bank: doc.bank.clone(),
+            kind: account.kind.clone(),
+            key: account.map_key().to_string(),
+            product: account.product.clone(),
+            last4: account.number_last4.clone(),
+        })
+        .collect())
 }
 
 fn import_one(
     kernel: &mut Kernel,
     config: &ImportConfig,
     bindings: &[AccountBinding<'_>],
-    json_path: &Path,
-) -> Result<(), ImportError> {
-    let json = fs::read_to_string(json_path).map_err(|_| ImportError::file("json"))?;
+    json: &str,
+) -> Result<crate::ImportReport, ImportError> {
     let revision = kernel.revision().map_err(ImportError::kernel)?;
     import_statement_json(
         kernel,
         &ImportRequest {
-            json: &json,
+            json,
             feed_id: &config.feed_id,
             feed_name: &config.feed_name,
             expected_revision: revision,
             accounts: bindings,
         },
-    )?;
-    Ok(())
+    )
 }
 
-fn bindings(config: &ImportConfig) -> Vec<AccountBinding<'_>> {
+fn bindings<'a>(config: &'a ImportConfig, entity: Option<&str>) -> Vec<AccountBinding<'a>> {
     config
         .account
         .iter()
+        .filter(|row| match (entity, row.entity.as_deref()) {
+            (Some(wanted), Some(routed)) => wanted == routed,
+            _ => true,
+        })
         .map(|row| AccountBinding {
             bank: &row.bank,
             kind: &row.kind,

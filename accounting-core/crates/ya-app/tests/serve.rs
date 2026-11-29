@@ -1,0 +1,897 @@
+//! `ya serve` handlers, registry, account setup and config writes.
+//! Synthetic fixtures only (fixtures/statements). No real data.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use statement_adapter::load_config;
+use ya_app::accounts::{create_account, display_key, AccountForm};
+use ya_app::extractor_map::{map_path, ExtractorMap};
+use ya_app::http::{bind, read_request, serve, Request, Response};
+use ya_app::multipart::{parse_multipart, parse_urlencoded};
+use ya_app::registry::{slugify, Registry};
+use ya_app::web::{safe_upload_name, App};
+
+const PORT: u16 = 5170;
+const BOUNDARY: &str = "----yaTestBoundary7MA4YWxkTrZu0gW";
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ya-serve-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("tmp");
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/statements")
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(fixtures().join(name)).expect("fixture")
+}
+
+fn app(dir: &Path) -> App {
+    let mut app = App::new(dir, PORT);
+    app.bankstmt_cmd = Some(
+        fixtures()
+            .join("fake-bankstmt")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    app
+}
+
+fn request(method: &str, target: &str, content_type: Option<&str>, body: Vec<u8>) -> Request {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut headers = vec![("Host".to_string(), format!("127.0.0.1:{PORT}"))];
+    if let Some(content_type) = content_type {
+        headers.push(("Content-Type".to_string(), content_type.to_string()));
+    }
+    if method == "POST" {
+        headers.push(("Origin".to_string(), format!("http://127.0.0.1:{PORT}")));
+    }
+    Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        headers,
+        body,
+    }
+}
+
+fn get(app: &App, target: &str) -> Response {
+    app.handle(&request("GET", target, None, Vec::new()))
+}
+
+fn enc(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn post_form(app: &App, target: &str, form: &[(&str, &str)]) -> Response {
+    let body = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    app.handle(&request(
+        "POST",
+        target,
+        Some("application/x-www-form-urlencoded"),
+        body.into_bytes(),
+    ))
+}
+
+fn multipart(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, data) in files {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+fn upload(app: &App, slug: &str, files: &[(&str, &[u8])]) -> Response {
+    app.handle(&request(
+        "POST",
+        &format!("/e/{slug}/upload"),
+        Some(&format!("multipart/form-data; boundary={BOUNDARY}")),
+        multipart(files),
+    ))
+}
+
+/// Hidden inputs of the first `<form>` whose action ends with `action` and
+/// that contains `marker`.
+fn form_fields(html: &str, action: &str, marker: &str) -> Vec<(String, String)> {
+    let mut rest = html;
+    while let Some(start) = rest.find("<form ") {
+        let tail = &rest[start..];
+        let end = tail.find("</form>").expect("form end");
+        let form = &tail[..end];
+        rest = &tail[end..];
+        if !form.contains(&format!("action=\"{action}\"")) || !form.contains(marker) {
+            continue;
+        }
+        let mut out = Vec::new();
+        let mut scan = form;
+        while let Some(at) = scan.find("<input type=\"hidden\" name=\"") {
+            let after = &scan[at + 27..];
+            let name_end = after.find('"').expect("name");
+            let name = after[..name_end].to_string();
+            let value_at = after.find("value=\"").expect("value") + 7;
+            let value_end = after[value_at..].find('"').expect("value end");
+            out.push((
+                name,
+                after[value_at..value_at + value_end].replace("&amp;", "&"),
+            ));
+            scan = &after[value_at + value_end..];
+        }
+        return out;
+    }
+    panic!("no form for {action} with {marker}");
+}
+
+fn create_entity(app: &App, name: &str) -> String {
+    let response = post_form(app, "/entities", &[("name", name)]);
+    assert_eq!(response.status, 303, "{}", response.body_text());
+    let location = response.header("location").expect("location").to_string();
+    location
+        .strip_prefix("/e/")
+        .and_then(|rest| rest.split('/').next())
+        .expect("slug")
+        .to_string()
+}
+
+// ----- registry and first run ---------------------------------------------
+
+#[test]
+fn slugs_are_safe_and_generic() {
+    assert_eq!(
+        slugify("Example Household").as_deref(),
+        Some("example-household")
+    );
+    assert_eq!(slugify("  Acme LLC!! ").as_deref(), Some("acme-llc"));
+    assert_eq!(slugify("../../etc/passwd").as_deref(), Some("etc-passwd"));
+    assert_eq!(slugify("Ünïcode Co").as_deref(), Some("n-code-co"));
+    assert_eq!(slugify("!!!"), None);
+    assert!(slugify(&"a".repeat(200)).expect("long").len() <= 48);
+}
+
+#[test]
+fn boots_with_zero_entities_and_offers_first_entity() {
+    let tmp = Tmp::new("first");
+    let app = app(tmp.path());
+    assert!(Registry::open(tmp.path())
+        .expect("registry")
+        .list()
+        .expect("list")
+        .is_empty());
+    let home = get(&app, "/");
+    assert_eq!(home.status, 303);
+    assert_eq!(home.header("location"), Some("/entities/new"));
+    let page = get(&app, "/entities/new");
+    assert_eq!(page.status, 200);
+    assert!(page.body_text().contains("Create your first entity"));
+    assert!(!tmp.path().join("db").join("ledger.sqlite").exists());
+}
+
+#[test]
+fn creates_entities_each_with_its_own_database() {
+    let tmp = Tmp::new("entities");
+    let app = app(tmp.path());
+    let first = create_entity(&app, "Example Household");
+    assert_eq!(first, "example-household");
+    let second = create_entity(&app, "Acme LLC");
+    assert_eq!(second, "acme-llc");
+    assert!(tmp.path().join("db/example-household.sqlite").is_file());
+    assert!(tmp.path().join("db/acme-llc.sqlite").is_file());
+
+    let registry = Registry::open(tmp.path()).expect("registry");
+    let list = registry.list().expect("list");
+    assert_eq!(list.len(), 2);
+    let (entity, kernel) = registry.open_checked("acme-llc").expect("open");
+    let row = kernel.entity().expect("read").expect("row");
+    assert_eq!(row.id, entity.entity_id);
+    assert_eq!(row.name, "Acme LLC");
+
+    let home = get(&app, "/");
+    assert_eq!(home.status, 200);
+    let html = home.body_text();
+    assert!(html.contains("Example Household") && html.contains("Acme LLC"));
+    // The switcher lists whatever exists.
+    let accounts = get(&app, "/e/acme-llc/accounts");
+    assert!(accounts
+        .body_text()
+        .contains("href=\"/e/example-household/accounts\""));
+
+    let duplicate = post_form(&app, "/entities", &[("name", "acme llc")]);
+    assert_eq!(duplicate.status, 400);
+    assert!(duplicate.body_text().contains("already exists"));
+    let empty = post_form(&app, "/entities", &[("name", "   ")]);
+    assert_eq!(empty.status, 400);
+    assert_eq!(get(&app, "/e/nobody/accounts").status, 404);
+}
+
+#[test]
+fn registry_refuses_a_swapped_database() {
+    let tmp = Tmp::new("mismatch");
+    let app = app(tmp.path());
+    create_entity(&app, "Example Household");
+    create_entity(&app, "Acme LLC");
+    let db = tmp.path().join("db");
+    fs::rename(db.join("acme-llc.sqlite"), db.join("swap.sqlite")).expect("mv");
+    fs::copy(
+        db.join("example-household.sqlite"),
+        db.join("acme-llc.sqlite"),
+    )
+    .expect("cp");
+    let err = Registry::open(tmp.path())
+        .expect("registry")
+        .open_checked("acme-llc")
+        .map(|_| ())
+        .expect_err("mismatch");
+    assert_eq!(err.code, "RegistryMismatch");
+    let page = post_form(
+        &app,
+        "/e/acme-llc/accounts",
+        &[("name", "Example Checking"), ("kind", "checking")],
+    );
+    assert_eq!(page.status, 400);
+    assert!(page.body_text().contains("RegistryMismatch"));
+}
+
+#[test]
+fn an_unregistered_database_file_is_not_adopted() {
+    let tmp = Tmp::new("adopt");
+    fs::create_dir_all(tmp.path().join("db")).expect("db");
+    fs::write(tmp.path().join("db/acme-llc.sqlite"), b"").expect("file");
+    let err = Registry::open(tmp.path())
+        .expect("registry")
+        .create_entity("Acme LLC")
+        .map(|_| ())
+        .expect_err("refused");
+    assert_eq!(err.code, "db_exists");
+}
+
+// ----- request guards -----------------------------------------------------
+
+#[test]
+fn foreign_host_and_cross_site_posts_are_refused() {
+    let tmp = Tmp::new("guards");
+    let app = app(tmp.path());
+    let mut req = request("GET", "/", None, Vec::new());
+    req.headers[0].1 = "evil.example:5170".to_string();
+    assert_eq!(app.handle(&req).status, 403);
+    let mut req = request("GET", "/", None, Vec::new());
+    req.headers.clear();
+    assert_eq!(app.handle(&req).status, 403);
+    let mut req = request(
+        "POST",
+        "/entities",
+        Some("application/x-www-form-urlencoded"),
+        b"name=Acme+LLC".to_vec(),
+    );
+    req.headers.retain(|(key, _)| key != "Origin");
+    req.headers
+        .push(("Origin".to_string(), "http://evil.example".to_string()));
+    assert_eq!(app.handle(&req).status, 403);
+    assert!(Registry::open(tmp.path())
+        .expect("registry")
+        .list()
+        .expect("list")
+        .is_empty());
+    let mut localhost = request("GET", "/style.css", None, Vec::new());
+    localhost.headers[0].1 = format!("localhost:{PORT}");
+    assert_eq!(app.handle(&localhost).status, 200);
+}
+
+// ----- accounts -----------------------------------------------------------
+
+#[test]
+fn creating_an_account_creates_its_ledger_account() {
+    let tmp = Tmp::new("account");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let registry = Registry::open(tmp.path()).expect("registry");
+    let (_, mut kernel) = registry.open_checked(&slug).expect("open");
+    let form = |name: &str, kind: &str, mode: &str| AccountForm {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        tracking_mode: mode.to_string(),
+        institution: "Example Bank".to_string(),
+        last4: String::new(),
+    };
+    let checking = create_account(
+        &mut kernel,
+        &form("Example Checking", "checking", "transparent"),
+    )
+    .expect("checking");
+    let ledger = kernel
+        .ledger_account(checking.ledger_account_id.as_deref().expect("ledger id"))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        ledger.financial_account_id.as_deref(),
+        Some(checking.financial_account_id.as_str())
+    );
+    assert_eq!(
+        (ledger.account_type.as_str(), ledger.kind.as_str()),
+        ("asset", "cash")
+    );
+
+    let card = create_account(&mut kernel, &form("Example Card", "credit_card", "")).expect("card");
+    let card_ledger = kernel
+        .ledger_accounts_for_financial_account(&card.financial_account_id)
+        .expect("rows");
+    assert_eq!(card_ledger.len(), 1);
+    assert_eq!(
+        (
+            card_ledger[0].account_type.as_str(),
+            card_ledger[0].kind.as_str()
+        ),
+        ("liability", "card")
+    );
+
+    let hsa = create_account(&mut kernel, &form("Example HSA", "hsa", "transparent")).expect("hsa");
+    let hsa_ledger = kernel
+        .ledger_accounts_for_financial_account(&hsa.financial_account_id)
+        .expect("rows");
+    assert_eq!(hsa_ledger[0].kind, "investment");
+    let err =
+        create_account(&mut kernel, &form("Example HSA 2", "hsa", "black_box")).expect_err("hsa");
+    assert_eq!(err.code, "tracking_mode");
+    let err = create_account(
+        &mut kernel,
+        &form("Example Savings", "savings", "black_box"),
+    )
+    .expect_err("savings");
+    assert_eq!(err.code, "tracking_mode");
+
+    let brokerage = create_account(
+        &mut kernel,
+        &form("Example Brokerage", "brokerage", "black_box"),
+    )
+    .expect("brokerage");
+    assert_eq!(brokerage.ledger_account_id, None);
+    let open_brokerage = create_account(
+        &mut kernel,
+        &form("Example Brokerage 2", "brokerage", "transparent"),
+    )
+    .expect("brokerage transparent");
+    assert!(open_brokerage.ledger_account_id.is_some());
+
+    let mut bad = form("Example Loan", "loan", "");
+    bad.last4 = "12345".to_string();
+    assert_eq!(
+        create_account(&mut kernel, &bad).expect_err("last4").code,
+        "last4"
+    );
+
+    let listed = kernel.list_financial_accounts().expect("list");
+    assert_eq!(listed.len(), 5);
+    let modes: Vec<_> = listed
+        .iter()
+        .map(|row| row.tracking_mode.as_str())
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            "transparent",
+            "transparent",
+            "transparent",
+            "black_box",
+            "transparent"
+        ]
+    );
+    assert!(listed.iter().all(|row| row.currency == "USD"));
+}
+
+#[test]
+fn accounts_page_creates_lists_and_writes_the_mapping() {
+    let tmp = Tmp::new("accounts-page");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let response = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Checking"),
+            ("kind", "checking"),
+            ("tracking_mode", "transparent"),
+            ("institution", "Example Bank"),
+            ("last4", "1234"),
+            ("bank", "example"),
+            ("statement_kind", "deposit"),
+            ("key", "1234"),
+        ],
+    );
+    assert_eq!(response.status, 303, "{}", response.body_text());
+    let page = get(&app, response.header("location").expect("location"));
+    let html = page.body_text();
+    assert!(html.contains("Account created."));
+    assert!(html.contains("Example Checking"));
+    assert!(html.contains("…1234"));
+    assert!(html.contains("asset / cash"));
+    assert!(html.contains("example · deposit · 1234"));
+
+    let config = load_config(&tmp.path().join("accounts.toml")).expect("config");
+    assert!(!config.feed_id.is_empty());
+    assert_eq!(config.account.len(), 1);
+    let row = &config.account[0];
+    assert_eq!(
+        (row.bank.as_str(), row.kind.as_str(), row.key.as_str()),
+        ("example", "deposit", "1234")
+    );
+    assert_eq!(row.entity.as_deref(), Some(slug.as_str()));
+    let registry = Registry::open(tmp.path()).expect("registry");
+    let (_, kernel) = registry.open_checked(&slug).expect("open");
+    let accounts = kernel.list_financial_accounts().expect("list");
+    assert_eq!(row.financial_account_id, accounts[0].id);
+
+    // The same statement account cannot be mapped twice for one entity.
+    let again = post_form(
+        &app,
+        &format!("/e/{slug}/mappings"),
+        &[
+            ("financial_account_id", &accounts[0].id),
+            ("bank", "example"),
+            ("statement_kind", "deposit"),
+            ("key", "1234"),
+        ],
+    );
+    assert_eq!(again.status, 400);
+    assert!(again.body_text().contains("already mapped"));
+    // A value that would break the TOML is refused before anything is written.
+    let bad = post_form(
+        &app,
+        &format!("/e/{slug}/mappings"),
+        &[
+            ("financial_account_id", &accounts[0].id),
+            ("bank", "ex\"ample"),
+            ("statement_kind", "deposit"),
+            ("key", "5555"),
+        ],
+    );
+    assert_eq!(bad.status, 400);
+    assert_eq!(
+        load_config(&tmp.path().join("accounts.toml"))
+            .expect("config")
+            .account
+            .len(),
+        1
+    );
+    // HSA black box is refused by the form handler too.
+    let hsa = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example HSA"),
+            ("kind", "hsa"),
+            ("tracking_mode", "black_box"),
+        ],
+    );
+    assert_eq!(hsa.status, 400);
+}
+
+#[test]
+fn mapping_rows_route_to_their_entity() {
+    let tmp = Tmp::new("routing");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    for slug in [&household, &business] {
+        let response = post_form(
+            &app,
+            &format!("/e/{slug}/accounts"),
+            &[
+                ("name", "Example Checking"),
+                ("kind", "checking"),
+                ("bank", "example"),
+                ("statement_kind", "deposit"),
+                ("key", if slug == &household { "1234" } else { "9999" }),
+            ],
+        );
+        assert_eq!(response.status, 303, "{}", response.body_text());
+    }
+    // october.json (key 1234) imports into the household only.
+    let ok = upload(
+        &app,
+        &household,
+        &[("october.json", &fixture("october.json"))],
+    );
+    assert!(ok.body_text().contains(">imported<"), "{}", ok.body_text());
+    let wrong = upload(
+        &app,
+        &business,
+        &[("october.json", &fixture("october.json"))],
+    );
+    assert!(wrong.body_text().contains("column=account"));
+    let business_page = get(&app, &format!("/e/{business}/accounts")).body_text();
+    assert!(business_page.contains("example · deposit · 9999"));
+    assert!(!business_page.contains("example · deposit · 1234"));
+}
+
+// ----- upload -------------------------------------------------------------
+
+#[test]
+fn upload_json_with_unmapped_account_then_create_map_and_retry() {
+    let tmp = Tmp::new("upload-json");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+
+    let first = upload(&app, &slug, &[("unmapped.json", &fixture("unmapped.json"))]);
+    assert_eq!(first.status, 200);
+    let html = first.body_text();
+    assert!(html.contains("column=account"), "{html}");
+    assert!(html.contains("Unmapped accounts"));
+    assert!(html.contains("example · deposit · 9999"));
+    assert!(html.contains("Create, map and retry"));
+    assert!(
+        !html.contains("Acme Corp inflow"),
+        "no transaction text in the page"
+    );
+    assert!(tmp.path().join("inbox/unmapped.json").is_file());
+
+    let mut form = form_fields(&html, &format!("/e/{slug}/fix"), "value=\"create\"");
+    assert!(form
+        .iter()
+        .any(|(k, v)| k == "files" && v == "unmapped.json"));
+    assert!(
+        !form.iter().any(|(_, v)| v == "9999"),
+        "the key is re-read from the file"
+    );
+    for (k, v) in [
+        ("name", "Example Checking"),
+        ("kind", "checking"),
+        ("tracking_mode", "transparent"),
+        ("institution", "example"),
+        ("last4", "9999"),
+    ] {
+        form.push((k.to_string(), v.to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let fixed = post_form(&app, &format!("/e/{slug}/fix"), &pairs);
+    assert_eq!(fixed.status, 200);
+    let html = fixed.body_text();
+    assert!(html.contains("Mapped example deposit 9999"), "{html}");
+    assert!(html.contains(">imported<"), "{html}");
+    assert!(html.contains("1 new, 0 revised, 0 unchanged"));
+
+    let config = load_config(&tmp.path().join("accounts.toml")).expect("config");
+    assert_eq!(config.account.len(), 1);
+    assert_eq!(config.account[0].key, "9999");
+    let registry = Registry::open(tmp.path()).expect("registry");
+    let (_, kernel) = registry.open_checked(&slug).expect("open");
+    assert_eq!(kernel.observation_count().expect("count"), 1);
+    let accounts = kernel.list_financial_accounts().expect("list");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(
+        kernel
+            .ledger_accounts_for_financial_account(&accounts[0].id)
+            .expect("ledger")
+            .len(),
+        1
+    );
+    drop(kernel);
+
+    let again = upload(&app, &slug, &[("unmapped.json", &fixture("unmapped.json"))]);
+    assert!(
+        again.body_text().contains(">skipped<"),
+        "{}",
+        again.body_text()
+    );
+}
+
+#[test]
+fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
+    let tmp = Tmp::new("upload-pdf");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let created = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Checking"),
+            ("kind", "checking"),
+            ("last4", "1234"),
+        ],
+    );
+    assert_eq!(created.status, 303);
+    fs::create_dir_all(tmp.path().join("inbox")).expect("inbox");
+    fs::write(
+        tmp.path().join("inbox/stub-output.json"),
+        fixture("october.json"),
+    )
+    .expect("stub");
+
+    let pdf: &[u8] = b"%PDF-1.4 synthetic\n";
+    let response = upload(
+        &app,
+        &slug,
+        &[
+            ("October statement.pdf", pdf),
+            ("unsupported-statement.pdf", pdf),
+            ("notes.txt", b"not a statement"),
+        ],
+    );
+    let html = response.body_text();
+    assert!(html.contains("column=account"), "{html}");
+    assert!(html.contains("column=unsupported"));
+    assert!(html.contains("Extractor map"));
+    assert!(html.contains("1 file(s) skipped"));
+    assert!(tmp.path().join("inbox/October_statement.pdf").is_file());
+    assert!(tmp
+        .path()
+        .join("extracted/October_statement.json")
+        .is_file());
+    assert!(!html.contains("Acme Corp payroll"));
+
+    let form = form_fields(&html, &format!("/e/{slug}/fix"), "value=\"existing\"");
+    let registry = Registry::open(tmp.path()).expect("registry");
+    let id = registry
+        .open_checked(&slug)
+        .expect("open")
+        .1
+        .list_financial_accounts()
+        .expect("list")[0]
+        .id
+        .clone();
+    let mut pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    pairs.push(("financial_account_id", &id));
+    let fixed = post_form(&app, &format!("/e/{slug}/fix"), &pairs);
+    let html = fixed.body_text();
+    assert!(html.contains("Mapped example deposit 1234"), "{html}");
+    assert!(html.contains(">imported<"));
+    assert!(
+        html.contains("column=unsupported"),
+        "the other file still reports its own error"
+    );
+    let config = load_config(&tmp.path().join("accounts.toml")).expect("config");
+    assert_eq!(config.account[0].financial_account_id, id);
+
+    // A tampered retry naming a file outside the inbox is refused.
+    let bad = post_form(
+        &app,
+        &format!("/e/{slug}/retry"),
+        &[("files", "../accounts.toml")],
+    );
+    assert_eq!(bad.status, 400);
+}
+
+#[test]
+fn chain_errors_are_reported_per_file() {
+    let tmp = Tmp::new("chain");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let created = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Checking"),
+            ("kind", "checking"),
+            ("bank", "example"),
+            ("statement_kind", "deposit"),
+            ("key", "1234"),
+        ],
+    );
+    assert_eq!(created.status, 303);
+    let html = upload(
+        &app,
+        &slug,
+        &[
+            ("september.json", &fixture("september.json")),
+            ("chain-mismatch.json", &fixture("chain-mismatch.json")),
+        ],
+    )
+    .body_text();
+    assert!(html.contains(">imported<"), "{html}");
+    assert!(html.contains("column=chain"), "{html}");
+}
+
+#[test]
+fn upload_names_are_sanitised() {
+    assert_eq!(
+        safe_upload_name("a/b/../Statement Oct.PDF").as_deref(),
+        Some("Statement_Oct.pdf")
+    );
+    assert_eq!(
+        safe_upload_name("..hidden.json").as_deref(),
+        Some("hidden.json")
+    );
+    assert_eq!(safe_upload_name("notes.txt"), None);
+    assert_eq!(safe_upload_name("noext"), None);
+    assert_eq!(safe_upload_name(".pdf").as_deref(), Some("statement.pdf"));
+}
+
+// ----- extractor map ------------------------------------------------------
+
+#[test]
+fn extractor_map_edits_heading_entries_and_keeps_the_rest() {
+    let tmp = Tmp::new("afcu");
+    let app = app(tmp.path());
+    let path = map_path(tmp.path());
+    fs::create_dir_all(path.parent().expect("dir")).expect("local");
+    fs::write(
+        &path,
+        "# synthetic map\n[accounts.\"example:1234\"]\nbank_id = \"999999999\"\n\n\
+[accounts.\"afcu:example share savings\"]\nkey = \"afcu-savings-01\"\nbank_id = \"888888888\"\n",
+    )
+    .expect("seed");
+
+    let page = get(&app, "/extractor-map").body_text();
+    assert!(page.contains("example share savings"));
+    assert!(page.contains("afcu-savings-01"));
+    assert!(
+        !page.contains("999999999") && !page.contains("888888888"),
+        "bank ids are never shown"
+    );
+
+    let saved = post_form(
+        &app,
+        "/extractor-map",
+        &[
+            ("bank", "afcu"),
+            ("heading", "Example  Share SAVINGS"),
+            ("key", "afcu-savings-01"),
+            ("last4", "0001"),
+        ],
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let added = post_form(
+        &app,
+        "/extractor-map",
+        &[
+            ("bank", "afcu"),
+            ("heading", "Example Checking"),
+            ("key", "afcu-checking-01"),
+            ("last4", ""),
+        ],
+    );
+    assert_eq!(added.status, 200);
+
+    let text = fs::read_to_string(&path).expect("read");
+    assert!(text.contains("# synthetic map"));
+    assert!(text.contains("[accounts.\"example:1234\"]\nbank_id = \"999999999\""));
+    assert!(text.contains("bank_id = \"888888888\""));
+    assert!(text.contains("last4 = \"0001\""));
+    assert!(text.contains("[accounts.\"afcu:example checking\"]\nkey = \"afcu-checking-01\""));
+    assert_eq!(text.matches("afcu:example share savings").count(), 1);
+    let entries = ExtractorMap::load(&path).expect("load").heading_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].last4.as_deref(), Some("0001"));
+    assert!(entries[0].has_bank_id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let bad = post_form(
+        &app,
+        "/extractor-map",
+        &[
+            ("bank", "afcu"),
+            ("heading", "x"),
+            ("key", "k"),
+            ("last4", "12"),
+        ],
+    );
+    assert_eq!(bad.status, 400);
+}
+
+#[test]
+fn extractor_map_refuses_toml_it_cannot_round_trip() {
+    let err = ExtractorMap::parse("accounts = { inline = true }\n").expect_err("inline");
+    assert_eq!(err.code, "format");
+    let mut map = ExtractorMap::parse("").expect("empty");
+    map.upsert_heading("afcu", "Example Savings", "afcu-s", None)
+        .expect("add");
+    assert_eq!(
+        map.render(),
+        "[accounts.\"afcu:example savings\"]\nkey = \"afcu-s\"\n"
+    );
+    assert!(map.upsert_heading("chase", "x", "y", None).is_err());
+}
+
+// ----- helpers and socket -------------------------------------------------
+
+#[test]
+fn display_key_keeps_only_the_last_four_digits() {
+    assert_eq!(display_key("1234"), "1234");
+    assert_eq!(display_key("123456789"), "…6789");
+    assert_eq!(display_key("chk-000123456789"), "chk-…6789");
+    assert_eq!(display_key("afcu-savings-01"), "afcu-savings-01");
+}
+
+#[test]
+fn form_parsers_handle_encoding_and_multipart() {
+    let form = parse_urlencoded("name=Acme+LLC&x=%2F%3D&bad=%zz");
+    assert_eq!(form[0], ("name".to_string(), "Acme LLC".to_string()));
+    assert_eq!(form[1].1, "/=");
+    assert_eq!(form[2].1, "%zz");
+    let body = multipart(&[("a.json", b"{}"), ("b.pdf", b"%PDF\r\n--x")]);
+    let parts = parse_multipart(&body, BOUNDARY).expect("parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].filename.as_deref(), Some("b.pdf"));
+    assert_eq!(parts[1].data, b"%PDF\r\n--x");
+    assert!(parse_multipart(b"garbage", BOUNDARY).is_none());
+}
+
+#[test]
+fn serves_over_loopback_only() {
+    let tmp = Tmp::new("socket");
+    let listener = bind(0).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    assert!(addr.ip().is_loopback());
+    let app = App::new(tmp.path(), addr.port());
+    std::thread::spawn(move || serve(listener, move |request| app.handle(request)));
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    )
+    .expect("write");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read");
+    assert!(reply.starts_with("HTTP/1.1 303"), "{reply}");
+    assert!(reply.contains("Location: /entities/new"));
+    assert!(reply.contains("Content-Security-Policy: default-src 'none'"));
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "POST /entities HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        addr.port()
+    )
+    .expect("write");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read");
+    assert!(reply.starts_with("HTTP/1.1 411"), "{reply}");
+}
+
+#[test]
+fn request_reader_parses_a_body() {
+    let raw = b"POST /entities?x=1 HTTP/1.1\r\nHost: 127.0.0.1:5170\r\nContent-Length: 13\r\n\r\nname=Acme+LLC";
+    let request = read_request(&raw[..]).expect("request");
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/entities");
+    assert_eq!(request.query, "x=1");
+    assert_eq!(request.body, b"name=Acme+LLC");
+}

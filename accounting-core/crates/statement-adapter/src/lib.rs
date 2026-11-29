@@ -45,9 +45,11 @@ use crate::parse::{parse_document, ParsedAccount, ParsedTxn, StatementDoc};
 
 pub use crate::error::{AccountFault, ImportError};
 pub use crate::local::{
-    import_statement_paths, load_config, ConfigAccount, ImportConfig, LocalOutcome,
+    append_config_account, import_statement_files, import_statement_paths, load_config,
+    statement_accounts, ConfigAccount, FileResult, FileStatus, ImportConfig, LocalOutcome,
+    UnmappedAccount,
 };
-pub use crate::system::open_local;
+pub use crate::system::{new_id, open_entity, open_local, RandomIds, UtcClock};
 
 const IMPORTER: &str = "statement_json";
 const IMPORTER_VERSION: &str = "1";

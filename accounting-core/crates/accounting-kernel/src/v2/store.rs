@@ -81,6 +81,7 @@ pub struct FinancialAccountRow {
     pub kind: String,
     pub currency: String,
     pub tracking_mode: String,
+    pub institution: Option<String>,
     pub last4: Option<String>,
 }
 
@@ -337,6 +338,18 @@ impl std::fmt::Debug for Transaction<'_> {
     }
 }
 
+fn financial_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FinancialAccountRow> {
+    Ok(FinancialAccountRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        currency: row.get(3)?,
+        tracking_mode: row.get(4)?,
+        institution: row.get(5)?,
+        last4: row.get(6)?,
+    })
+}
+
 impl Kernel {
     pub fn open(
         path: impl AsRef<Path>,
@@ -479,21 +492,61 @@ impl Kernel {
     pub fn financial_account(&self, id: &str) -> Result<Option<FinancialAccountRow>, Error> {
         self.conn
             .query_row(
-                "SELECT id, name, kind, currency, tracking_mode, last4 FROM financial_accounts WHERE id = ?1",
+                "SELECT id, name, kind, currency, tracking_mode, institution, last4 FROM financial_accounts WHERE id = ?1",
                 [id],
-                |row| {
-                    Ok(FinancialAccountRow {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        kind: row.get(2)?,
-                        currency: row.get(3)?,
-                        tracking_mode: row.get(4)?,
-                        last4: row.get(5)?,
-                    })
-                },
+                financial_account_row,
             )
             .optional()
             .map_err(|e| map_sql(e, SqlSite::Read))
+    }
+
+    /// Every financial account in this entity database, oldest first.
+    /// `name` is the current name (latest rename, else the original).
+    pub fn list_financial_accounts(&self) -> Result<Vec<FinancialAccountRow>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.id,
+                        coalesce(
+                          (SELECT n.name FROM reference_current_names n
+                           WHERE n.target_kind = 'financial_account' AND n.target_id = a.id),
+                          a.name
+                        ),
+                        a.kind, a.currency, a.tracking_mode, a.institution, a.last4
+                 FROM financial_accounts a
+                 ORDER BY a.created_at, a.id",
+            )
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let rows = stmt
+            .query_map([], financial_account_row)
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| map_sql(err, SqlSite::Read))?);
+        }
+        Ok(out)
+    }
+
+    /// The ledger accounts backed by one financial account (normally exactly one).
+    pub fn ledger_accounts_for_financial_account(
+        &self,
+        financial_account_id: &str,
+    ) -> Result<Vec<LedgerAccountRow>, Error> {
+        self.collect_rows(
+            "SELECT id, financial_account_id, account_type, kind, parent_id, name
+             FROM ledger_accounts WHERE financial_account_id = ?1 ORDER BY created_at, id",
+            [financial_account_id],
+            |row| {
+                Ok(LedgerAccountRow {
+                    id: row.get(0)?,
+                    financial_account_id: row.get(1)?,
+                    account_type: row.get(2)?,
+                    kind: row.get(3)?,
+                    parent_id: row.get(4)?,
+                    name: row.get(5)?,
+                })
+            },
+        )
     }
 
     /// Latest statement closing for this account whose period ends before `before_start`.
@@ -562,19 +615,10 @@ impl Kernel {
         last4: &str,
     ) -> Result<Vec<FinancialAccountRow>, Error> {
         self.collect_rows(
-            "SELECT id, name, kind, currency, tracking_mode, last4
+            "SELECT id, name, kind, currency, tracking_mode, institution, last4
              FROM financial_accounts WHERE last4 = ?1",
             [last4],
-            |row| {
-                Ok(FinancialAccountRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: row.get(2)?,
-                    currency: row.get(3)?,
-                    tracking_mode: row.get(4)?,
-                    last4: row.get(5)?,
-                })
-            },
+            financial_account_row,
         )
     }
 
