@@ -1,6 +1,6 @@
-# ADR 0013: Contributions are single-entity recipes; forgiveness by direction; net settlement is display-only in v1; black-box flows
+# ADR 0013: Contributions are single-entity recipes; forgiveness by direction; net settlement is display-only in v1; black-box categories
 
-Status: Accepted (Doug, 2026-11-28, relayed by Captain after the 2026-11-28 architecture review, findings 1, 2 and 7; addenda the same day: net-settlement commit deferred, forgiveness policy, forgiveness by direction, black-box correction)
+Status: Accepted (Doug, 2026-11-28, relayed by Captain after the 2026-11-28 architecture review, findings 1, 2 and 7; addenda the same day: net-settlement commit deferred, forgiveness policy, forgiveness by direction, black-box booking)
 
 ## Context
 PR #86 added two glossary terms: **Household contributions** (non-taxable income in Household) and **Owner contributions** (equity in a business entity such as Dragonfly). The review found that the contributing entity's side was undefined. Doug is an entity with books, so his outflow, or a paycheck share deposited into a Household account, had no recipe in his own books and would stay in his Worklist. The review also asked how a net settlement of claims running in both directions is booked without a clearing account.
@@ -54,17 +54,13 @@ _Synthetic example_: Doug moves 500 from Checking D (Doug) to Checking A (Househ
 
 _Synthetic example_ (future commit; in v1 this is a preview only): Claim 1: Doug owes Household 100. Claim 2: Household owes Doug 40. Household's half: Dr AP / Doug 40 (claim 2), Cr AR / Doug 40 (claim 1). Doug's half mirrors it. A payment of 60 from Doug then settles claim 1's remaining 60. Afterwards both entities' AR/AP with each other are 0, and every AR/AP row names claim 1 or claim 2.
 
-### 5. Black-box flows: no tracking asset (correction, Doug 2026-11-28)
-This supersedes the first relay of decision D, which spoke of a "tracking asset".
-- A black-box account has **no value at any time**; it always reads zero. It has no ledger account of its own, no balance and no valuation snapshot. Its `financial_accounts` row (tracking mode `black_box`) stays only as an identity for feeds and match hints.
-- Money moving from a transparent account into a black-box account is a **transfer-out** cash flow; money coming back is a **transfer-in**. Both are recorded on the transparent account's side only. The treatment is symmetric, with no asset in either direction.
-- **The non-cash leg (INV-001).** Every event still balances. The other leg is a per-entity nominal flow category, reusing the existing black-box category of ADR 0005 and the 2026-11-20 MAP answer (for example "investment contribution"), now split by direction:
-  - **Transfers out (black-box)**: an expense-type Category. A transfer-out posts Dr Transfers out (black-box) / Cr transparent account.
-  - **Transfers in (black-box)**: an income-type Category. A transfer-in posts Dr transparent account / Cr Transfers in (black-box).
-  - Both are ordinary leaf categories (ADR 0008), one per entity and per currency (ADR 0009), with leaves allowed per black-box account (e.g. Transfers out (black-box) — Cash). They carry the category flag **black-box flow**, which excludes them from income and expense totals in reports. The flag lives with the non-taxable flag: category metadata in the recipes context, never read by the kernel (ADR 0008 amendment).
-  - They are not balance-sheet accounts and are never reported as a value held. Their balance is only a period flow total.
-- No balance-sheet account is added, and none is needed: income- and expense-type categories balance every event under INV-001 today. The one consequence is open question 4.
-- _Synthetic_: Checking A sends 200 to Cash (black box) on day 4: Dr Transfers out (black-box) — Cash 200 / Cr Checking A 200. 50 comes back on day 20: Dr Checking A 50 / Cr Transfers in (black-box) — Cash 50. Cash reads 0 throughout.
+### 5. Black-box accounts: expense-like booking (Doug 2026-11-28, 9:10pm; supersedes the earlier relays of decision D)
+- Black-box accounts keep ADR 0005's **expense-like booking**. A black-box account has no tracking asset and no ledger account of its own; it always reads zero.
+- Money sent into a black-box account posts to **Black-box outflow**, an expense-type Category: Dr Black-box outflow / Cr transparent account.
+- Money coming back posts to **Black-box inflow**, its own Category that offsets Black-box outflow: Dr transparent account / Cr Black-box inflow. It behaves like an offset but is **not** a Contra-expense; that term stays reserved for refunds, rebates and statement credits.
+- Both are their own categories and are **reported separately from regular spending** (decided). Every event balances under INV-001 with these categories as the non-cash leg.
+- "Transfer" keeps its meaning: a movement between two transparent accounts within one entity. A movement to or from a black-box account is not a transfer.
+- _Synthetic_: Checking A sends 200 to Cash (black box) on day 4: Dr Black-box outflow 200 / Cr Checking A 200. 50 comes back on day 20: Dr Checking A 50 / Cr Black-box inflow 50. Cash reads 0 throughout.
 
 ## Consequences
 - No new recipe-check status and no change to `event_counterpart_expectations`.
@@ -72,7 +68,7 @@ This supersedes the first relay of decision D, which spoke of a "tracking asset"
 - The UX shows both halves of any cross-entity recipe in its journal preview, and only one entity's pair for a contribution.
 - `obligation_settlements` today links a claim to an **event**, not a posting, and has kinds `payment` and `forgiveness` only. INV-021 needs a posting-level link, and the offset needs a kind. Those schema changes wait for the deferred net-settlement commit; v1 needs neither.
 - The Open reimbursements panel needs a claim age and a ~3-month forgiveness prompt that suggests the category by direction (§3).
-- New categories: Owner distributions (equity, Dragonfly), Household gift (non-deductible expense, Household), Gift received — Household (non-taxable income, Doug), and Transfers out / Transfers in (black-box) per entity (§5).
+- New categories: Owner distributions (equity, Dragonfly), Household gift (non-deductible expense, Household), Gift received — Household (non-taxable income, Doug), and Black-box outflow / Black-box inflow per entity (§5).
 
 ## Open questions for Doug
 Deferred with the net-settlement commit (not needed for v1; one-way doors when that work starts):
@@ -81,7 +77,6 @@ Deferred with the net-settlement commit (not needed for v1; one-way doors when t
 
 Needed now:
 3. **Distribution above basis.** An Owner distribution credits the receiver's Investment in Dragonfly as a return of basis. If a forgiven claim from Dragonfly exceeds the receiver's basis, that asset would go negative. Default until Doug decides: the review prompt warns and does not propose the commit.
-4. **Black-box flows reach equity at close (confirm, reversible).** The black-box flow categories (§5) are nominal accounts, so like every income or expense account their period totals reach equity only through closing (retained earnings per currency, still open in MAP). Confirm that a net outflow to a black box reducing equity at close is intended.
 
 ## Alternatives considered
 - **Contributions as cross-entity recipes with equity or expense lines as intercompany.** Rejected: it widens the ADR 0004 intercompany definition and the recipe check for no gain, since nothing is owed back.
