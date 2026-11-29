@@ -339,6 +339,152 @@ fn foreign_host_and_cross_site_posts_are_refused() {
     assert_eq!(app.handle(&localhost).status, 200);
 }
 
+/// The create-entity POST the way Chrome sends a normal form submit, with
+/// the given `Host`, `Origin` and `Sec-Fetch-Site` (None = header absent).
+fn browser_post(host: &str, origin: Option<&str>, site: Option<&str>, name: &str) -> Request {
+    let mut headers = vec![
+        ("Host".to_string(), host.to_string()),
+        ("Connection".to_string(), "keep-alive".to_string()),
+        ("Cache-Control".to_string(), "max-age=0".to_string()),
+        ("Upgrade-Insecure-Requests".to_string(), "1".to_string()),
+        (
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+        (
+            "Accept".to_string(),
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+        ),
+        ("Sec-Fetch-Mode".to_string(), "navigate".to_string()),
+        ("Sec-Fetch-User".to_string(), "?1".to_string()),
+        ("Sec-Fetch-Dest".to_string(), "document".to_string()),
+        ("Accept-Language".to_string(), "en-US,en;q=0.9".to_string()),
+    ];
+    if let Some(origin) = origin {
+        headers.push(("Origin".to_string(), origin.to_string()));
+    }
+    if let Some(site) = site {
+        headers.push(("Sec-Fetch-Site".to_string(), site.to_string()));
+    }
+    Request {
+        method: "POST".to_string(),
+        path: "/entities".to_string(),
+        query: String::new(),
+        headers,
+        body: format!("name={}", enc(name)).into_bytes(),
+    }
+}
+
+fn entity_count(dir: &Path) -> usize {
+    Registry::open(dir)
+        .expect("registry")
+        .list()
+        .expect("list")
+        .len()
+}
+
+#[test]
+fn the_first_run_form_post_from_chrome_is_accepted() {
+    // Regression: pages were served with `Referrer-Policy: no-referrer`, so
+    // Chrome sent `Origin: null` (plus `Sec-Fetch-Site: same-origin`) on
+    // the create-entity form post, and the guard refused it.
+    let host = format!("127.0.0.1:{PORT}");
+    let own = format!("http://127.0.0.1:{PORT}");
+    let local = format!("http://localhost:{PORT}");
+    let local_host = format!("localhost:{PORT}");
+    let trailing = format!("{own}/");
+    let cases: [(&str, Option<&str>, Option<&str>); 7] = [
+        (&host, Some("null"), Some("same-origin")),
+        (&host, Some(&own), Some("same-origin")),
+        (&host, Some(&own), None),
+        (&local_host, Some(&local), Some("same-origin")),
+        (&host, Some(&trailing), Some("same-origin")),
+        (&host, None, Some("none")),
+        (&host, None, None),
+    ];
+    for (index, (host, origin, site)) in cases.into_iter().enumerate() {
+        let tmp = Tmp::new(&format!("chrome-{index}"));
+        let app = app(tmp.path());
+        let response = app.handle(&browser_post(host, origin, site, "Example Household"));
+        assert_eq!(
+            response.status,
+            303,
+            "case {index}: {}",
+            response.body_text()
+        );
+        assert!(response
+            .header("location")
+            .is_some_and(|location| location.starts_with("/e/example-household/accounts")));
+        assert_eq!(entity_count(tmp.path()), 1, "case {index}");
+    }
+}
+
+#[test]
+fn cross_site_posts_are_refused_by_origin_and_fetch_metadata() {
+    let host = format!("127.0.0.1:{PORT}");
+    let own = format!("http://127.0.0.1:{PORT}");
+    let https = format!("https://127.0.0.1:{PORT}");
+    let cases: [(Option<&str>, Option<&str>); 10] = [
+        (Some("null"), None),
+        (Some("null"), Some("cross-site")),
+        (Some("null"), Some("none")),
+        (Some("http://127.0.0.1:8080"), Some("same-site")),
+        (Some("http://127.0.0.1:8080"), None),
+        (Some("http://evil.example"), Some("cross-site")),
+        (Some(&https), None),
+        (Some(&own), Some("cross-site")),
+        (None, Some("cross-site")),
+        (None, Some("same-site")),
+    ];
+    let tmp = Tmp::new("cross-site");
+    let app = app(tmp.path());
+    for (index, (origin, site)) in cases.into_iter().enumerate() {
+        let response = app.handle(&browser_post(&host, origin, site, "Acme LLC"));
+        assert_eq!(response.status, 403, "case {index}");
+        assert_eq!(response.body_text(), "cross-site request refused");
+    }
+    assert_eq!(entity_count(tmp.path()), 0);
+}
+
+#[test]
+fn the_guard_follows_the_bound_port() {
+    let tmp = Tmp::new("port");
+    let app = App::new(tmp.path(), 5999);
+    let refused = app.handle(&browser_post(
+        "127.0.0.1:5999",
+        Some("http://127.0.0.1:5170"),
+        Some("same-origin"),
+        "Acme LLC",
+    ));
+    assert_eq!(refused.status, 403);
+    let accepted = app.handle(&browser_post(
+        "127.0.0.1:5999",
+        Some("http://127.0.0.1:5999"),
+        Some("same-origin"),
+        "Acme LLC",
+    ));
+    assert_eq!(accepted.status, 303, "{}", accepted.body_text());
+    // The default port is not special once another one is bound.
+    let wrong_host = app.handle(&browser_post(
+        "127.0.0.1:5170",
+        Some("http://127.0.0.1:5170"),
+        Some("same-origin"),
+        "Example Household",
+    ));
+    assert_eq!(wrong_host.status, 403);
+    assert_eq!(entity_count(tmp.path()), 1);
+}
+
+#[test]
+fn responses_keep_the_origin_on_same_origin_posts() {
+    let mut out = Vec::new();
+    ya_app::http::write_response(&mut out, &Response::text(200, "ok")).expect("write");
+    let head = String::from_utf8(out).expect("utf8");
+    // `no-referrer` makes browsers send `Origin: null` on form posts.
+    assert!(head.contains("Referrer-Policy: same-origin\r\n"), "{head}");
+    assert!(!head.contains("no-referrer"));
+}
+
 // ----- accounts -----------------------------------------------------------
 
 #[test]

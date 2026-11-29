@@ -2,8 +2,8 @@
 //!
 //! Every handler is a plain function of [`Request`] so tests drive it
 //! without a socket. Requests must name this server in `Host` (DNS
-//! rebinding) and a POST that carries `Origin` must come from this server
-//! (cross-site form posts).
+//! rebinding) and a POST must not look cross-site by `Origin` or
+//! `Sec-Fetch-Site` (see `App::origin_ok`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,11 +80,34 @@ impl App {
         host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
     }
 
+    /// Cross-site guard for POSTs, from `Origin` and `Sec-Fetch-Site`.
+    ///
+    /// - `Sec-Fetch-Site: cross-site` or `same-site` is refused. A page on
+    ///   another port of 127.0.0.1 counts as same-site, so same-site is not
+    ///   ours.
+    /// - `Origin` naming this server (127.0.0.1 or localhost on the bound
+    ///   port) is allowed; any other explicit origin is refused.
+    /// - `Origin: null` is allowed only with `Sec-Fetch-Site: same-origin`.
+    ///   Browsers send `null` from opaque contexts (sandboxed frames,
+    ///   `file:` pages, `data:` URLs), and those never say same-origin.
+    /// - A missing `Origin` is allowed (non-browser clients and older
+    ///   browsers); `Sec-Fetch-Site` has already been checked.
     fn origin_ok(&self, request: &Request) -> bool {
+        let site = request
+            .header("sec-fetch-site")
+            .map(|value| value.trim().to_ascii_lowercase());
+        match site.as_deref() {
+            None | Some("same-origin") | Some("none") => {}
+            Some(_) => return false,
+        }
         match request.header("origin") {
             None => true,
             Some(origin) => {
-                let origin = origin.to_ascii_lowercase();
+                let origin = origin.trim().to_ascii_lowercase();
+                let origin = origin.strip_suffix('/').unwrap_or(&origin);
+                if origin == "null" {
+                    return site.as_deref() == Some("same-origin");
+                }
                 let port = self.port;
                 origin == format!("http://127.0.0.1:{port}")
                     || origin == format!("http://localhost:{port}")
