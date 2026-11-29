@@ -2,6 +2,7 @@
 
 Status: Proposal (PM), 2026-11-28. Nothing here changes a settled decision; where the input brief meets one, [section 3](#3-where-the-brief-meets-settled-decisions) says which way it is reconciled.
 Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0012, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
+
 ## Ready for review (r8)
 
 **Decided (Doug, 2026-11-28 unless noted):**
