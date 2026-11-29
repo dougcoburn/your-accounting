@@ -20,11 +20,13 @@ use serde_json::{json, Map, Value};
 
 use crate::accounts::{display_key, list_accounts, AccountForm, AccountListing, KINDS};
 use crate::error::AppError;
+use crate::institutions::institution_for;
 use crate::intake::{
-    create_and_map, discover, import, map_existing, resolve_section, scan, Candidate, Format,
-    ImportState, Roots, ScannedFile, SectionTarget,
+    create_and_map, discover, import, map_existing, refuse_pass_through, resolve_section, scan,
+    Candidate, Format, ImportState, Roots, ScannedFile, SectionTarget,
 };
 use crate::registry::RegisteredEntity;
+use crate::relocate::move_account;
 use crate::routing::{RoutedFile, SectionStatus};
 use crate::service::Books;
 
@@ -170,6 +172,7 @@ impl Server {
             "create_account" => self.create_account(args),
             "map_account" => self.map_account(args),
             "import_statements" => self.import_statements(args),
+            "move_account" => self.move_account(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -201,6 +204,7 @@ impl Server {
         Ok(json!({
             "entities": entities,
             "data_dir_has_config": self.books.config_path().is_file(),
+            "import_roots": self.roots.paths().len(),
         }))
     }
 
@@ -302,13 +306,17 @@ impl Server {
         let entity = text(args, "entity")?;
         let reference = self.section_arg(args)?;
         let section = match &reference {
-            Some(reference) => Some(resolve_section(
-                &self.books,
-                &self.roots,
-                &reference.file,
-                reference.index,
-                self.bankstmt_cmd.as_deref(),
-            )?),
+            Some(reference) => {
+                let resolved = resolve_section(
+                    &self.books,
+                    &self.roots,
+                    &reference.file,
+                    reference.index,
+                    self.bankstmt_cmd.as_deref(),
+                )?;
+                refuse_pass_through(&resolved)?;
+                Some(resolved.section)
+            }
             None => None,
         };
         let last4 = match optional_text(args, "last4")? {
@@ -325,6 +333,11 @@ impl Server {
                 .unwrap_or("transparent")
                 .to_string(),
             institution: optional_text(args, "institution")?
+                .or_else(|| {
+                    section
+                        .as_ref()
+                        .and_then(|section| institution_for(&section.bank))
+                })
                 .unwrap_or("")
                 .to_string(),
             last4,
@@ -358,13 +371,15 @@ impl Server {
         let reference = self
             .section_arg(args)?
             .ok_or_else(|| AppError::new("section", "give the section from scan_statements"))?;
-        let section = resolve_section(
+        let resolved = resolve_section(
             &self.books,
             &self.roots,
             &reference.file,
             reference.index,
             self.bankstmt_cmd.as_deref(),
         )?;
+        refuse_pass_through(&resolved)?;
+        let section = resolved.section;
         let entity = map_existing(&self.books, entity, id, &section)?;
         Ok(json!({
             "mapped": {
@@ -387,6 +402,28 @@ impl Server {
         }
         let routed = import(&self.books, &files, self.bankstmt_cmd.as_deref())?;
         Ok(import_json(&files, &routed, ignored))
+    }
+
+    /// Reuses `ya serve`'s move (`relocate::move_account`): the account, its
+    /// imported data and its mapping rows go to the target entity, or the
+    /// move is refused with every reason and nothing is written.
+    fn move_account(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let source = text(args, "entity")?;
+        let target = text(args, "target_entity")?;
+        let id = text(args, "financial_account_id")?;
+        let outcome = move_account(self.books.data_dir(), source, target, id)?;
+        Ok(json!({
+            "moved": {
+                "account_name": outcome.account_name,
+                "financial_account_id": id,
+                "from": source,
+                "to": target,
+                "rows": outcome.moved,
+                "commits_resealed": outcome.commits,
+                "mappings_repointed": outcome.mappings,
+                "summary": outcome.summary(),
+            }
+        }))
     }
 }
 
@@ -496,8 +533,11 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
                 "period": { "start": section.period_start, "end": section.period_end },
                 "transactions": section.transactions,
                 "suggested_kind": scanned.suggested_kind,
+                "suggested_institution": scanned.institution,
+                "pass_through": scanned.pass_through,
             });
             let status = match &scanned.target {
+                SectionTarget::Unmapped if scanned.pass_through => "pass_through",
                 SectionTarget::Unmapped => "unmapped",
                 SectionTarget::Ambiguous => "ambiguous_mapping",
                 SectionTarget::Broken { column, message } => {
@@ -596,6 +636,7 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
                     "key": display_key(&section.key),
                     "last4": section.last4,
                     "entity": section.entity.as_ref().map(|entity| entity.slug.clone()),
+                    "pass_through": section.pass_through,
                 });
                 let status = match &section.status {
                     SectionStatus::Imported {
@@ -609,6 +650,7 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
                         "imported"
                     }
                     SectionStatus::Skipped => "skipped_already_imported",
+                    SectionStatus::Unmapped if section.pass_through => "pass_through",
                     SectionStatus::Unmapped => "unmapped",
                     SectionStatus::Failed { column, message } => {
                         value["problem"] = json!({ "column": column, "message": message });
@@ -703,22 +745,22 @@ pub fn tools() -> Value {
         {
             "name": "scan_statements",
             "title": "Scan statements",
-            "description": "Read-only. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, product, statement kind, last 4, period, transaction count, mapping (entity and account) and dedupe state (ready, already_imported, would_fail, unmapped). PDFs are extracted into the data directory; books and mappings are not written.",
+            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one.",
             "inputSchema": { "type": "object", "properties": scan_props, "additionalProperties": false },
             "annotations": read_only,
         },
         {
             "name": "create_account",
             "title": "Create account",
-            "description": "Create a financial account in an entity (a transparent one also gets its backing ledger account) and, with `section`, map that statement section to it. Ask the owner for the entity, name and kind first.",
+            "description": "Create a financial account in an entity (a transparent one also gets its backing ledger account) and, with `section`, map that statement section to it. Confirm the entity, name, kind and institution with the owner first, in one question. Institution and last 4 default from the section. Refused for pass_through sections.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "entity": { "type": "string", "description": "Owning entity slug, confirmed by the owner." },
                     "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-                    "kind": { "type": "string", "enum": kinds },
-                    "tracking_mode": { "type": "string", "enum": ["transparent", "black_box"], "description": "black_box only for brokerage and cash. Default transparent." },
-                    "institution": { "type": "string", "maxLength": 120 },
+                    "kind": { "type": "string", "enum": kinds, "description": "gift_card and other_asset get an other_asset ledger account; real_estate and vehicle (real property and vehicles only) get fixed_asset." },
+                    "tracking_mode": { "type": "string", "enum": ["transparent", "black_box"], "description": "black_box is for cash only; brokerage, HSA and every other kind are transparent. Default transparent." },
+                    "institution": { "type": "string", "maxLength": 120, "description": "Defaults to the public name for the section's bank (suggested_institution)." },
                     "last4": { "type": "string", "pattern": "^[0-9]{4}$", "description": "Defaults to the section's last 4." },
                     "section": section_schema(),
                 },
@@ -749,6 +791,22 @@ pub fn tools() -> Value {
             "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead.",
             "inputSchema": { "type": "object", "properties": import_props, "additionalProperties": false },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "move_account",
+            "title": "Move account to another entity",
+            "description": "Move a financial account created under the wrong entity, with its imported statements and transactions and its statement mappings, to another entity. Refused with every reason (and nothing written) when the account's data is tied to anything else. Only on the owner's explicit request.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity slug the account is in now." },
+                    "financial_account_id": { "type": "string" },
+                    "target_entity": { "type": "string", "description": "Entity slug to move it to." },
+                },
+                "required": ["entity", "financial_account_id", "target_entity"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
         },
     ])
 }

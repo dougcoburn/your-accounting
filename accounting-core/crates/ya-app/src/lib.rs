@@ -20,6 +20,7 @@ pub mod error;
 pub mod extractor_map;
 pub mod html;
 pub mod http;
+pub mod institutions;
 pub mod intake;
 pub mod mcp;
 pub mod multipart;

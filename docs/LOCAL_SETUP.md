@@ -102,7 +102,7 @@ AFCU statements print account headings without numbers, so the extractor needs `
 
 ## Import through an agent: `ya mcp`
 
-`ya mcp --root <statements folder>` is an MCP server on stdio for Cursor, Claude Code or another agent harness. The agent scans a folder, asks you which entity owns each new account and what to call it, creates and maps accounts, and imports, using the same rules as the upload page. Paths outside the import roots are refused. Setup, registration snippets and the tool list are in [`docs/MCP.md`](MCP.md).
+`ya mcp --root <statements folder>` is an MCP server on stdio for Cursor, Claude Code or another agent harness. The agent scans a folder, proposes the owning entity, name, kind and institution for each new account in one question for you to confirm, creates and maps accounts, imports, and can move an account to another entity, using the same rules as the upload page. Paths outside the import roots are refused. Setup, registration snippets and the tool list are in [`docs/MCP.md`](MCP.md).
 
 ## Import from the command line (optional)
 

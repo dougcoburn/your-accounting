@@ -1,5 +1,5 @@
 //! Statement intake for agents (`ya mcp`): allowlisted roots, file
-//! discovery, a read-only scan with per-section mapping and dedupe state,
+//! discovery, a scan that does not change the books with per-section mapping and dedupe state,
 //! section references, and routed import. The web UI and the MCP server
 //! share [`crate::service::Books`], [`crate::accounts`] and
 //! [`crate::routing`]; this module adds only what an agent needs on top.
@@ -19,14 +19,21 @@ use statement_adapter::{
 
 use crate::accounts::{create_account, suggested_kind, AccountForm, CreatedAccount};
 use crate::error::AppError;
+use crate::institutions::institution_for;
 use crate::registry::RegisteredEntity;
-use crate::routing::{import_routed, row_entity, RoutedFile};
+use crate::routing::{import_routed, pass_through_sections, row_entity, RoutedFile};
 use crate::service::{Books, Mapping};
 
 /// Most files one scan or import walks. A larger folder is refused rather
 /// than truncated, so the agent narrows the path instead.
 pub const MAX_FILES: usize = 2000;
 const MAX_DEPTH: usize = 12;
+
+/// Why a path tool cannot run when the server has no import root.
+pub const NO_ROOT: &str = "ya mcp has no import root, so it cannot read statement files. \
+Add the folder you keep statements in: put --root <folder> in the server's args (repeat it for \
+more folders) or set YA_IMPORT_ROOTS=<folder>[:<folder>...] in the server's env, then restart or \
+reconnect the ya MCP server. Entity and account tools work without a root.";
 
 /// Extensions recognised as statements that this build cannot import yet.
 const UNSUPPORTED: &[&str] = &["qfx", "ofx", "qbo", "csv"];
@@ -71,10 +78,7 @@ impl Roots {
     /// symlinks and relative paths are resolved before the check.
     pub fn check(&self, path: &Path) -> Result<PathBuf, AppError> {
         if self.0.is_empty() {
-            return Err(AppError::new(
-                "root",
-                "no import roots are configured; start ya mcp with --root <dir> or YA_IMPORT_ROOTS",
-            ));
+            return Err(AppError::new("no_root", NO_ROOT));
         }
         let canonical = path
             .canonicalize()
@@ -242,6 +246,11 @@ pub struct ScannedSection {
     pub index: usize,
     pub section: StatementSection,
     pub suggested_kind: &'static str,
+    /// Public display name for the statement's bank slug, if known.
+    pub institution: Option<&'static str>,
+    /// No opening or closing balance printed: a pass-through ("via")
+    /// service such as a payment courier. Not a financial account.
+    pub pass_through: bool,
     pub target: SectionTarget,
     pub state: ImportState,
 }
@@ -312,7 +321,7 @@ fn extract_all(
         .collect())
 }
 
-/// Read-only scan: per file and section, mapping and dedupe state. Writes no
+/// Scan (does not change the books): per file and section, mapping and dedupe state. Writes no
 /// entity database and no config. PDFs are copied into `<data>/inbox/` and
 /// extracted into `<data>/extracted/`, as an import would.
 pub fn scan(
@@ -349,6 +358,7 @@ pub fn scan(
                 continue;
             }
         };
+        let pass_through = pass_through_sections(&json);
         for (index, section) in sections.into_iter().enumerate() {
             let mapping = Books::mapping(
                 has_config.then_some(&config),
@@ -359,6 +369,8 @@ pub fn scan(
             let mut result = ScannedSection {
                 index,
                 suggested_kind: suggested_kind(&section.kind),
+                institution: institution_for(&section.bank),
+                pass_through: pass_through.get(index).copied().unwrap_or(false),
                 section,
                 target: SectionTarget::Unmapped,
                 state: ImportState::NotChecked,
@@ -448,6 +460,13 @@ pub fn scan(
     Ok(out)
 }
 
+/// A statement section re-read from its file.
+#[derive(Debug, Clone)]
+pub struct ResolvedSection {
+    pub section: StatementSection,
+    pub pass_through: bool,
+}
+
 /// One section of one statement file, re-read from the file so keys never
 /// travel through the agent.
 pub fn resolve_section(
@@ -456,7 +475,7 @@ pub fn resolve_section(
     file: &Path,
     index: usize,
     command: Option<&str>,
-) -> Result<StatementSection, AppError> {
+) -> Result<ResolvedSection, AppError> {
     let found = discover(roots, &[file.to_path_buf()], false)?;
     let candidate = match found.files.as_slice() {
         [candidate] if candidate.format != Format::Unsupported => candidate.clone(),
@@ -472,10 +491,29 @@ pub fn resolve_section(
         .pop()
         .unwrap_or_else(|| Err(("extractor".to_string(), "column=extractor".to_string())))
         .map_err(|(_, message)| AppError::new("file", message))?;
-    statement_sections(&json)?
+    let pass_through = pass_through_sections(&json)
+        .get(index)
+        .copied()
+        .unwrap_or(false);
+    let section = statement_sections(&json)?
         .into_iter()
         .nth(index)
-        .ok_or_else(|| AppError::new("section", "that section is not in the file"))
+        .ok_or_else(|| AppError::new("section", "that section is not in the file"))?;
+    Ok(ResolvedSection {
+        section,
+        pass_through,
+    })
+}
+
+/// A pass-through service is not a financial account (ADR 0005).
+pub fn refuse_pass_through(resolved: &ResolvedSection) -> Result<(), AppError> {
+    if resolved.pass_through {
+        return Err(AppError::new(
+            "pass_through",
+            "this section prints no opening or closing balance: it is a pass-through service (a payment courier) that only moves money between accounts, not a financial account. Do not create or map an account for it; it stays unimported",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse to map a section that already has a row.

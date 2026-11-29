@@ -4,7 +4,8 @@
 //! - `ya serve [--port N]`: the local web UI on http://127.0.0.1:N (default 5170).
 //! - `ya mcp [--root <dir>]...`: an MCP server on stdio for agent harnesses.
 //!   Statement paths must be inside a `--root` or a `YA_IMPORT_ROOTS` entry
-//!   (`:`-separated). Stdout is protocol only.
+//!   (`:`-separated); without one, the entity and account tools still work and
+//!   the statement tools explain how to add a root. Stdout is protocol only.
 //! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`: each account
 //!   section goes to the entity that owns its mapped account; `--entity` is the
 //!   default for rows written without an entity.
@@ -128,12 +129,6 @@ fn mcp_cmd(args: Vec<String>) -> ExitCode {
     }
     if let Some(value) = env::var_os("YA_IMPORT_ROOTS") {
         roots.extend(env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()));
-    }
-    if roots.is_empty() {
-        eprintln!(
-            "column=root: ya mcp needs at least one import root: --root <dir> or YA_IMPORT_ROOTS"
-        );
-        return ExitCode::from(1);
     }
     let roots = match Roots::new(&roots) {
         Ok(roots) => roots,

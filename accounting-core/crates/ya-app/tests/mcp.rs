@@ -228,7 +228,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
     assert!(init["result"]["instructions"]
         .as_str()
         .unwrap()
-        .contains("Never guess ownership"));
+        .contains("do not ask about ownership separately"));
     mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
 
@@ -248,7 +248,8 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "scan_statements",
             "create_account",
             "map_account",
-            "import_statements"
+            "import_statements",
+            "move_account"
         ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
@@ -266,7 +267,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
     assert!(prompt["result"]["messages"][0]["content"]["text"]
         .as_str()
         .unwrap()
-        .contains("Which entity owns it"));
+        .contains("one question per account"));
 
     // Zero-entity boot.
     let entities = mcp.call("list_entities", json!({}));
@@ -334,6 +335,8 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
         json!({ "start": "2026-10-01", "end": "2026-10-31" })
     );
     assert_eq!(card["suggested_kind"], "credit_card");
+    assert_eq!(checking["suggested_institution"], "Example Bank");
+    assert_eq!(checking["pass_through"], false);
 
     // Two entities; one statement routes its sections to both.
     mcp.call("create_entity", json!({ "name": "Example Household" }));
@@ -348,7 +351,6 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "entity": "example-household",
             "name": "Example Checking 1234",
             "kind": "checking",
-            "institution": "Example Bank",
             "section": checking["section"],
         }),
     );
@@ -356,6 +358,10 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
     assert_eq!(
         created["account"]["last4"], "1234",
         "last 4 defaults from the section"
+    );
+    assert_eq!(
+        created["account"]["institution"], "Example Bank",
+        "institution defaults from the bank slug"
     );
     assert_eq!(created["account"]["ledger_accounts"][0]["kind"], "cash");
     let card_account = mcp.call(
@@ -393,6 +399,14 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             json!({ "entity": "example-household", "name": "HSA", "kind": "hsa", "tracking_mode": "black_box" }),
         ),
         "tracking_mode"
+    );
+    assert_eq!(
+        mcp.call_err(
+            "create_account",
+            json!({ "entity": "example-household", "name": "Brokerage", "kind": "brokerage", "tracking_mode": "black_box" }),
+        ),
+        "tracking_mode",
+        "brokerage is always transparent"
     );
     assert_eq!(
         mcp.call_err(
@@ -518,6 +532,39 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
         2
     );
 
+    // Move the checking account to the other entity: its imported data and
+    // mapping go with it, so a re-scan finds it already imported there.
+    let checking_id = created["account"]["financial_account_id"].clone();
+    let moved = mcp.call(
+        "move_account",
+        json!({ "entity": "example-household", "financial_account_id": checking_id, "target_entity": "example-rental-llc" }),
+    );
+    assert_eq!(moved["moved"]["to"], "example-rental-llc");
+    assert_eq!(moved["moved"]["mappings_repointed"], 1);
+    assert_eq!(moved["moved"]["rows"]["statements"], 2);
+    let scan = mcp.call(
+        "scan_statements",
+        json!({ "path": root.to_str().unwrap(), "recursive": true }),
+    );
+    assert_eq!(statuses(&scan), ["already_imported"; 4]);
+    assert!(sections(&scan)
+        .iter()
+        .all(|s| s["mapped_to"]["entity"] == "example-rental-llc"));
+    assert_eq!(
+        mcp.call_err(
+            "move_account",
+            json!({ "entity": "example-household", "financial_account_id": checking_id, "target_entity": "example-rental-llc" }),
+        ),
+        "move"
+    );
+    // Black box is for cash.
+    let cash = mcp.call(
+        "create_account",
+        json!({ "entity": "example-household", "name": "Petty cash", "kind": "cash", "tracking_mode": "black_box" }),
+    );
+    assert_eq!(cash["account"]["tracking_mode"], "black_box");
+    assert_eq!(cash["account"]["ledger_accounts"], json!([]));
+
     // Protocol errors.
     let unknown = mcp.request(
         "tools/call",
@@ -548,28 +595,99 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
 }
 
 #[test]
-fn refuses_to_start_without_a_root() {
+fn starts_without_a_root_and_explains_how_to_add_one() {
     let tmp = Tmp::new("noroot");
-    let output = Command::new(env!("CARGO_BIN_EXE_ya"))
-        .arg("mcp")
-        .env("YA_DATA_DIR", tmp.path().join("data"))
-        .env_remove("YA_IMPORT_ROOTS")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("column=root"));
+    let data = tmp.path().join("data");
+    let somewhere = tmp.path().join("statements");
+    fs::create_dir_all(&somewhere).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[], &[]);
+    let init = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "ya");
+    // Entity and account tools work.
+    assert_eq!(mcp.call("list_entities", json!({}))["import_roots"], 0);
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let account = mcp.call(
+        "create_account",
+        json!({ "entity": "example-household", "name": "Example Savings", "kind": "savings" }),
+    );
+    assert_eq!(account["account"]["kind"], "savings");
+    assert_eq!(
+        mcp.call("list_accounts", json!({}))["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Statement tools explain how to add a root.
+    for tool in ["scan_statements", "import_statements"] {
+        let reply = mcp.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": { "path": somewhere.to_str().unwrap() } }),
+        );
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(error["code"], "no_root");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("--root") && message.contains("YA_IMPORT_ROOTS"));
+    }
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    assert!(stderr.contains("roots=0"));
 
+    // A root that does not exist is a typo: refuse to start.
     let output = Command::new(env!("CARGO_BIN_EXE_ya"))
         .args(["mcp", "--root"])
         .arg(tmp.path().join("missing"))
-        .env("YA_DATA_DIR", tmp.path().join("data"))
+        .env("YA_DATA_DIR", &data)
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn pass_through_sections_are_not_accounts() {
+    let tmp = Tmp::new("passthrough");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("courier");
+    let other_root = tmp.path().join("bank");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other_root).unwrap();
+    copy_fixture("passthrough.json", &root.join("courier-september.json"));
+    copy_fixture("september.json", &other_root.join("september.json"));
+    let mut mcp = Mcp::spawn(&data, &[&root, &other_root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let scan = mcp.call("scan_statements", json!({ "path": root.to_str().unwrap() }));
+    let section = sections(&scan)[0].clone();
+    assert_eq!(section["status"], "pass_through");
+    assert_eq!(section["pass_through"], true);
+    assert_eq!(
+        mcp.call_err(
+            "create_account",
+            json!({ "entity": "example-household", "name": "Courier", "kind": "checking", "section": section["section"] }),
+        ),
+        "pass_through"
+    );
+    assert_eq!(
+        mcp.call("list_accounts", json!({}))["accounts"],
+        json!([]),
+        "a refused pass-through creates no account"
+    );
+    let imported = mcp.call(
+        "import_statements",
+        json!({ "path": root.to_str().unwrap() }),
+    );
+    assert_eq!(statuses(&imported), ["pass_through"]);
+    // The second root is usable too.
+    let scan = mcp.call(
+        "scan_statements",
+        json!({ "path": other_root.to_str().unwrap() }),
+    );
+    assert_eq!(statuses(&scan), ["unmapped"]);
+    let (ok, _, _) = mcp.finish();
+    assert!(ok);
 }
 
 #[test]
