@@ -38,7 +38,7 @@
             "Principal payment"
           ],
           "amount": "100.00",
-          "direction": "debit"
+          "direction": "credit"
         }
       ]
     }

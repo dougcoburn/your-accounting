@@ -14,9 +14,12 @@
 //!
 //! The ending balance is stored on the existing `statements` and
 //! `balance_assertions` tables (`source = statement`). No schema column was
-//! added. The chain check compares this opening to the latest stored closing
-//! whose period ends before this period starts. A later statement already in
-//! the database is not rechecked until that later file is imported again.
+//! added. A deposit closing is `opening + credits − debits`. A card or loan
+//! closing is the amount owed: `opening − credits + debits`. That owed-positive
+//! figure is what the kernel stores for a liability. The chain check compares
+//! this opening to the latest stored closing whose period ends before this
+//! period starts. A later statement already in the database is not rechecked
+//! until that later file is imported again.
 //!
 //! `date` is the posted date. When schema 1.1.0 includes `transaction_date`,
 //! that is the occurred date; otherwise both dates are `date`. The row hash
@@ -176,7 +179,7 @@ fn prepare_account(
 ) -> Result<ReadyAccount, ImportError> {
     let financial_account_id = resolve_account(kernel, request, doc, account)?;
     let (credits, debits) = activity(account)?;
-    let rolled = roll(account.summary, credits, debits).map_err(|column| {
+    let rolled = roll(&account.kind, account.summary, credits, debits).map_err(|column| {
         ImportError::account(
             &account.account_key,
             &account.period_start,

@@ -51,10 +51,10 @@ Exit 2 from the extractor (`column=reconciliation`) and exit 3 (`column=unsuppor
 ## What the adapter checks
 
 - Schema `1.0.0` and `1.1.0`. Unknown JSON fields are ignored. A file with `unparsed_sections` is rejected.
-- `opening + credits − debits = closing` on the signed summary figures. A credit adds and a debit subtracts. When `ending_balance` is absent, `new_balance` is the closing.
-- No printed opening, with a closing: the opening is computed so the formula holds (a mortgage).
+- Deposit: closing = opening + credits − debits. A credit is money in and a debit is money out.
+- Card and loan: the printed balances are the amount owed. A positive value means owed. Closing owed = opening owed − credits + debits. A card credit is a payment, return, or credit. A card debit is a purchase, cash advance, fee, or interest. A loan credit is a payment. A loan debit is an advance, fee, or interest. When `ending_balance` is absent, `new_balance` is the closing.
+- No printed opening, with a closing: the opening is computed from that same rule. A mortgage payment is a credit.
 - No printed opening and no closing: pass-through, opening 0 and closing 0, and the transactions must net to zero.
-- The opening must equal the latest stored closing for that account whose period ends before this period starts. A gap between the dates is allowed. The reverse direction is checked the next time the later file is imported.
-- A card file that prints a positive amount owed can fail this check, because a purchase would raise that owed figure while a debit here lowers the signed balance. The error names the account key and the period.
+- The stored `balance_minor` uses the kernel's sign: positive means an asset held or a liability owed, and a card credit balance is negative. Card and loan closings are stored owed-positive. The chain compares that stored closing to the next statement's opening. A gap between the dates is allowed. The reverse direction is checked the next time the later file is imported.
 
 Errors name the file index and the account key. They do not include a description or an amount. An account that is not mapped to exactly one USD financial account fails the whole file and writes nothing.

@@ -1,17 +1,17 @@
 //! Statement roll-forward.
 //!
-//! The check is `opening + credits − debits = closing` on the signed summary
-//! figures. A credit adds and a debit subtracts. When `ending_balance` is
-//! absent, `new_balance` is the closing. A missing opening with a printed
-//! closing is computed (`closing − credits + debits`) so a mortgage that does
-//! not print an opening still chains. When no opening and no closing are
-//! printed, the account is a pass-through: opening 0, closing 0, and credits
-//! must equal debits.
+//! Deposit: `closing = opening + credits − debits`.
+//! Card and loan, printed as the amount owed: `closing = opening − credits + debits`.
+//! A card credit is a payment or a return. A card debit is a purchase, fee, or
+//! interest. A loan credit is a payment. A loan debit is an advance, fee, or
+//! interest.
 //!
-//! Card statements that print a positive amount owed do not follow this
-//! formula: a purchase would increase that owed balance, and a debit here
-//! decreases the signed figure. Fixtures and this check use the signed formula
-//! above. A file that fails it is rejected with the account key and period.
+//! When `ending_balance` is absent, `new_balance` is the closing. A missing
+//! opening is computed from the same rule, so a mortgage that does not print
+//! an opening still chains. When no opening and no closing are printed, the
+//! account is a pass-through: opening 0, closing 0, and credits must equal
+//! debits. The closing is stored in that printed sign. For a card or a loan
+//! that is the amount owed, which is the kernel's sign for a liability.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BalanceKind {
@@ -34,7 +34,13 @@ pub(crate) struct Summary {
     pub new_balance: Option<i64>,
 }
 
-pub(crate) fn roll(summary: Summary, credits: i64, debits: i64) -> Result<Roll, &'static str> {
+pub(crate) fn roll(
+    kind: &str,
+    summary: Summary,
+    credits: i64,
+    debits: i64,
+) -> Result<Roll, &'static str> {
+    let owed = matches!(kind, "card" | "loan");
     let closing = match (summary.ending, summary.new_balance) {
         (Some(ending), Some(new_balance)) if ending != new_balance => return Err("summary"),
         (Some(ending), _) => ending,
@@ -52,7 +58,7 @@ pub(crate) fn roll(summary: Summary, credits: i64, debits: i64) -> Result<Roll, 
     };
     match summary.beginning {
         Some(opening) => {
-            let moved = i128::from(opening) + i128::from(credits) - i128::from(debits);
+            let moved = movement(owed, opening, credits, debits);
             if moved != i128::from(closing) {
                 return Err("summary");
             }
@@ -63,7 +69,11 @@ pub(crate) fn roll(summary: Summary, credits: i64, debits: i64) -> Result<Roll, 
             })
         }
         None => {
-            let opening = i128::from(closing) - i128::from(credits) + i128::from(debits);
+            let opening = if owed {
+                i128::from(closing) + i128::from(credits) - i128::from(debits)
+            } else {
+                i128::from(closing) - i128::from(credits) + i128::from(debits)
+            };
             let opening_minor = i64::try_from(opening).map_err(|_| "summary")?;
             Ok(Roll {
                 opening_minor,
@@ -83,6 +93,17 @@ pub(crate) fn parse_balance(raw: &str) -> Option<i64> {
         return None;
     }
     parse_cents(raw, true)
+}
+
+fn movement(owed: bool, opening: i64, credits: i64, debits: i64) -> i128 {
+    let opening = i128::from(opening);
+    let credits = i128::from(credits);
+    let debits = i128::from(debits);
+    if owed {
+        opening - credits + debits
+    } else {
+        opening + credits - debits
+    }
 }
 
 fn parse_cents(raw: &str, signed: bool) -> Option<i64> {
@@ -106,4 +127,47 @@ fn parse_cents(raw: &str, signed: bool) -> Option<i64> {
         minor = -minor;
     }
     i64::try_from(minor).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(beginning: Option<i64>, ending: Option<i64>, new_balance: Option<i64>) -> Summary {
+        Summary {
+            beginning,
+            ending,
+            new_balance,
+        }
+    }
+
+    #[test]
+    fn deposit_adds_credits_and_subtracts_debits() {
+        let rolled = roll(
+            "deposit",
+            summary(Some(100_000), Some(106_000), None),
+            10_000,
+            4_000,
+        )
+        .expect("roll");
+        assert_eq!(rolled.closing_minor, 106_000);
+        assert_eq!(rolled.kind, BalanceKind::Printed);
+    }
+
+    #[test]
+    fn card_and_loan_are_owed_positive() {
+        let card = roll(
+            "card",
+            summary(Some(20_000), None, Some(21_200)),
+            4_000,
+            5_200,
+        )
+        .expect("card");
+        assert_eq!(card.opening_minor, 20_000);
+        assert_eq!(card.closing_minor, 21_200);
+        let loan = roll("loan", summary(None, Some(90_000), None), 10_000, 0).expect("loan");
+        assert_eq!(loan.opening_minor, 100_000);
+        assert_eq!(loan.closing_minor, 90_000);
+        assert_eq!(loan.kind, BalanceKind::Computed);
+    }
 }

@@ -594,6 +594,102 @@ fn mortgage_opening_is_computed_and_pass_through_must_net_to_zero() {
 }
 
 #[test]
+fn a_card_chain_passes_and_a_mismatch_fails() {
+    let tmp = Tmp::new("card");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Card ...5588",
+            kind: FinancialKind::CreditCard,
+            last4: Some("5588"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![MapRow {
+        bank: "example",
+        kind: "card",
+        key: "5588",
+        id: ids[0].clone(),
+    }];
+    let first = import(
+        &mut kernel,
+        revision,
+        &fixture("card-september.json"),
+        &rows,
+    )
+    .expect("sept");
+    assert_eq!(first.inserted, 3);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-09-01", "2026-09-30")
+            .expect("close"),
+        Some(21_200)
+    );
+    let second = import(&mut kernel, first.seq, &fixture("card-october.json"), &rows).expect("oct");
+    assert_eq!(second.inserted, 1);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-10-01", "2026-10-31")
+            .expect("close"),
+        Some(22_200)
+    );
+    let err = import(
+        &mut kernel,
+        second.seq,
+        &fixture("card-mismatch.json"),
+        &rows,
+    )
+    .expect_err("chain");
+    let text = err.to_string();
+    assert!(text.contains("account_key=5588"));
+    assert!(text.contains("column=chain"));
+    assert!(!text.contains("Example"));
+    assert!(!text.contains("1.00"));
+    assert!(!text.contains("11.00"));
+    assert_eq!(kernel.observation_count().expect("count"), 4);
+    assert_eq!(kernel.statement_count().expect("statements"), 2);
+}
+
+#[test]
+fn a_loan_chain_passes_after_a_computed_opening() {
+    let tmp = Tmp::new("loan");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Mortgage ...4321",
+            kind: FinancialKind::Loan,
+            last4: Some("4321"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![MapRow {
+        bank: "example",
+        kind: "loan",
+        key: "4321",
+        id: ids[0].clone(),
+    }];
+    let first = import(&mut kernel, revision, &fixture("mortgage.json"), &rows).expect("loan");
+    assert_eq!(first.computed_opening, 1);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-09-01", "2026-09-30")
+            .expect("close"),
+        Some(90_000)
+    );
+    let second = import(&mut kernel, first.seq, &fixture("loan-october.json"), &rows).expect("oct");
+    assert_eq!(second.inserted, 2);
+    assert_eq!(
+        kernel
+            .statement_closing(&ids[0], "2026-10-01", "2026-10-31")
+            .expect("close"),
+        Some(85_500)
+    );
+    assert_eq!(kernel.observation_count().expect("count"), 3);
+}
+
+#[test]
 fn shared_last4_stays_two_accounts_and_an_unmapped_file_writes_nothing() {
     let tmp = Tmp::new("map");
     let mut kernel = open(tmp.path());
@@ -635,7 +731,7 @@ fn shared_last4_stays_two_accounts_and_an_unmapped_file_writes_nothing() {
         kernel
             .statement_closing(&ids[1], "2026-09-01", "2026-09-30")
             .expect("card"),
-        Some(-500)
+        Some(500)
     );
     let before = kernel.observation_count().expect("count");
     let err = import(&mut kernel, shared.seq, &fixture("unmapped.json"), &rows).expect_err("map");

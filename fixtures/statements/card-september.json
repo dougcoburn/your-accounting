@@ -1,0 +1,72 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.card",
+  "source": {
+    "sha256": "cf9b6d22d8aad3ccb47ed3bf7972a1aef7397946e5553743ef6e77200afc0dac",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-09-01",
+    "end": "2026-09-30"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Card",
+        "kind": "card",
+        "account_key": "5588",
+        "number_last4": "5588"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {
+        "beginning_balance": "200.00",
+        "ending_balance": "212.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f801",
+          "section": "purchases",
+          "date": "2026-09-04",
+          "description": "Example Hardware",
+          "description_lines": [
+            "Example Hardware"
+          ],
+          "amount": "50.00",
+          "direction": "debit"
+        },
+        {
+          "index": 1,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f802",
+          "section": "interest",
+          "date": "2026-09-20",
+          "description": "Card interest",
+          "description_lines": [
+            "Card interest"
+          ],
+          "amount": "2.00",
+          "direction": "debit"
+        },
+        {
+          "index": 2,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f803",
+          "section": "payments",
+          "date": "2026-09-25",
+          "description": "Card payment",
+          "description_lines": [
+            "Card payment"
+          ],
+          "amount": "40.00",
+          "direction": "credit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}
