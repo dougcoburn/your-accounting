@@ -46,8 +46,9 @@ use crate::parse::{parse_document, ParsedAccount, ParsedTxn, StatementDoc};
 pub use crate::error::{AccountFault, ImportError};
 pub use crate::local::{
     append_config_account, error_column, extract_statement_files, import_statement_files,
-    import_statement_paths, load_config, statement_accounts, ConfigAccount, ExtractedFile,
-    FileResult, FileStatus, ImportConfig, LocalOutcome, UnmappedAccount,
+    import_statement_paths, load_config, repoint_config_text, statement_accounts,
+    write_config_text, ConfigAccount, ExtractedFile, FileResult, FileStatus, ImportConfig,
+    LocalOutcome, UnmappedAccount,
 };
 pub use crate::system::{new_id, open_entity, open_local, RandomIds, UtcClock};
 

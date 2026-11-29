@@ -27,7 +27,7 @@ section{background:#fff;border:1px solid #dde1e6;border-radius:8px;padding:1rem 
 h1{font-size:1.35rem;margin:.2rem 0 1rem}h2{font-size:1.1rem;margin:0 0 .7rem}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #e6e9ed;vertical-align:top}
 th{font-weight:600;color:#4a5563;font-size:.85rem}
-label{display:block;margin:.35rem 0}label span{display:inline-block;min-width:9rem;color:#4a5563}
+label{display:block;margin:.35rem 0}form.inline{display:flex;gap:.3rem;margin:0}label span{display:inline-block;min-width:9rem;color:#4a5563}
 input,select{font:inherit;padding:.25rem .4rem;border:1px solid #b9c0c9;border-radius:4px}
 button{font:inherit;padding:.35rem .9rem;border-radius:4px;border:1px solid #1f3a5f;background:#1f3a5f;color:#fff;cursor:pointer}
 button.alt{background:#fff;color:#1f3a5f}

@@ -18,6 +18,7 @@ pub mod html;
 pub mod http;
 pub mod multipart;
 pub mod registry;
+pub mod relocate;
 pub mod routing;
 pub mod web;
 
