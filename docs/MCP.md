@@ -27,8 +27,20 @@ checkout and `/ABS/Statements` with the folder you keep statements in.
   points outside it is skipped, and anything else is refused with
   `outside_root`. Without any root `ya mcp` still starts: the entity and
   account tools work, and `scan_statements` and `import_statements` return
-  `no_root` with how to add one (`--root` or `YA_IMPORT_ROOTS`). A `--root`
-  that does not exist stops startup, since it is a typo.
+  `no_root` with how to add one (`--root` or `YA_IMPORT_ROOTS`).
+- **Roots that don't exist.** A `--root` or `YA_IMPORT_ROOTS` entry that is
+  not an existing folder (a typo, or a drive that is not mounted) does not
+  stop the server. Roots are re-checked on every call, so once the folder
+  exists it works without a restart. Until then:
+  - If **no** configured root exists, `scan_statements` and
+    `import_statements` return `bad_root`, naming the missing path(s) and how
+    to fix them.
+  - If **some** roots exist, paths inside them work normally, and scan and
+    import results carry `root_warnings` (one `bad_root` entry per missing
+    root). A path that is not inside an existing root gets `bad_root` rather
+    than `outside_root`, because it may belong to the missing root.
+  - Entity and account tools work either way; `list_entities` reports
+    `import_roots` (existing) and `missing_import_roots`.
 - **Data directory.** `YA_DATA_DIR` (default `./local-data`, relative to the
   harness's working directory, so set it explicitly). A scan doesn't change
   your books: it writes no entity database and no `accounts.toml`. It does

@@ -632,18 +632,91 @@ fn starts_without_a_root_and_explains_how_to_add_one() {
     }
     let (ok, _, stderr) = mcp.finish();
     assert!(ok);
-    assert!(stderr.contains("roots=0"));
+    assert!(stderr.contains("roots=0 missing=0"));
+}
 
-    // A root that does not exist is a typo: refuse to start.
-    let output = Command::new(env!("CARGO_BIN_EXE_ya"))
-        .args(["mcp", "--root"])
-        .arg(tmp.path().join("missing"))
-        .env("YA_DATA_DIR", &data)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+#[test]
+fn missing_root_starts_and_reports_bad_root() {
+    let tmp = Tmp::new("badroot");
+    let data = tmp.path().join("data");
+    let missing = tmp.path().join("not-mounted");
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[&missing], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    // Entity and account tools work.
+    let entities = mcp.call("list_entities", json!({}));
+    assert_eq!(entities["import_roots"], 0);
+    assert_eq!(entities["missing_import_roots"][0]["code"], "bad_root");
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    mcp.call(
+        "create_account",
+        json!({ "entity": "example-household", "name": "Example Savings", "kind": "savings" }),
+    );
+    // Statement tools name the missing root and how to fix it.
+    for tool in ["scan_statements", "import_statements"] {
+        for path in [&missing, &elsewhere] {
+            let reply = mcp.request(
+                "tools/call",
+                json!({ "name": tool, "arguments": { "path": path.to_str().unwrap() } }),
+            );
+            assert_eq!(reply["result"]["isError"], true);
+            let error = &reply["result"]["structuredContent"]["error"];
+            assert_eq!(error["code"], "bad_root", "{tool} {reply}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(missing.to_str().unwrap()));
+            assert!(message.contains("--root") && message.contains("YA_IMPORT_ROOTS"));
+        }
+    }
+    // The folder appears (a drive is mounted): no restart needed.
+    fs::create_dir_all(&missing).unwrap();
+    copy_fixture("october.json", &missing.join("october.json"));
+    let scan = mcp.call(
+        "scan_statements",
+        json!({ "path": missing.to_str().unwrap() }),
+    );
+    assert_eq!(statuses(&scan), ["unmapped"]);
+    assert!(scan.get("root_warnings").is_none());
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok, "starts with a root that does not exist");
+    assert!(stderr.contains("roots=0 missing=1"));
+}
+
+#[test]
+fn mixed_roots_use_the_valid_ones_and_warn() {
+    let tmp = Tmp::new("mixedroot");
+    let data = tmp.path().join("data");
+    let good = tmp.path().join("statements");
+    let missing = tmp.path().join("not-mounted");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&good).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    copy_fixture("october.json", &good.join("october.json"));
+    copy_fixture("september.json", &outside.join("september.json"));
+    let mut mcp = Mcp::spawn(&data, &[&good, &missing], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    // Paths inside the existing root work, with a warning for the other.
+    let scan = mcp.call("scan_statements", json!({ "path": good.to_str().unwrap() }));
+    assert_eq!(statuses(&scan), ["unmapped"]);
+    assert_eq!(scan["root_warnings"][0]["code"], "bad_root");
+    assert_eq!(scan["root_warnings"][0]["root"], missing.to_str().unwrap());
+    let imported = mcp.call(
+        "import_statements",
+        json!({ "path": good.to_str().unwrap() }),
+    );
+    assert_eq!(imported["root_warnings"][0]["code"], "bad_root");
+    // Under the missing root, or outside every existing root: bad_root,
+    // since the path may belong to the root that is missing.
+    let under_missing = missing.join("october.json");
+    for path in [&under_missing, &outside] {
+        assert_eq!(
+            mcp.call_err("scan_statements", json!({ "path": path.to_str().unwrap() })),
+            "bad_root"
+        );
+    }
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    assert!(stderr.contains("roots=1 missing=1"));
 }
 
 #[test]
@@ -701,7 +774,10 @@ fn roots_from_env_and_version_fallback() {
         command
             .arg("mcp")
             .env("YA_DATA_DIR", tmp.path().join("data"))
-            .env("YA_IMPORT_ROOTS", &root)
+            .env(
+                "YA_IMPORT_ROOTS",
+                std::env::join_paths([root.clone(), tmp.path().join("missing")]).unwrap(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -720,6 +796,8 @@ fn roots_from_env_and_version_fallback() {
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
     let scan = mcp.call("scan_statements", json!({ "path": root.to_str().unwrap() }));
     assert_eq!(statuses(&scan), ["unmapped"]);
+    // A YA_IMPORT_ROOTS entry that does not exist is reported, not fatal.
+    assert_eq!(scan["root_warnings"][0]["code"], "bad_root");
     let (ok, _, _) = mcp.finish();
     assert!(ok);
 }

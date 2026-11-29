@@ -4,8 +4,9 @@
 //! - `ya serve [--port N]`: the local web UI on http://127.0.0.1:N (default 5170).
 //! - `ya mcp [--root <dir>]...`: an MCP server on stdio for agent harnesses.
 //!   Statement paths must be inside a `--root` or a `YA_IMPORT_ROOTS` entry
-//!   (`:`-separated); without one, the entity and account tools still work and
-//!   the statement tools explain how to add a root. Stdout is protocol only.
+//!   (`:`-separated); without one, or with one that does not exist, the entity
+//!   and account tools still work and the statement tools explain how to fix
+//!   the roots (`no_root`, `bad_root`). Stdout is protocol only.
 //! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`: each account
 //!   section goes to the entity that owns its mapped account; `--entity` is the
 //!   default for rows written without an entity.
@@ -130,21 +131,17 @@ fn mcp_cmd(args: Vec<String>) -> ExitCode {
     if let Some(value) = env::var_os("YA_IMPORT_ROOTS") {
         roots.extend(env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()));
     }
-    let roots = match Roots::new(&roots) {
-        Ok(roots) => roots,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
-        }
-    };
+    let roots = Roots::new(&roots);
     let dir = data_dir();
     if let Err(err) = Registry::open(&dir) {
         eprintln!("{err}");
         return ExitCode::from(1);
     }
+    let resolved = roots.resolve();
     eprintln!(
-        "ya mcp: ready on stdio; import roots={}",
-        roots.paths().len()
+        "ya mcp: ready on stdio; import roots={} missing={}",
+        resolved.valid.len(),
+        resolved.missing.len()
     );
     let server = Server::new(dir, roots);
     let stdin = std::io::stdin();

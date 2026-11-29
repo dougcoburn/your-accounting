@@ -8,9 +8,10 @@ the last 4 digits of account numbers. Do not ask for, or repeat, full numbers.
 1. `list_entities`. If there are none, ask the owner what each set of books is
    called and `create_entity` with their words. Never invent an entity.
 2. `scan_statements` on the folder the owner names (`recursive: true` for
-   sub-folders). It doesn't change the books. If it says there is no import
-   root, or a path is outside the roots, tell the owner how to add the folder
-   (its message says how) instead of trying another path.
+   sub-folders). It doesn't change the books. If it returns `no_root`,
+   `bad_root` or `outside_root`, or the result has `root_warnings`, tell the
+   owner what the message says (how to add or fix the root, or mount the
+   drive) instead of trying another path.
 3. Group `unmapped` sections by bank, statement kind and last 4 (or key): the
    same account appears in every monthly statement. Ask once per account.
    - `list_accounts` first. If an existing account plausibly matches (same

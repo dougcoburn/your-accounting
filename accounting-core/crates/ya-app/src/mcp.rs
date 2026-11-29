@@ -22,8 +22,8 @@ use crate::accounts::{display_key, list_accounts, AccountForm, AccountListing, K
 use crate::error::AppError;
 use crate::institutions::institution_for;
 use crate::intake::{
-    create_and_map, discover, import, map_existing, refuse_pass_through, resolve_section, scan,
-    Candidate, Format, ImportState, Roots, ScannedFile, SectionTarget,
+    bad_root_message, create_and_map, discover, import, map_existing, refuse_pass_through,
+    resolve_section, scan, Candidate, Format, ImportState, Roots, ScannedFile, SectionTarget,
 };
 use crate::registry::RegisteredEntity;
 use crate::relocate::move_account;
@@ -204,7 +204,8 @@ impl Server {
         Ok(json!({
             "entities": entities,
             "data_dir_has_config": self.books.config_path().is_file(),
-            "import_roots": self.roots.paths().len(),
+            "import_roots": self.roots.resolve().valid.len(),
+            "missing_import_roots": self.root_warnings(),
         }))
     }
 
@@ -273,10 +274,34 @@ impl Server {
         Ok((found.files, found.ignored))
     }
 
+    /// One `bad_root` warning per configured root that does not exist now.
+    fn root_warnings(&self) -> Vec<Value> {
+        self.roots
+            .resolve()
+            .missing
+            .iter()
+            .map(|root| {
+                json!({
+                    "code": "bad_root",
+                    "root": root.to_string_lossy(),
+                    "message": bad_root_message(std::slice::from_ref(root)),
+                })
+            })
+            .collect()
+    }
+
+    fn with_root_warnings(&self, mut value: Value) -> Value {
+        let warnings = self.root_warnings();
+        if !warnings.is_empty() {
+            value["root_warnings"] = Value::Array(warnings);
+        }
+        value
+    }
+
     fn scan_statements(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
         let (files, ignored) = self.candidates(args)?;
         let scanned = scan(&self.books, &files, self.bankstmt_cmd.as_deref())?;
-        Ok(scan_json(&scanned, ignored))
+        Ok(self.with_root_warnings(scan_json(&scanned, ignored)))
     }
 
     fn section_arg(&self, args: &Map<String, Value>) -> Result<Option<SectionRef>, AppError> {
@@ -398,10 +423,10 @@ impl Server {
             let scanned = scan(&self.books, &files, self.bankstmt_cmd.as_deref())?;
             let mut value = scan_json(&scanned, ignored);
             value["dry_run"] = json!(true);
-            return Ok(value);
+            return Ok(self.with_root_warnings(value));
         }
         let routed = import(&self.books, &files, self.bankstmt_cmd.as_deref())?;
-        Ok(import_json(&files, &routed, ignored))
+        Ok(self.with_root_warnings(import_json(&files, &routed, ignored)))
     }
 
     /// Reuses `ya serve`'s move (`relocate::move_account`): the account, its

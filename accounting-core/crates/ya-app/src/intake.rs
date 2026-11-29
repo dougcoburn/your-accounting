@@ -38,35 +38,55 @@ reconnect the ya MCP server. Entity and account tools work without a root.";
 /// Extensions recognised as statements that this build cannot import yet.
 const UNSUPPORTED: &[&str] = &["qfx", "ofx", "qbo", "csv"];
 
-/// Canonical directories an agent may read statements from.
+/// The import roots as configured (`--root`, `YA_IMPORT_ROOTS`). They are
+/// resolved on every check, so a folder that appears later (a drive that
+/// gets mounted) works without a restart, and one that disappears stops
+/// matching.
+///
+/// Mixed valid and missing roots: paths inside a root that exists work
+/// normally, and scan and import results carry a `bad_root` warning per
+/// missing root. A path that is not inside any existing root gets
+/// `bad_root` (naming the missing roots) instead of `outside_root`, since it
+/// may belong to the root that is missing. When no configured root exists,
+/// every statement tool returns `bad_root`.
 #[derive(Debug, Clone)]
 pub struct Roots(Vec<PathBuf>);
 
+/// Roots as they are right now: canonical existing directories, and the
+/// configured paths that are not existing directories (as configured).
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedRoots {
+    pub valid: Vec<PathBuf>,
+    pub missing: Vec<PathBuf>,
+}
+
+/// The `bad_root` message for one or more missing roots.
+pub fn bad_root_message(missing: &[PathBuf]) -> String {
+    let names: Vec<String> = missing
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    format!(
+        "import root {} does not exist or is not a folder. Fix the path in the ya MCP server's \
+--root args or YA_IMPORT_ROOTS env (or mount the drive it is on); the server re-checks roots on \
+every call, so once the folder exists no restart is needed. Entity and account tools work meanwhile.",
+        names.join(", ")
+    )
+}
+
 impl Roots {
-    /// Each root must be an existing directory. Roots are canonicalised, so
-    /// a symlinked root is the directory it points to.
-    pub fn new(paths: &[PathBuf]) -> Result<Self, AppError> {
-        let mut out = Vec::new();
-        for (index, path) in paths.iter().enumerate() {
-            let canonical = path.canonicalize().ok().filter(|path| path.is_dir());
-            match canonical {
-                Some(path) => {
-                    if !out.contains(&path) {
-                        out.push(path);
-                    }
-                }
-                None => {
-                    return Err(AppError::new(
-                        "root",
-                        format!("import root {} is not an existing directory", index + 1),
-                    ))
-                }
+    pub fn new(paths: &[PathBuf]) -> Self {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if !path.as_os_str().is_empty() && !out.contains(path) {
+                out.push(path.clone());
             }
         }
-        Ok(Self(out))
+        Self(out)
     }
 
-    pub fn paths(&self) -> &[PathBuf] {
+    /// The roots as configured.
+    pub fn configured(&self) -> &[PathBuf] {
         &self.0
     }
 
@@ -74,17 +94,57 @@ impl Roots {
         self.0.is_empty()
     }
 
-    /// The canonical path, when it exists and is inside a root. `..`,
-    /// symlinks and relative paths are resolved before the check.
+    pub fn resolve(&self) -> ResolvedRoots {
+        let mut resolved = ResolvedRoots::default();
+        for path in &self.0 {
+            match path.canonicalize().ok().filter(|path| path.is_dir()) {
+                Some(canonical) => {
+                    if !resolved.valid.contains(&canonical) {
+                        resolved.valid.push(canonical);
+                    }
+                }
+                None => resolved.missing.push(path.clone()),
+            }
+        }
+        resolved
+    }
+
+    /// The canonical path, when it exists and is inside an existing root.
+    /// `..`, symlinks and relative paths are resolved before the check.
     pub fn check(&self, path: &Path) -> Result<PathBuf, AppError> {
         if self.0.is_empty() {
             return Err(AppError::new("no_root", NO_ROOT));
         }
-        let canonical = path
-            .canonicalize()
-            .map_err(|_| AppError::new("path", "that path does not exist or cannot be read"))?;
-        if self.0.iter().any(|root| canonical.starts_with(root)) {
+        let roots = self.resolve();
+        if roots.valid.is_empty() {
+            return Err(AppError::new("bad_root", bad_root_message(&roots.missing)));
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            // A path under a missing root cannot exist yet: say why.
+            let under: Vec<PathBuf> = roots
+                .missing
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .cloned()
+                .collect();
+            if !under.is_empty() {
+                return Err(AppError::new("bad_root", bad_root_message(&under)));
+            }
+            return Err(AppError::new(
+                "path",
+                "that path does not exist or cannot be read",
+            ));
+        };
+        if roots.valid.iter().any(|root| canonical.starts_with(root)) {
             Ok(canonical)
+        } else if !roots.missing.is_empty() {
+            Err(AppError::new(
+                "bad_root",
+                format!(
+                    "that path is not inside an import root that exists. {}",
+                    bad_root_message(&roots.missing)
+                ),
+            ))
         } else {
             Err(AppError::new(
                 "outside_root",
