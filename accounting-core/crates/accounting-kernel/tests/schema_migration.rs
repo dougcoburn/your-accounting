@@ -36,8 +36,9 @@ fn open(path: &Path) -> Result<Kernel, accounting_kernel::v2::Error> {
 }
 
 /// A migration-1 database with rows the old rules allowed and the new ones
-/// do not: an other_asset account backed by a fixed_asset ledger account, and
-/// a black-box brokerage account.
+/// do not: an other_asset account backed by a fixed_asset ledger account, a
+/// gift_card account backed by a cash ledger account, and a black-box brokerage
+/// account.
 fn migration_1_db(name: &str) -> PathBuf {
     let path = temp(name);
     let conn = Connection::open(&path).expect("open");
@@ -48,6 +49,8 @@ fn migration_1_db(name: &str) -> PathBuf {
          INSERT INTO entity(id,party_id,name,created_at) VALUES('{P}ENT1','{P}PTY1','Example Household','{T}');
          INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('{P}FAX1','Example Other','other_asset','USD','transparent','{T}');
          INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('{P}GAX1','{P}FAX1','asset','fixed_asset','Example Other','{T}');
+         INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('{P}FGC1','Example Gift Card','gift_card','USD','transparent','{T}');
+         INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('{P}GGC1','{P}FGC1','asset','cash','Example Gift Card','{T}');
          INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('{P}FBR1','Example Brokerage','brokerage','USD','black_box','{T}');
          INSERT INTO ledger_accounts(id,account_type,kind,name,created_at) VALUES('{P}GCA1','expense','category','Example Category','{T}');
          INSERT INTO commits(id,expected_revision,seq,kind,actor,recorded_at) VALUES('{P}C001',0,1,'setup','test','{T}');
@@ -142,6 +145,11 @@ fn migration_2_keeps_existing_rows_and_applies_the_new_rules() {
         .expect("ledger");
     assert_eq!(other.len(), 1);
     assert_eq!(other[0].kind, "fixed_asset");
+    let gift = kernel
+        .ledger_accounts_for_financial_account(&format!("{P}FGC1"))
+        .expect("ledger");
+    assert_eq!(gift.len(), 1);
+    assert_eq!(gift[0].kind, "cash");
     assert_eq!(kernel.doctor(None).expect("doctor").exit_status, 0);
 
     let new_account = |kind, mode| NewFinancialAccount {
@@ -171,10 +179,30 @@ fn migration_2_keeps_existing_rows_and_applies_the_new_rules() {
         name: "Example New".to_string(),
     })
     .expect("other_asset ledger");
+    // A new gift card gets an other_asset ledger account too.
+    let gift_card = tx
+        .create_financial_account(new_account(
+            FinancialKind::GiftCard,
+            TrackingMode::Transparent,
+        ))
+        .expect("gift card");
+    tx.create_ledger_account(NewLedgerAccount {
+        id: None,
+        financial_account_id: Some(gift_card.clone()),
+        account_type: AccountType::Asset,
+        kind: LedgerKind::OtherAsset,
+        parent_id: None,
+        name: "Example New Gift Card".to_string(),
+    })
+    .expect("gift card other_asset ledger");
     tx.create_financial_account(new_account(FinancialKind::Cash, TrackingMode::BlackBox))
         .expect("black-box cash");
     tx.commit().expect("commit");
-    for kind in [LedgerKind::FixedAsset, LedgerKind::Cash] {
+    for (fa, kind) in [
+        (&fa, LedgerKind::FixedAsset),
+        (&fa, LedgerKind::Cash),
+        (&gift_card, LedgerKind::Cash),
+    ] {
         let revision = kernel.revision().expect("rev");
         let mut tx = kernel.begin_transaction(Some(revision)).expect("tx");
         let err = tx

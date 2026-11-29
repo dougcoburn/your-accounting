@@ -567,6 +567,7 @@ fn creating_an_account_creates_its_ledger_account() {
     // Other asset has its own ledger kind; fixed_asset is property and vehicles.
     for (name, kind, ledger_kind) in [
         ("Example Other", "other_asset", "other_asset"),
+        ("Example Gift Card", "gift_card", "other_asset"),
         ("Example House", "real_estate", "fixed_asset"),
         ("Example Car", "vehicle", "fixed_asset"),
     ] {
@@ -589,7 +590,7 @@ fn creating_an_account_creates_its_ledger_account() {
     );
 
     let listed = kernel.list_financial_accounts().expect("list");
-    assert_eq!(listed.len(), 8);
+    assert_eq!(listed.len(), 9);
     let black_box: Vec<_> = listed
         .iter()
         .filter(|row| row.tracking_mode == "black_box")
@@ -1735,7 +1736,7 @@ fn the_form_offers_no_brokerage_black_box_and_labels_fixed_assets() {
 }
 
 #[test]
-fn an_existing_black_box_brokerage_account_is_shown_and_not_rewritten() {
+fn existing_rows_from_earlier_rules_are_shown_and_not_rewritten() {
     let tmp = Tmp::new("legacy-black-box");
     let app = app(tmp.path());
     let household = create_entity(&app, "Example Household");
@@ -1751,12 +1752,25 @@ fn an_existing_black_box_brokerage_account_is_shown_and_not_rewritten() {
                 |row| row.get(0),
             )
             .expect("trigger");
+        let kind_trigger: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'ledger_accounts_financial_kind'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("kind trigger");
         conn.execute_batch(&format!(
             "BEGIN;
              DROP TRIGGER financial_accounts_black_box_cash;
              INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at)
                VALUES('01J0000000000000000000FBR1','Example Brokerage','brokerage','USD','black_box','2026-01-02T03:04:05Z');
              {trigger};
+             DROP TRIGGER ledger_accounts_financial_kind;
+             INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at)
+               VALUES('01J0000000000000000000FGC1','Example Gift Card','gift_card','USD','transparent','2026-01-02T03:04:05Z');
+             INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at)
+               VALUES('01J0000000000000000000GGC1','01J0000000000000000000FGC1','asset','cash','Example Gift Card','2026-01-02T03:04:05Z');
+             {kind_trigger};
              COMMIT;"
         ))
         .expect("legacy row");
@@ -1772,7 +1786,24 @@ fn an_existing_black_box_brokerage_account_is_shown_and_not_rewritten() {
     let moved = move_to(&app, &household, "01J0000000000000000000FBR1", &business);
     assert_eq!(moved.status, 400);
     assert!(moved.body_text().contains("created under an earlier rule"));
-    assert_eq!(rows_in(tmp.path(), &household, "financial_accounts"), 1);
+    // A gift card backed by cash under the earlier rule is flagged, not rewritten.
+    assert!(
+        html.contains("ledger kind cash was chosen under the earlier rule; new gift_card accounts get other_asset"),
+        "{html}"
+    );
+    let moved = move_to(&app, &household, "01J0000000000000000000FGC1", &business);
+    assert_eq!(moved.status, 400);
+    assert_eq!(rows_in(tmp.path(), &household, "financial_accounts"), 2);
+    let conn = rusqlite::Connection::open(tmp.path().join(format!("db/{household}.sqlite")))
+        .expect("open");
+    let kind: String = conn
+        .query_row(
+            "SELECT kind FROM ledger_accounts WHERE id = '01J0000000000000000000GGC1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("kind");
+    assert_eq!(kind, "cash");
     assert_eq!(rows_in(tmp.path(), &business, "financial_accounts"), 0);
 }
 
@@ -1798,4 +1829,60 @@ fn a_pass_through_section_is_not_offered_as_an_account() {
     // A section with balances in the same flow still gets the offer.
     let other = upload(&app, "", &[("unmapped.json", &fixture("unmapped.json"))]);
     assert!(other.body_text().contains("Create, map and retry"));
+}
+
+#[test]
+fn the_older_ledger_file_is_noticed_without_being_opened() {
+    let tmp = Tmp::new("legacy-ledger");
+    let app = app(tmp.path());
+    let notice = "db/ledger.sqlite is from an older version, is unused, and is safe to delete";
+    // Absent: no notice on the entities page or home.
+    assert!(!get(&app, "/entities/new").body_text().contains(notice));
+    create_entity(&app, "Example Household");
+    assert!(!get(&app, "/").body_text().contains(notice));
+    // Present: shown on both. The bytes are not SQLite, so any attempt to
+    // open it as a database would fail; it is left byte for byte.
+    let legacy = tmp.path().join("db/ledger.sqlite");
+    std::fs::write(&legacy, b"not a database").expect("write");
+    let home = get(&app, "/");
+    assert_eq!(home.status, 200);
+    assert!(home.body_text().contains(notice), "{}", home.body_text());
+    let entities = get(&app, "/entities/new");
+    assert_eq!(entities.status, 200);
+    assert!(entities.body_text().contains(notice));
+    assert_eq!(std::fs::read(&legacy).expect("read"), b"not a database");
+    std::fs::remove_file(&legacy).expect("remove");
+    assert!(!get(&app, "/").body_text().contains(notice));
+}
+
+#[test]
+fn no_entity_can_take_the_older_ledger_file_name() {
+    let tmp = Tmp::new("ledger-slug");
+    let app = app(tmp.path());
+    create_entity(&app, "Example Household");
+    for name in ["Ledger", "  LEDGER ", "ledger!"] {
+        let response = post_form(&app, "/entities", &[("name", name)]);
+        assert_eq!(response.status, 400, "{name}");
+        assert!(
+            response
+                .body_text()
+                .contains("the short name ledger is reserved"),
+            "{}",
+            response.body_text()
+        );
+        assert!(!tmp.path().join("db/ledger.sqlite").exists());
+    }
+    // Same with the older file present: it is refused and left alone.
+    std::fs::write(tmp.path().join("db/ledger.sqlite"), b"older").expect("write");
+    let response = post_form(&app, "/entities", &[("name", "Ledger")]);
+    assert_eq!(response.status, 400);
+    assert!(response.body_text().contains("reserved"));
+    assert_eq!(
+        std::fs::read(tmp.path().join("db/ledger.sqlite")).expect("read"),
+        b"older"
+    );
+    // A name that only starts with it is fine.
+    let slug = create_entity(&app, "Ledger Books");
+    assert_eq!(slug, "ledger-books");
+    assert_eq!(entity_count(tmp.path()), 2);
 }

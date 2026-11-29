@@ -804,7 +804,7 @@ Choice: owners are observation import (`feeds`, `import_runs`, `observations`, `
 
 ### 2026-11-29 — Migration 2: `other_asset` ledger kind; black box is cash only
 
-Owner decisions on PR 91 (Q2 reversed, Q5). Ledger kind `other_asset` (asset; may back a financial account) is added, and financial kind `other_asset` maps only to it. `fixed_asset` backs `real_estate` and `vehicle` only. `create_financial_account` refuses black box for any kind but `cash` (`InvalidShape` token `tracking_mode`), with the insert-only trigger `financial_accounts_black_box_cash` as backstop (§4.3 RAISE row added). Existing rows are kept. See §8.17, ADR 0005 and ADR 0008 amendments of 2026-11-29.
+Owner decisions on PR 91 (Q2 reversed, Q5, Q7). Ledger kind `other_asset` (asset; may back a financial account) is added, and financial kinds `other_asset` and `gift_card` map only to it. `fixed_asset` backs `real_estate` and `vehicle` only. `create_financial_account` refuses black box for any kind but `cash` (`InvalidShape` token `tracking_mode`), with the insert-only trigger `financial_accounts_black_box_cash` as backstop (§4.3 RAISE row added). Existing rows are kept. See §8.17, ADR 0005 and ADR 0008 amendments of 2026-11-29.
 
 ### 2026-11-27 — ADR 0012 accepted
 

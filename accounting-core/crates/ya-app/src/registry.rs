@@ -17,6 +17,24 @@ use crate::error::AppError;
 
 const MAX_SLUG: usize = 48;
 
+/// The single-database file an older `ya` kept at `<data>/db/ledger.sqlite`.
+/// It is unused and never opened, migrated or deleted here.
+pub const LEGACY_DB_FILE: &str = "ledger.sqlite";
+
+/// Slugs no entity may take, because their database file name is reserved:
+/// `ledger` would be `db/ledger.sqlite`, the older version's file.
+pub const RESERVED_SLUGS: &[&str] = &["ledger"];
+
+/// Whether the older version's `db/ledger.sqlite` is present. A stat only
+/// (`symlink_metadata`, which does not follow a link); the file is never opened.
+pub fn legacy_db_present(data_dir: &Path) -> bool {
+    data_dir
+        .join("db")
+        .join(LEGACY_DB_FILE)
+        .symlink_metadata()
+        .is_ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredEntity {
     pub slug: String,
@@ -139,6 +157,15 @@ impl Registry {
         }
         let slug = slugify(name)
             .ok_or_else(|| AppError::new("name", "the name needs at least one letter or digit"))?;
+        if RESERVED_SLUGS.contains(&slug.as_str()) {
+            return Err(AppError::new(
+                "reserved",
+                format!(
+                    "the short name {slug} is reserved: db/{slug}.sqlite is the file an older \
+version used. Pick another name, for example {slug} books"
+                ),
+            ));
+        }
         if self.get(&slug)?.is_some() {
             return Err(AppError::new(
                 "duplicate",

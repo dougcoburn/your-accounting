@@ -22,7 +22,7 @@ use crate::extractor_map::{map_path, ExtractorMap};
 use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
-use crate::registry::{valid_slug, RegisteredEntity, Registry};
+use crate::registry::{legacy_db_present, valid_slug, RegisteredEntity, Registry, LEGACY_DB_FILE};
 use crate::relocate::move_account;
 use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
 
@@ -239,6 +239,27 @@ impl App {
 
     // ----- entities -----------------------------------------------------
 
+    /// One line about the older version's `db/ledger.sqlite`, when it is
+    /// present and no registered entity uses that file. A stat only: the file
+    /// is never opened, migrated or deleted.
+    fn legacy_db_notice(&self, entities: &[RegisteredEntity]) -> String {
+        if !legacy_db_present(&self.data_dir)
+            || entities
+                .iter()
+                .any(|entity| entity.db_file == LEGACY_DB_FILE)
+        {
+            return String::new();
+        }
+        let path = self.data_dir.join("db").join(LEGACY_DB_FILE);
+        notice(
+            &format!(
+                "{} is from an older version, is unused, and is safe to delete.",
+                path.display()
+            ),
+            false,
+        )
+    }
+
     fn home(&self) -> Result<Response, AppError> {
         let entities = self.registry()?.list()?;
         if entities.is_empty() {
@@ -255,8 +276,9 @@ impl App {
             ));
         }
         let body = format!(
-            "<h1>Entities</h1><section><table><tr><th>Entity</th><th>Database</th><th></th></tr>{rows}</table>\
-<p><a href=\"/entities/new\">+ Add another entity</a></p></section>"
+            "<h1>Entities</h1>{}<section><table><tr><th>Entity</th><th>Database</th><th></th></tr>{rows}</table>\
+<p><a href=\"/entities/new\">+ Add another entity</a></p></section>",
+            self.legacy_db_notice(&entities)
         );
         Ok(Response::html(
             200,
@@ -265,7 +287,8 @@ impl App {
     }
 
     fn new_entity_page(&self, error: Option<&AppError>, name: &str) -> Result<Response, AppError> {
-        let first = self.registry()?.list()?.is_empty();
+        let entities = self.registry()?.list()?;
+        let first = entities.is_empty();
         let intro = if first {
             "<h1>Create your first entity</h1><p>An entity is one set of books, such as a household or a \
 business. Each entity gets its own database. You can add more entities later.</p>"
@@ -273,11 +296,12 @@ business. Each entity gets its own database. You can add more entities later.</p
             "<h1>Add an entity</h1><p>Each entity gets its own database.</p>"
         };
         let body = format!(
-            "{intro}{}<section><form method=\"post\" action=\"/entities\">\
+            "{intro}{}{}<section><form method=\"post\" action=\"/entities\">\
 <label><span>Name</span><input name=\"name\" required maxlength=\"120\" value=\"{}\" placeholder=\"Example Household\"></label>\
 <p class=\"muted\">The database file name comes from the name, for example \
 <code>Acme LLC</code> becomes <code>db/acme-llc.sqlite</code>.</p>\
 <button>Create entity</button></form></section>",
+            self.legacy_db_notice(&entities),
             error.map(|err| notice(&err.message, true)).unwrap_or_default(),
             esc(name)
         );
@@ -917,8 +941,8 @@ fn account_fields(defaults: &AccountDefaults) -> String {
 <label><span>Tracking mode</span><select name=\"tracking_mode\">{}{}</select></label>\
 <p class=\"muted\">Black box is for cash only; every other kind, brokerage included, is transparent. \
 A transparent account also gets its ledger account. Real estate and vehicles are fixed assets, \
-whose value is tracked over time from estimates. Other asset is for anything else you own that \
-holds a balance.</p>\
+whose value is tracked over time from estimates. Gift cards and other assets \
+(anything else you own that holds a balance) are other assets.</p>\
 <label><span>Institution</span><input name=\"institution\" maxlength=\"120\" value=\"{}\"></label>\
 <label><span>Last 4</span><input name=\"last4\" maxlength=\"4\" inputmode=\"numeric\" pattern=\"[0-9]{{4}}\" value=\"{}\"></label>",
         esc(&defaults.name),

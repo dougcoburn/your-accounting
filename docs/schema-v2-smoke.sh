@@ -400,6 +400,11 @@ rejects "migration 2: other_asset is no longer a fixed_asset" "ledger kind does 
 INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GXT2','${P}FXT1','asset','fixed_asset','Other asset','$T');"
 rejects "migration 2: other_asset is no longer cash" "ledger kind does not match" "
 INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GXT3','${P}FXT1','asset','cash','Other asset','$T');"
+ok "migration 2: a gift card is backed by an other_asset ledger account" "
+INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FGT1','Gift card','gift_card','USD','transparent','$T');
+INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GGT1','${P}FGT1','asset','other_asset','Gift card','$T');"
+rejects "migration 2: a gift card is no longer cash" "ledger kind does not match" "
+INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GGT2','${P}FGT1','asset','cash','Gift card','$T');"
 rejects "migration 2: other_asset is an asset kind" "CHECK constraint failed" "
 INSERT INTO ledger_accounts(id,account_type,kind,name,created_at) VALUES('${P}GXT4','liability','other_asset','Wrong side','$T');"
 rejects "migration 2: black box is for cash accounts only (brokerage)" "black box is for cash accounts only" "
@@ -408,7 +413,7 @@ ok "migration 2: a black-box cash account is accepted" "
 INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FCB1','Cash','cash','USD','black_box','$T');"
 M1="$(dirname "$DB")/m1.sqlite"
 sqlite3 -bail "$M1" < accounting-core/crates/accounting-kernel/tests/fixtures/schema-v2-at-migration-1.sql
-sqlite3 -bail "$M1" "PRAGMA foreign_keys=ON; INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FXM1','Old other','other_asset','USD','transparent','$T'); INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GXM1','${P}FXM1','asset','fixed_asset','Old other','$T'); INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FBM1','Old brokerage','brokerage','USD','black_box','$T');"
+sqlite3 -bail "$M1" "PRAGMA foreign_keys=ON; INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FXM1','Old other','other_asset','USD','transparent','$T'); INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GXM1','${P}FXM1','asset','fixed_asset','Old other','$T'); INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FBM1','Old brokerage','brokerage','USD','black_box','$T'); INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FGM1','Old gift card','gift_card','USD','transparent','$T'); INSERT INTO ledger_accounts(id,financial_account_id,account_type,kind,name,created_at) VALUES('${P}GGM1','${P}FGM1','asset','cash','Old gift card','$T');"
 if { echo "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON; BEGIN;"; cat docs/schema-v2-migration-2.sql; echo "COMMIT; PRAGMA legacy_alter_table=OFF;"; } | sqlite3 -bail "$M1"; then
   echo "PASS  migration 2 applies to a migration-1 database"; pass=$((pass+1))
 else echo "FAIL  migration 2 did not apply"; fail=$((fail+1)); fi
@@ -417,7 +422,7 @@ FRESH="$(dirname "$DB")/fresh.sqlite"; sqlite3 -bail "$FRESH" < docs/schema-v2.s
 if [[ "$(schema_of "$M1")" == "$(schema_of "$FRESH")" ]]; then
   echo "PASS  migration 2 leaves the same schema as a fresh database"; pass=$((pass+1))
 else echo "FAIL  migration 2 schema differs from docs/schema-v2.sql"; fail=$((fail+1)); fi
-if [[ "$(sqlite3 "$M1" "PRAGMA user_version; SELECT count(*) FROM pragma_foreign_key_check; SELECT kind FROM ledger_accounts WHERE id='${P}GXM1'; SELECT tracking_mode FROM financial_accounts WHERE id='${P}FBM1';")" == $'2\n0\nfixed_asset\nblack_box' ]]; then
+if [[ "$(sqlite3 "$M1" "PRAGMA user_version; SELECT count(*) FROM pragma_foreign_key_check; SELECT kind FROM ledger_accounts WHERE id='${P}GXM1'; SELECT tracking_mode FROM financial_accounts WHERE id='${P}FBM1'; SELECT kind FROM ledger_accounts WHERE id='${P}GGM1';")" == $'2\n0\nfixed_asset\nblack_box\ncash' ]]; then
   echo "PASS  migration 2 keeps migration-1 rows unchanged (user_version 2, no FK errors)"; pass=$((pass+1))
 else echo "FAIL  migration 2 changed rows or version"; fail=$((fail+1)); fi
 

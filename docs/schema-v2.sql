@@ -8,8 +8,8 @@
 -- Fresh migration 1: no real database exists, so there is no data migration
 -- from v0.2. The SPEC "upgraded DB" acceptance runs start at v2.
 -- Migration 2 (2026-11-29, owner decisions on PR 91): ledger kind
--- 'other_asset' for the financial kind other_asset (no longer cash or
--- fixed_asset); fixed_asset is real estate and vehicles only; black box is for
+-- 'other_asset' for the financial kinds other_asset (no longer fixed_asset)
+-- and gift_card (no longer cash); fixed_asset is real estate and vehicles only; black box is for
 -- cash accounts only (ADR 0005 amendment 2026-11-29). This file is the full
 -- schema for a NEW database (user_version 2). An existing migration-1 database
 -- is upgraded by docs/schema-v2-migration-2.sql, which the kernel applies on
@@ -660,16 +660,16 @@ WHEN NEW.parent_id IS NOT NULL AND (
 BEGIN SELECT RAISE(ABORT, 'INV-003/ADR 0008: category parent must be a same-type category with no postings'); END;
 
 -- ADR 0008: a financial-account-backed ledger account matches the account's nature.
--- Migration 2: other_asset has its own ledger kind; fixed_asset is real estate
+-- Migration 2: other_asset and gift_card use ledger kind other_asset; fixed_asset is real estate
 -- and vehicles only (values tracked over time from estimates, ADR 0005).
 CREATE TRIGGER ledger_accounts_financial_kind BEFORE INSERT ON ledger_accounts
 WHEN NEW.financial_account_id IS NOT NULL AND NOT (
-     (NEW.kind = 'cash'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('checking','savings','cash','gift_card','store_credit'))
+     (NEW.kind = 'cash'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('checking','savings','cash','store_credit'))
   OR (NEW.kind = 'card'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) = 'credit_card')
   OR (NEW.kind = 'loan'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('loan','other_liability'))
   OR (NEW.kind = 'investment'  AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('brokerage','retirement','hsa'))
   OR (NEW.kind = 'fixed_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('real_estate','vehicle'))
-  OR (NEW.kind = 'other_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) = 'other_asset'))
+  OR (NEW.kind = 'other_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('gift_card','other_asset')))
 BEGIN SELECT RAISE(ABORT, 'ADR 0008: ledger kind does not match the financial account kind'); END;
 
 -- ADR 0005 amendment 2026-11-29 (migration 2): black box is for cash accounts

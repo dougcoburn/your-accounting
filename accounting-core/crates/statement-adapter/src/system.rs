@@ -43,23 +43,6 @@ impl IdSource for RandomIds {
     }
 }
 
-pub fn open_local(data_dir: &Path) -> Result<Kernel, ImportError> {
-    let evidence = data_dir.join("evidence");
-    std::fs::create_dir_all(&evidence).map_err(|_| ImportError::file("database"))?;
-    std::fs::create_dir_all(data_dir.join("db")).map_err(|_| ImportError::file("database"))?;
-    let import = ObservationImport::new(evidence);
-    let mut kernel = Kernel::open_with(
-        data_dir.join("db").join("ledger.sqlite"),
-        Box::new(UtcClock),
-        Box::new(RandomIds),
-        "ya",
-        vec![import.participant()],
-    )
-    .map_err(ImportError::kernel)?;
-    import.register_doctor_checks(&mut kernel);
-    Ok(kernel)
-}
-
 /// Open one entity database: `<data>/db/<slug>.sqlite`, with evidence under
 /// `<data>/evidence/<slug>/` (ADR 0004: evidence is per entity database).
 /// The caller checks that `slug` is a registry slug.
