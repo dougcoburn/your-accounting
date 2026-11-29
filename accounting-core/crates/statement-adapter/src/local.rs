@@ -416,6 +416,8 @@ pub fn import_statement_paths(
 /// message) that stopped it. Nothing has been imported yet.
 #[derive(Debug, Clone)]
 pub struct ExtractedFile {
+    /// Why the extractor refused it (exit 3), when that is the failure.
+    pub unsupported: Option<crate::unsupported::UnsupportedDetail>,
     pub index: u32,
     pub path: PathBuf,
     pub json: Result<String, (String, String)>,
@@ -437,6 +439,7 @@ pub fn extract_statement_files(
     let mut tool_missing = false;
     for (index, path) in files.iter().enumerate() {
         let file_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let mut unsupported = None;
         let fail = |column: &str, message: String| Err((column.to_string(), message));
         let json = if !path.exists() {
             fail("missing", "column=missing".to_string())
@@ -453,9 +456,15 @@ pub fn extract_statement_files(
                     fail("extractor", SETUP_HINT.to_string())
                 }
                 Err(ExtractError::Column(column)) => fail(column, format!("column={column}")),
+                Err(ExtractError::Unsupported(detail)) => {
+                    let message = format!("column=unsupported reason={}", detail.reason);
+                    unsupported = Some(detail);
+                    fail("unsupported", message)
+                }
             }
         };
         out.push(ExtractedFile {
+            unsupported: unsupported.take(),
             index: file_no,
             path: path.clone(),
             json,
@@ -663,6 +672,7 @@ fn on_path(program: &str) -> bool {
 }
 
 enum ExtractError {
+    Unsupported(crate::unsupported::UnsupportedDetail),
     MissingTool,
     Column(&'static str),
 }
@@ -701,7 +711,9 @@ fn extract_pdf(
         Some(0) => Err(ExtractError::Column("extractor")),
         Some(1) => Err(ExtractError::Column("usage")),
         Some(2) => Err(ExtractError::Column("reconciliation")),
-        Some(3) => Err(ExtractError::Column("unsupported")),
+        Some(3) => Err(ExtractError::Unsupported(crate::unsupported::classify(
+            &String::from_utf8_lossy(&output_status.stderr),
+        ))),
         _ => Err(ExtractError::Column("extractor")),
     }
 }

@@ -801,3 +801,141 @@ fn roots_from_env_and_version_fallback() {
     let (ok, _, _) = mcp.finish();
     assert!(ok);
 }
+
+/// Find the one section whose file name ends with `suffix`.
+fn section_in(scan: &Value, suffix: &str) -> Value {
+    sections(scan)
+        .into_iter()
+        .find(|s| s["section"]["file"].as_str().unwrap().ends_with(suffix))
+        .unwrap_or_else(|| panic!("no section in {suffix}: {scan}"))
+}
+
+fn file_error(scan: &Value, suffix: &str) -> Value {
+    scan["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"].as_str().unwrap().ends_with(suffix))
+        .unwrap_or_else(|| panic!("no file {suffix}: {scan}"))["error"]
+        .clone()
+}
+
+#[test]
+fn chain_and_unsupported_problems_say_why_and_what_next() {
+    let tmp = Tmp::new("detail");
+    let data = tmp.path().join("data");
+    let first = tmp.path().join("first");
+    let root = tmp.path().join("later");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    copy_fixture("september.json", &first.join("september.json"));
+    // Back to back with September, but the opening is not its closing.
+    copy_fixture("chain-mismatch.json", &root.join("restated-october.json"));
+    // October's statement moved to November: October is missing.
+    let november = fs::read_to_string(fixtures().join("october.json"))
+        .unwrap()
+        .replace("2026-10-31", "2026-11-30")
+        .replace("2026-10-", "2026-11-")
+        .replace("2026-09-", "2026-11-")
+        .replace("1100.00", "1150.00")
+        .replace("1160.00", "1210.00");
+    fs::write(root.join("gap-november.json"), november).unwrap();
+    fs::write(root.join("report-unsupported.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
+    fs::write(root.join("scan-no-text.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
+    fs::write(root.join("export.csv"), b"synthetic").unwrap();
+
+    let mut mcp = Mcp::spawn(&data, &[&first, &root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let scan = mcp.call(
+        "scan_statements",
+        json!({ "path": first.to_str().unwrap() }),
+    );
+    mcp.call(
+        "create_account",
+        json!({
+            "entity": "example-household",
+            "name": "Example Checking 1234",
+            "kind": "checking",
+            "section": sections(&scan)[0]["section"],
+        }),
+    );
+    let imported = mcp.call(
+        "import_statements",
+        json!({ "path": first.to_str().unwrap() }),
+    );
+    assert_eq!(statuses(&imported), ["imported"]);
+
+    let scan = mcp.call("scan_statements", json!({ "path": root.to_str().unwrap() }));
+    let mismatch = section_in(&scan, "restated-october.json");
+    assert_eq!(mismatch["status"], "would_fail");
+    assert_eq!(mismatch["problem"]["column"], "chain");
+    let chain = &mismatch["problem"]["chain"];
+    assert_eq!(chain["reason"], "balance_mismatch");
+    assert_eq!(chain["blocks_import"], true);
+    assert_eq!(chain["previous_statement"]["period_end"], "2026-09-30");
+    assert_eq!(chain["previous_statement"]["closing"], "1100.00");
+    assert_eq!(chain["previous_statement"]["closing_minor"], 110_000);
+    assert_eq!(chain["this_statement"]["period_start"], "2026-10-01");
+    assert_eq!(chain["this_statement"]["opening"], "1.00");
+    assert_eq!(chain["this_statement"]["opening_source"], "printed");
+    assert_eq!(chain["difference"], "-1099.00");
+    assert_eq!(chain["balance_sign"], "held");
+    assert!(chain["missing_period"].is_null());
+    assert!(chain["next_step"].as_str().unwrap().contains("2026-09-30"));
+
+    let gap = section_in(&scan, "gap-november.json");
+    let chain = &gap["problem"]["chain"];
+    assert_eq!(chain["reason"], "missing_statement");
+    assert_eq!(
+        chain["missing_period"],
+        json!({ "start": "2026-10-01", "end": "2026-10-31" })
+    );
+    assert_eq!(chain["difference"], "50.00");
+    assert!(chain["next_step"]
+        .as_str()
+        .unwrap()
+        .contains("2026-10-01 to 2026-10-31"));
+
+    let report = file_error(&scan, "report-unsupported.pdf");
+    assert_eq!(report["column"], "unsupported");
+    assert_eq!(report["reason"], "no_layout_matched");
+    assert!(report["message"]
+        .as_str()
+        .unwrap()
+        .contains("reason=no_layout_matched"));
+    assert!(report["next_step"].as_str().unwrap().contains("skip it"));
+    assert_eq!(
+        file_error(&scan, "scan-no-text.pdf")["reason"],
+        "no_text_layer"
+    );
+    assert_eq!(
+        file_error(&scan, "export.csv")["reason"],
+        "format_not_supported"
+    );
+
+    // Import is blocked the same way and says the same.
+    let imported = mcp.call(
+        "import_statements",
+        json!({ "path": root.to_str().unwrap() }),
+    );
+    let failed = section_in(&imported, "restated-october.json");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["problem"]["chain"]["reason"], "balance_mismatch");
+    assert_eq!(
+        section_in(&imported, "gap-november.json")["problem"]["chain"]["reason"],
+        "missing_statement"
+    );
+    assert_eq!(
+        file_error(&imported, "report-unsupported.pdf")["reason"],
+        "no_layout_matched"
+    );
+    let accounts = mcp.call("list_accounts", json!({}));
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
+
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    for amount in ["1100.00", "1099", "1150.00", "1.00"] {
+        assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
+    }
+}

@@ -22,7 +22,12 @@ while [ $# -gt 0 ]; do
 done
 case "$pdf" in
   *reconcile-fail*) exit 2 ;;
-  *unsupported*) exit 3 ;;
+  *no-text*)
+    echo "error: no text layer (scanned PDF not supported)" >&2
+    exit 3 ;;
+  *unsupported*)
+    echo "error: unsupported layout: no known layout matched" >&2
+    exit 3 ;;
 esac
 dir=$(dirname "$pdf")
 src="${BANKSTMT_STUB_JSON:-$dir/stub-output.json}"

@@ -816,6 +816,13 @@ fn chain_mismatch_and_a_duplicate_id_write_nothing() {
     assert!(!text.contains("61.00"));
     assert_eq!(kernel.observation_count().expect("count"), 1);
     assert_eq!(kernel.statement_count().expect("statements"), 1);
+    let chain = err.chain_detail().expect("chain detail");
+    assert_eq!(chain.prior_period_end, "2026-09-30");
+    assert_eq!(chain.prior_closing_minor, 110_000);
+    assert_eq!(chain.period_start, "2026-10-01");
+    assert_eq!(chain.opening_minor, 100);
+    assert!(!chain.opening_computed);
+    assert_eq!(chain.gap, None);
 
     let duplicate = r#"{
         "schema_version": "1.0.0",
@@ -1131,4 +1138,46 @@ financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\n";
             .expect("no rows");
     assert_eq!((same.as_str(), none), (text, 0));
     assert!(statement_adapter::repoint_config_text(text, "x", "bad\"slug").is_err());
+}
+
+/// October's statement moved to November (synthetic): September is on file,
+/// so October is the missing month.
+fn november() -> String {
+    fixture("october.json")
+        .replace("2026-10-31", "2026-11-30")
+        .replace("2026-10-", "2026-11-")
+        .replace("2026-09-", "2026-11-")
+}
+
+#[test]
+fn a_chain_gap_reports_the_missing_period() {
+    let tmp = Tmp::new("gap");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    let first = import(&mut kernel, revision, &fixture("september.json"), &rows).expect("sept");
+    let november = november()
+        .replace("1100.00", "1150.00")
+        .replace("1160.00", "1210.00");
+    let err = import(&mut kernel, first.seq, &november, &rows).expect_err("chain");
+    assert!(err.to_string().contains("column=chain"));
+    assert!(!err.to_string().contains("1150"));
+    let chain = err.chain_detail().expect("chain detail");
+    assert_eq!(chain.prior_period_end, "2026-09-30");
+    assert_eq!(chain.prior_closing_minor, 110_000);
+    assert_eq!(chain.period_start, "2026-11-01");
+    assert_eq!(chain.opening_minor, 115_000);
+    assert_eq!(
+        chain.gap,
+        Some(("2026-10-01".to_string(), "2026-10-31".to_string()))
+    );
+    assert_eq!(kernel.statement_count().expect("statements"), 1);
 }

@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use accounting_kernel::v2::Kernel;
 use statement_adapter::{
     error_column, extract_statement_files, preview_statement_sections, statement_sections,
-    AccountBinding, ImportConfig, ImportPreview, ImportRequest, StatementSection,
+    AccountBinding, ChainDetail, ImportConfig, ImportPreview, ImportRequest, StatementSection,
+    UnsupportedDetail,
 };
 
 use crate::accounts::{create_account, suggested_kind, AccountForm, CreatedAccount};
@@ -298,7 +299,12 @@ pub enum ImportState {
     /// Every row and the closing are already stored: a no-op.
     AlreadyImported(ImportPreview),
     /// The import would fail with this column (for example `chain`).
-    WouldFail { column: String, message: String },
+    WouldFail {
+        column: String,
+        message: String,
+        /// For `column=chain`: the balances that did not connect.
+        chain: Option<ChainDetail>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -320,6 +326,8 @@ pub struct ScannedFile {
     pub path: PathBuf,
     pub format: Format,
     pub error: Option<(String, String)>,
+    /// Why the extractor refused the PDF, for an `unsupported` error.
+    pub unsupported: Option<UnsupportedDetail>,
     pub sections: Vec<ScannedSection>,
 }
 
@@ -341,8 +349,9 @@ fn reading_config(books: &Books) -> Result<(ImportConfig, bool), AppError> {
     })
 }
 
-/// Canonical JSON, or the `(column, message)` that stopped the file.
-type Extracted = Result<String, (String, String)>;
+/// Canonical JSON, or the `(column, message)` that stopped the file, and
+/// the extractor's reason when it refused a PDF.
+type Extracted = (Result<String, (String, String)>, Option<UnsupportedDetail>);
 
 /// Canonical JSON for each candidate (PDFs go through the extractor, which
 /// writes only under the data directory), in candidate order.
@@ -367,15 +376,23 @@ fn extract_all(
         .iter()
         .map(|file| {
             if file.format == Format::Unsupported {
-                Err((
-                    "unsupported_format".to_string(),
-                    "QFX, OFX, QBO and CSV are not imported yet; use the PDF statement or bank-statement JSON".to_string(),
-                ))
+                (
+                    Err((
+                        "unsupported_format".to_string(),
+                        "QFX, OFX, QBO and CSV are not imported yet; use the PDF statement or bank-statement JSON".to_string(),
+                    )),
+                    None,
+                )
             } else {
                 extracted
                     .next()
-                    .map(|file| file.json)
-                    .unwrap_or_else(|| Err(("extractor".to_string(), "column=extractor".to_string())))
+                    .map(|file| (file.json, file.unsupported))
+                    .unwrap_or_else(|| {
+                        (
+                            Err(("extractor".to_string(), "column=extractor".to_string())),
+                            None,
+                        )
+                    })
             }
         })
         .collect())
@@ -395,11 +412,12 @@ pub fn scan(
     let mut kernels: HashMap<String, Result<(RegisteredEntity, Kernel), AppError>> = HashMap::new();
     let jsons = extract_all(books, &config, files, command)?;
     let mut out = Vec::with_capacity(files.len());
-    for (file, json) in files.iter().zip(jsons) {
+    for (file, (json, unsupported)) in files.iter().zip(jsons) {
         let mut scanned = ScannedFile {
             path: file.path.clone(),
             format: file.format,
             error: None,
+            unsupported,
             sections: Vec::new(),
         };
         let json = match json {
@@ -511,6 +529,7 @@ pub fn scan(
                 Err(err) => ImportState::WouldFail {
                     column: error_column(&err).to_string(),
                     message: err.to_string(),
+                    chain: err.chain_detail().cloned(),
                 },
             };
             scanned.sections.push(result);
@@ -549,6 +568,7 @@ pub fn resolve_section(
     let (config, _) = reading_config(books)?;
     let json = extract_all(books, &config, &[candidate], command)?
         .pop()
+        .map(|(json, _)| json)
         .unwrap_or_else(|| Err(("extractor".to_string(), "column=extractor".to_string())))
         .map_err(|(_, message)| AppError::new("file", message))?;
     let pass_through = pass_through_sections(&json)

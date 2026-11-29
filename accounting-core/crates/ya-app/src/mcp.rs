@@ -17,6 +17,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
+use statement_adapter::UnsupportedDetail;
 
 use crate::accounts::{display_key, list_accounts, AccountForm, AccountListing, KINDS};
 use crate::error::AppError;
@@ -28,6 +29,7 @@ use crate::intake::{
 use crate::registry::RegisteredEntity;
 use crate::relocate::move_account;
 use crate::routing::{RoutedFile, SectionStatus};
+use crate::scan_detail::{chain_json, unsupported_format_json, unsupported_json};
 use crate::service::Books;
 
 /// Newest first. A client asking for one of these gets it back; otherwise
@@ -598,8 +600,15 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
                                 "ready"
                             }
                         }
-                        ImportState::WouldFail { column, message } => {
+                        ImportState::WouldFail {
+                            column,
+                            message,
+                            chain,
+                        } => {
                             value["problem"] = json!({ "column": column, "message": message });
+                            if let Some(chain) = chain {
+                                value["problem"]["chain"] = chain_json(chain, &section.kind);
+                            }
                             "would_fail"
                         }
                     }
@@ -615,7 +624,7 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
             "sections": sections,
         });
         if let Some((column, message)) = &file.error {
-            entry["error"] = json!({ "column": column, "message": message });
+            entry["error"] = file_error_json(column, message, file.unsupported.as_ref());
             bump("file_error");
         }
         out.push(entry);
@@ -625,6 +634,20 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
         "summary": Value::Object(totals),
         "ignored_files": ignored,
     })
+}
+
+/// A file-level error, with the reason and next step for refused files.
+fn file_error_json(column: &str, message: &str, unsupported: Option<&UnsupportedDetail>) -> Value {
+    let mut value = json!({ "column": column, "message": message });
+    let detail = match column {
+        "unsupported" => unsupported_json(unsupported),
+        "unsupported_format" => unsupported_format_json(),
+        _ => return value,
+    };
+    if let (Value::Object(target), Value::Object(extra)) = (&mut value, detail) {
+        target.extend(extra);
+    }
+    value
 }
 
 fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Value {
@@ -641,7 +664,7 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
             out.push(json!({
                 "file": path_text(&file.path),
                 "format": file.format.as_str(),
-                "error": { "column": "unsupported_format", "message": "QFX, OFX, QBO and CSV are not imported yet" },
+                "error": file_error_json("unsupported_format", "QFX, OFX, QBO and CSV are not imported yet", None),
                 "sections": [],
             }));
             continue;
@@ -679,6 +702,9 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
                     SectionStatus::Unmapped => "unmapped",
                     SectionStatus::Failed { column, message } => {
                         value["problem"] = json!({ "column": column, "message": message });
+                        if let Some(chain) = &section.chain {
+                            value["problem"]["chain"] = chain_json(chain, &section.kind);
+                        }
                         "failed"
                     }
                 };
@@ -693,7 +719,7 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
             "sections": sections,
         });
         if let Some((column, message)) = &result.error {
-            entry["error"] = json!({ "column": column, "message": message });
+            entry["error"] = file_error_json(column, message, result.unsupported.as_ref());
             bump("file_error");
         }
         out.push(entry);
@@ -770,7 +796,7 @@ pub fn tools() -> Value {
         {
             "name": "scan_statements",
             "title": "Scan statements",
-            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one.",
+            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. A would_fail chain problem carries problem.chain (previous statement's period end and closing, this statement's opening, the difference, any missing_period, reason, explanation, next_step); an unsupported file error carries reason, explanation and next_step.",
             "inputSchema": { "type": "object", "properties": scan_props, "additionalProperties": false },
             "annotations": read_only,
         },
@@ -813,7 +839,7 @@ pub fn tools() -> Value {
         {
             "name": "import_statements",
             "title": "Import statements",
-            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead.",
+            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. A chain failure writes nothing for that section and carries the same problem.chain detail as the scan.",
             "inputSchema": { "type": "object", "properties": import_props, "additionalProperties": false },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },

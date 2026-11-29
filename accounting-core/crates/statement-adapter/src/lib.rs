@@ -28,11 +28,13 @@
 //! description or an amount.
 
 mod balance;
+mod dates;
 mod error;
 mod local;
 mod parse;
 mod preview;
 mod system;
+mod unsupported;
 
 use std::collections::BTreeSet;
 
@@ -47,7 +49,7 @@ pub use crate::preview::{
     preview_statement_sections, statement_sections, ImportPreview, StatementSection,
 };
 
-pub use crate::error::{AccountFault, ImportError};
+pub use crate::error::{AccountFault, ChainDetail, ImportError};
 pub use crate::local::{
     append_config_account, error_column, extract_statement_files, import_statement_files,
     import_statement_paths, load_config, repoint_config_text, statement_accounts,
@@ -55,6 +57,7 @@ pub use crate::local::{
     LocalOutcome, UnmappedAccount,
 };
 pub use crate::system::{new_id, open_entity, RandomIds, UtcClock};
+pub use crate::unsupported::UnsupportedDetail;
 
 const IMPORTER: &str = "statement_json";
 const IMPORTER_VERSION: &str = "1";
@@ -230,11 +233,18 @@ fn prepare_account(
         .map_err(ImportError::kernel)?
     {
         Some(prior) if prior.closing_minor != rolled.opening_minor => {
-            return Err(ImportError::account(
+            return Err(ImportError::chain(
                 &account.account_key,
                 &account.period_start,
                 &account.period_end,
-                "chain",
+                ChainDetail {
+                    gap: dates::gap(&prior.period_end, &account.period_start),
+                    prior_period_end: prior.period_end,
+                    prior_closing_minor: prior.closing_minor,
+                    period_start: account.period_start.clone(),
+                    opening_minor: rolled.opening_minor,
+                    opening_computed: rolled.kind == BalanceKind::Computed,
+                },
             ));
         }
         _ => {}
