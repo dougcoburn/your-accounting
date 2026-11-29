@@ -178,7 +178,7 @@ pub fn write_response(mut stream: impl Write, response: &Response) -> std::io::R
     }
     head.push_str(&format!(
         "Content-Length: {}\r\nConnection: close\r\n\
-Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\n\
 Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\r\n",
         response.body.len()
     ));
