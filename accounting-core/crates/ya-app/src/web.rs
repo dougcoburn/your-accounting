@@ -9,9 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use accounting_kernel::v2::Kernel;
-use statement_adapter::{
-    append_config_account, load_config, new_id, statement_accounts, ConfigAccount, ImportConfig,
-};
+use statement_adapter::{statement_accounts, ConfigAccount, ImportConfig};
 
 use crate::accounts::{
     create_account, display_key, list_accounts, suggested_kind, AccountForm, AccountListing, KINDS,
@@ -23,8 +21,7 @@ use crate::http::{Request, Response};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
 use crate::registry::{valid_slug, RegisteredEntity, Registry};
 use crate::routing::{import_routed, RoutedFile, SectionStatus};
-
-const STATEMENT_KINDS: &[&str] = &["deposit", "card", "loan"];
+use crate::service::{Books, STATEMENT_KINDS};
 
 pub struct App {
     pub data_dir: PathBuf,
@@ -65,10 +62,6 @@ impl App {
             port,
             bankstmt_cmd: None,
         }
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.data_dir.join("accounts.toml")
     }
 
     fn host_ok(&self, request: &Request) -> bool {
@@ -172,8 +165,12 @@ impl App {
         })
     }
 
+    fn books(&self) -> Books {
+        Books::new(self.data_dir.clone())
+    }
+
     fn registry(&self) -> Result<Registry, AppError> {
-        Registry::open(&self.data_dir)
+        self.books().registry()
     }
 
     fn nav(&self, current: Option<&str>, tab: &str) -> String {
@@ -225,13 +222,7 @@ impl App {
     }
 
     fn entity_kernel(&self, slug: &str) -> Result<(RegisteredEntity, Kernel), AppError> {
-        if !valid_slug(slug) {
-            return Err(AppError::new(
-                "entity",
-                "no registered entity has that short name",
-            ));
-        }
-        self.registry()?.open_checked(slug)
+        self.books().entity_kernel(slug)
     }
 
     // ----- entities -----------------------------------------------------
@@ -298,35 +289,8 @@ business. Each entity gets its own database. You can add more entities later.</p
 
     // ----- accounts -----------------------------------------------------
 
-    fn config(&self) -> Result<Option<ImportConfig>, AppError> {
-        let path = self.config_path();
-        if !path.is_file() {
-            return Ok(None);
-        }
-        load_config(&path).map(Some).map_err(|_| {
-            AppError::new(
-                "config",
-                "local-data/accounts.toml cannot be read; fix it by hand",
-            )
-        })
-    }
-
-    /// The config, creating `accounts.toml` with a fresh feed id when missing.
     fn ensure_config(&self) -> Result<ImportConfig, AppError> {
-        if let Some(config) = self.config()? {
-            return Ok(config);
-        }
-        let text = format!(
-            "# Written by ya serve. Each [[account]] row maps (bank, kind, key) to a\n\
-             # financial account in the entity database named by entity.\n\
-             feed_id = \"{}\"\nfeed_name = \"Bank statements\"\n",
-            new_id()
-        );
-        fs::create_dir_all(&self.data_dir)
-            .and_then(|_| fs::write(self.config_path(), text))
-            .map_err(|_| AppError::new("config", "cannot write local-data/accounts.toml"))?;
-        self.config()?
-            .ok_or_else(|| AppError::new("config", "cannot read local-data/accounts.toml"))
+        self.books().ensure_config()
     }
 
     fn add_mapping(
@@ -337,43 +301,12 @@ business. Each entity gets its own database. You can add more entities later.</p
         key: &str,
         financial_account_id: &str,
     ) -> Result<(), AppError> {
-        self.ensure_config()?;
-        append_config_account(
-            &self.config_path(),
-            &ConfigAccount {
-                bank: bank.to_string(),
-                kind: kind.to_string(),
-                key: key.to_string(),
-                financial_account_id: financial_account_id.to_string(),
-                entity: Some(slug.to_string()),
-            },
-            &new_id(),
-        )
-        .map_err(|err| match err.to_string().as_str() {
-            "column=duplicate" => AppError::new(
-                "duplicate",
-                "that statement account is already mapped; edit local-data/accounts.toml to change it",
-            ),
-            "column=config_value" => AppError::new(
-                "mapping",
-                "bank, kind and key cannot contain quotes, # or backslashes",
-            ),
-            _ => AppError::new("config", "cannot update local-data/accounts.toml"),
-        })
+        self.books()
+            .add_mapping(slug, bank, kind, key, financial_account_id)
     }
 
     fn mappings_for(&self, slug: &str) -> Vec<ConfigAccount> {
-        self.config()
-            .ok()
-            .flatten()
-            .map(|config| {
-                config
-                    .account
-                    .into_iter()
-                    .filter(|row| row.entity.as_deref().is_none_or(|entity| entity == slug))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.books().mappings_for(slug)
     }
 
     fn accounts_page(
@@ -697,17 +630,7 @@ already-extracted <code>bank-statement</code> JSON is imported directly. Files s
 
     /// Every entity's accounts, for "map to existing": `(entity, listing)`.
     fn all_accounts(&self) -> Result<Vec<(RegisteredEntity, AccountListing)>, AppError> {
-        let registry = self.registry()?;
-        let mut out = Vec::new();
-        for entity in registry.list()? {
-            let Ok((entity, kernel)) = registry.open_checked(&entity.slug) else {
-                continue;
-            };
-            for listing in list_accounts(&kernel)? {
-                out.push((entity.clone(), listing));
-            }
-        }
-        Ok(out)
+        self.books().all_accounts()
     }
 
     fn import_and_render(

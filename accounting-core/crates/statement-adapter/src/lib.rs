@@ -31,6 +31,7 @@ mod balance;
 mod error;
 mod local;
 mod parse;
+mod preview;
 mod system;
 
 use std::collections::BTreeSet;
@@ -42,6 +43,9 @@ use sha2::{Digest, Sha256};
 
 use crate::balance::{roll, BalanceKind};
 use crate::parse::{parse_document, ParsedAccount, ParsedTxn, StatementDoc};
+pub use crate::preview::{
+    preview_statement_sections, statement_sections, ImportPreview, StatementSection,
+};
 
 pub use crate::error::{AccountFault, ImportError};
 pub use crate::local::{

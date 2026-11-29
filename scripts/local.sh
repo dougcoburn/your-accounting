@@ -32,3 +32,4 @@ mkdir -p local-data/inbox local-data/extracted local-data/db local-data/evidence
 cargo build --manifest-path accounting-core/Cargo.toml -p ya-app --bin ya
 ./accounting-core/target/debug/ya init
 echo "Next: ./accounting-core/target/debug/ya serve, then open http://127.0.0.1:5170/"
+echo "For an agent harness (Cursor, Claude Code): see docs/MCP.md for ya mcp."

@@ -1,0 +1,792 @@
+//! `ya mcp`: a Model Context Protocol server over stdio, so an agent harness
+//! can work through a folder of statements with the owner.
+//!
+//! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (MCP stdio).
+//! Stdout carries protocol messages only. Nothing is logged per request; the
+//! binary writes one startup line to stderr. Tool results carry counts,
+//! dates, account names, kinds and last 4 only: never a description, an
+//! amount, or more than the last 4 digits of a number. Paths must be inside
+//! the allowlisted import roots. No network.
+//!
+//! Hand-rolled on `serde_json` rather than the `rmcp` SDK: this binary is
+//! synchronous and std-only, and the server needs `initialize`, `ping`,
+//! `tools/*`, `prompts/*` and `resources/*` and nothing else, so an async
+//! runtime and its dependency tree would be most of the build for little gain.
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use serde_json::{json, Map, Value};
+
+use crate::accounts::{display_key, list_accounts, AccountForm, AccountListing, KINDS};
+use crate::error::AppError;
+use crate::intake::{
+    create_and_map, discover, import, map_existing, resolve_section, scan, Candidate, Format,
+    ImportState, Roots, ScannedFile, SectionTarget,
+};
+use crate::registry::RegisteredEntity;
+use crate::routing::{RoutedFile, SectionStatus};
+use crate::service::Books;
+
+/// Newest first. A client asking for one of these gets it back; otherwise
+/// the server answers with the newest.
+pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+pub const WORKFLOW: &str = include_str!("mcp_workflow.md");
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+pub struct Server {
+    pub books: Books,
+    pub roots: Roots,
+    /// Extractor override (tests use the synthetic stub).
+    pub bankstmt_cmd: Option<String>,
+}
+
+impl Server {
+    pub fn new(data_dir: impl Into<PathBuf>, roots: Roots) -> Self {
+        Self {
+            books: Books::new(data_dir),
+            roots,
+            bankstmt_cmd: None,
+        }
+    }
+
+    /// Serve until stdin closes. Each line is one message (or a batch).
+    pub fn run(&self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(reply) = self.handle_line(&line) {
+                let mut text = reply.to_string();
+                text.push('\n');
+                output.write_all(text.as_bytes())?;
+                output.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_line(&self, line: &str) -> Option<Value> {
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(batch)) => {
+                if batch.is_empty() {
+                    return Some(error(Value::Null, INVALID_REQUEST, "empty batch"));
+                }
+                let replies: Vec<Value> = batch
+                    .into_iter()
+                    .filter_map(|message| self.handle(message))
+                    .collect();
+                (!replies.is_empty()).then_some(Value::Array(replies))
+            }
+            Ok(message) => self.handle(message),
+            Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error")),
+        }
+    }
+
+    /// One message. Notifications (no `id`) and responses get no reply.
+    pub fn handle(&self, message: Value) -> Option<Value> {
+        let Value::Object(message) = message else {
+            return Some(error(Value::Null, INVALID_REQUEST, "invalid request"));
+        };
+        let method = message.get("method").and_then(Value::as_str);
+        let id = message.get("id").cloned();
+        let (Some(method), Some(id)) = (method, id) else {
+            return match (method, message.get("id")) {
+                (None, Some(id))
+                    if !message.contains_key("result") && !message.contains_key("error") =>
+                {
+                    Some(error(id.clone(), INVALID_REQUEST, "invalid request"))
+                }
+                _ => None,
+            };
+        };
+        let params = message.get("params").cloned().unwrap_or(json!({}));
+        let result = match method {
+            "initialize" => Ok(self.initialize(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => self.call_tool(&params),
+            "prompts/list" => Ok(json!({ "prompts": prompts() })),
+            "prompts/get" => get_prompt(&params),
+            "resources/list" => Ok(json!({ "resources": [{
+                "uri": "ya://docs/statement-workflow",
+                "name": "statement-workflow",
+                "title": "How to import statements with ya",
+                "mimeType": "text/markdown",
+            }]})),
+            "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
+            "resources/read" => read_resource(&params),
+            _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
+        };
+        Some(match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err((code, text)) => error(id, code, &text),
+        })
+    }
+
+    fn initialize(&self, params: &Value) -> Value {
+        let asked = params.get("protocolVersion").and_then(Value::as_str);
+        let version = asked
+            .filter(|asked| PROTOCOL_VERSIONS.contains(asked))
+            .unwrap_or(PROTOCOL_VERSIONS[0]);
+        json!({
+            "protocolVersion": version,
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "prompts": { "listChanged": false },
+                "resources": { "listChanged": false, "subscribe": false },
+            },
+            "serverInfo": {
+                "name": "ya",
+                "title": "your-accounting statements",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "instructions": WORKFLOW,
+        })
+    }
+
+    fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
+        let empty = Map::new();
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => &empty,
+            Some(Value::Object(args)) => args,
+            Some(_) => return Err((INVALID_PARAMS, "arguments must be an object".to_string())),
+        };
+        let outcome = match name {
+            "list_entities" => self.list_entities(),
+            "create_entity" => self.create_entity(args),
+            "list_accounts" => self.list_accounts(args),
+            "scan_statements" => self.scan_statements(args),
+            "create_account" => self.create_account(args),
+            "map_account" => self.map_account(args),
+            "import_statements" => self.import_statements(args),
+            _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
+        };
+        Ok(match outcome {
+            Ok(value) => tool_result(value, false),
+            Err(err) => tool_result(
+                json!({ "error": { "code": err.code, "message": err.message } }),
+                true,
+            ),
+        })
+    }
+
+    // ----- tools --------------------------------------------------------
+
+    fn list_entities(&self) -> Result<Value, AppError> {
+        let registry = self.books.registry()?;
+        let mut entities = Vec::new();
+        for entity in registry.list()? {
+            let accounts = registry
+                .open_checked(&entity.slug)
+                .ok()
+                .and_then(|(_, kernel)| kernel.list_financial_accounts().ok())
+                .map(|accounts| accounts.len());
+            entities.push(json!({
+                "slug": entity.slug,
+                "name": entity.name,
+                "accounts": accounts,
+            }));
+        }
+        Ok(json!({
+            "entities": entities,
+            "data_dir_has_config": self.books.config_path().is_file(),
+        }))
+    }
+
+    fn create_entity(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let name = text(args, "name")?;
+        let entity = self.books.registry()?.create_entity(name)?;
+        Ok(json!({ "entity": entity_json(&entity) }))
+    }
+
+    fn list_accounts(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let wanted = optional_text(args, "entity")?;
+        let registry = self.books.registry()?;
+        let entities = match wanted {
+            Some(slug) => vec![self.books.entity_kernel(slug)?.0],
+            None => registry.list()?,
+        };
+        let config = self.books.config()?;
+        let mut out = Vec::new();
+        for entity in entities {
+            let (entity, kernel) = self.books.entity_kernel(&entity.slug)?;
+            for listing in list_accounts(&kernel)? {
+                let mappings: Vec<Value> = config
+                    .iter()
+                    .flat_map(|config| config.account.iter())
+                    .filter(|row| {
+                        row.financial_account_id == listing.account.id
+                            && row.entity.as_deref().is_none_or(|slug| slug == entity.slug)
+                    })
+                    .map(|row| {
+                        json!({
+                            "bank": row.bank,
+                            "statement_kind": row.kind,
+                            "key": display_key(&row.key),
+                            "entity_named": row.entity.is_some(),
+                        })
+                    })
+                    .collect();
+                out.push(account_json(&entity, &listing, mappings));
+            }
+        }
+        Ok(json!({ "accounts": out }))
+    }
+
+    fn candidates(&self, args: &Map<String, Value>) -> Result<(Vec<Candidate>, u32), AppError> {
+        let mut paths = Vec::new();
+        if let Some(path) = optional_text(args, "path")? {
+            paths.push(PathBuf::from(path));
+        }
+        match args.get("paths") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let path = item
+                        .as_str()
+                        .ok_or_else(|| AppError::new("paths", "paths must be strings"))?;
+                    paths.push(PathBuf::from(path));
+                }
+            }
+            Some(_) => return Err(AppError::new("paths", "paths must be an array of strings")),
+        }
+        if paths.is_empty() {
+            return Err(AppError::new("path", "give a file or folder path"));
+        }
+        let recursive = flag(args, "recursive")?;
+        let found = discover(&self.roots, &paths, recursive)?;
+        Ok((found.files, found.ignored))
+    }
+
+    fn scan_statements(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let (files, ignored) = self.candidates(args)?;
+        let scanned = scan(&self.books, &files, self.bankstmt_cmd.as_deref())?;
+        Ok(scan_json(&scanned, ignored))
+    }
+
+    fn section_arg(&self, args: &Map<String, Value>) -> Result<Option<SectionRef>, AppError> {
+        let value = match args.get("section") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Object(value)) => value,
+            Some(_) => {
+                return Err(AppError::new(
+                    "section",
+                    "section must be {\"file\": \"...\", \"index\": n} from scan_statements",
+                ))
+            }
+        };
+        let file = text(value, "file")?;
+        let index = value
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| AppError::new("section", "section.index must be a number"))?;
+        Ok(Some(SectionRef {
+            file: PathBuf::from(file),
+            index,
+        }))
+    }
+
+    fn create_account(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let entity = text(args, "entity")?;
+        let reference = self.section_arg(args)?;
+        let section = match &reference {
+            Some(reference) => Some(resolve_section(
+                &self.books,
+                &self.roots,
+                &reference.file,
+                reference.index,
+                self.bankstmt_cmd.as_deref(),
+            )?),
+            None => None,
+        };
+        let last4 = match optional_text(args, "last4")? {
+            Some(last4) => last4.to_string(),
+            None => section
+                .as_ref()
+                .and_then(|section| section.last4.clone())
+                .unwrap_or_default(),
+        };
+        let form = AccountForm {
+            name: text(args, "name")?.to_string(),
+            kind: text(args, "kind")?.to_string(),
+            tracking_mode: optional_text(args, "tracking_mode")?
+                .unwrap_or("transparent")
+                .to_string(),
+            institution: optional_text(args, "institution")?
+                .unwrap_or("")
+                .to_string(),
+            last4,
+        };
+        let (entity, created) = create_and_map(&self.books, entity, &form, section.as_ref())?;
+        let (_, kernel) = self.books.entity_kernel(&entity.slug)?;
+        let listing = list_accounts(&kernel)?
+            .into_iter()
+            .find(|listing| listing.account.id == created.financial_account_id)
+            .ok_or_else(|| AppError::new("account", "the new account cannot be read back"))?;
+        let mappings = section
+            .iter()
+            .map(|section| {
+                json!({
+                    "bank": section.bank,
+                    "statement_kind": section.kind,
+                    "key": display_key(&section.key),
+                    "entity_named": true,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "account": account_json(&entity, &listing, mappings),
+            "mapped": section.is_some(),
+        }))
+    }
+
+    fn map_account(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let entity = text(args, "entity")?;
+        let id = text(args, "financial_account_id")?;
+        let reference = self
+            .section_arg(args)?
+            .ok_or_else(|| AppError::new("section", "give the section from scan_statements"))?;
+        let section = resolve_section(
+            &self.books,
+            &self.roots,
+            &reference.file,
+            reference.index,
+            self.bankstmt_cmd.as_deref(),
+        )?;
+        let entity = map_existing(&self.books, entity, id, &section)?;
+        Ok(json!({
+            "mapped": {
+                "entity": entity.slug,
+                "financial_account_id": id,
+                "bank": section.bank,
+                "statement_kind": section.kind,
+                "key": display_key(&section.key),
+            }
+        }))
+    }
+
+    fn import_statements(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let (files, ignored) = self.candidates(args)?;
+        if flag(args, "dry_run")? {
+            let scanned = scan(&self.books, &files, self.bankstmt_cmd.as_deref())?;
+            let mut value = scan_json(&scanned, ignored);
+            value["dry_run"] = json!(true);
+            return Ok(value);
+        }
+        let routed = import(&self.books, &files, self.bankstmt_cmd.as_deref())?;
+        Ok(import_json(&files, &routed, ignored))
+    }
+}
+
+struct SectionRef {
+    file: PathBuf,
+    index: usize,
+}
+
+// ----- JSON shapes ------------------------------------------------------
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn tool_result(value: Value, is_error: bool) -> Value {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": value,
+        "isError": is_error,
+    })
+}
+
+fn text<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str, AppError> {
+    optional_text(args, name)?
+        .ok_or_else(|| AppError::new("arguments", format!("{name} is required")))
+}
+
+fn optional_text<'a>(
+    args: &'a Map<String, Value>,
+    name: &str,
+) -> Result<Option<&'a str>, AppError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(AppError::new(
+            "arguments",
+            format!("{name} must be a string"),
+        )),
+    }
+}
+
+fn flag(args: &Map<String, Value>, name: &str) -> Result<bool, AppError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(AppError::new(
+            "arguments",
+            format!("{name} must be true or false"),
+        )),
+    }
+}
+
+fn entity_json(entity: &RegisteredEntity) -> Value {
+    json!({ "slug": entity.slug, "name": entity.name })
+}
+
+fn account_json(
+    entity: &RegisteredEntity,
+    listing: &AccountListing,
+    mappings: Vec<Value>,
+) -> Value {
+    let account = &listing.account;
+    json!({
+        "entity": entity.slug,
+        "financial_account_id": account.id,
+        "name": account.name,
+        "kind": account.kind,
+        "currency": account.currency,
+        "tracking_mode": account.tracking_mode,
+        "institution": account.institution,
+        "last4": account.last4,
+        "ledger_accounts": listing.ledger.iter().map(|ledger| json!({
+            "id": ledger.id,
+            "name": ledger.name,
+            "account_type": ledger.account_type,
+            "kind": ledger.kind,
+        })).collect::<Vec<_>>(),
+        "mappings": mappings,
+    })
+}
+
+fn path_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
+    let mut totals = Map::new();
+    let mut bump = |status: &str| {
+        let count = totals.get(status).and_then(Value::as_u64).unwrap_or(0) + 1;
+        totals.insert(status.to_string(), json!(count));
+    };
+    let mut out = Vec::new();
+    for file in files {
+        let mut sections = Vec::new();
+        for scanned in &file.sections {
+            let section = &scanned.section;
+            let mut value = json!({
+                "section": { "file": path_text(&file.path), "index": scanned.index },
+                "bank": section.bank,
+                "layout": section.layout,
+                "statement_kind": section.kind,
+                "product": section.product,
+                "key": display_key(&section.key),
+                "last4": section.last4,
+                "period": { "start": section.period_start, "end": section.period_end },
+                "transactions": section.transactions,
+                "suggested_kind": scanned.suggested_kind,
+            });
+            let status = match &scanned.target {
+                SectionTarget::Unmapped => "unmapped",
+                SectionTarget::Ambiguous => "ambiguous_mapping",
+                SectionTarget::Broken { column, message } => {
+                    value["problem"] = json!({ "column": column, "message": message });
+                    "mapping_broken"
+                }
+                SectionTarget::Mapped {
+                    entity,
+                    financial_account_id,
+                    account_name,
+                    account_kind,
+                    tracking_mode,
+                } => {
+                    value["mapped_to"] = json!({
+                        "entity": entity.slug,
+                        "financial_account_id": financial_account_id,
+                        "name": account_name,
+                        "kind": account_kind,
+                        "tracking_mode": tracking_mode,
+                    });
+                    match &scanned.state {
+                        ImportState::NotChecked => "mapped",
+                        ImportState::Ready(preview) | ImportState::AlreadyImported(preview) => {
+                            value["would_import"] = json!({
+                                "new": preview.new,
+                                "revised": preview.revised,
+                                "unchanged": preview.unchanged,
+                                "closing_already_recorded": preview.closings_recorded == preview.sections,
+                            });
+                            if matches!(scanned.state, ImportState::AlreadyImported(_)) {
+                                "already_imported"
+                            } else {
+                                "ready"
+                            }
+                        }
+                        ImportState::WouldFail { column, message } => {
+                            value["problem"] = json!({ "column": column, "message": message });
+                            "would_fail"
+                        }
+                    }
+                }
+            };
+            value["status"] = json!(status);
+            bump(status);
+            sections.push(value);
+        }
+        let mut entry = json!({
+            "file": path_text(&file.path),
+            "format": file.format.as_str(),
+            "sections": sections,
+        });
+        if let Some((column, message)) = &file.error {
+            entry["error"] = json!({ "column": column, "message": message });
+            bump("file_error");
+        }
+        out.push(entry);
+    }
+    json!({
+        "files": out,
+        "summary": Value::Object(totals),
+        "ignored_files": ignored,
+    })
+}
+
+fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Value {
+    let mut totals = Map::new();
+    let mut bump = |status: &str| {
+        let count = totals.get(status).and_then(Value::as_u64).unwrap_or(0) + 1;
+        totals.insert(status.to_string(), json!(count));
+    };
+    let mut out = Vec::new();
+    let mut routed = routed.iter();
+    for file in files {
+        if file.format == Format::Unsupported {
+            bump("file_error");
+            out.push(json!({
+                "file": path_text(&file.path),
+                "format": file.format.as_str(),
+                "error": { "column": "unsupported_format", "message": "QFX, OFX, QBO and CSV are not imported yet" },
+                "sections": [],
+            }));
+            continue;
+        }
+        let Some(result) = routed.next() else {
+            continue;
+        };
+        let sections: Vec<Value> = result
+            .sections
+            .iter()
+            .map(|section| {
+                let mut value = json!({
+                    "section": { "file": path_text(&result.path), "index": section.section },
+                    "bank": section.bank,
+                    "statement_kind": section.kind,
+                    "product": section.product,
+                    "key": display_key(&section.key),
+                    "last4": section.last4,
+                    "entity": section.entity.as_ref().map(|entity| entity.slug.clone()),
+                });
+                let status = match &section.status {
+                    SectionStatus::Imported {
+                        inserted,
+                        revised,
+                        unchanged,
+                    } => {
+                        value["counts"] = json!({
+                            "inserted": inserted, "revised": revised, "unchanged": unchanged,
+                        });
+                        "imported"
+                    }
+                    SectionStatus::Skipped => "skipped_already_imported",
+                    SectionStatus::Unmapped => "unmapped",
+                    SectionStatus::Failed { column, message } => {
+                        value["problem"] = json!({ "column": column, "message": message });
+                        "failed"
+                    }
+                };
+                value["status"] = json!(status);
+                bump(status);
+                value
+            })
+            .collect();
+        let mut entry = json!({
+            "file": path_text(&result.path),
+            "format": file.format.as_str(),
+            "sections": sections,
+        });
+        if let Some((column, message)) = &result.error {
+            entry["error"] = json!({ "column": column, "message": message });
+            bump("file_error");
+        }
+        out.push(entry);
+    }
+    json!({
+        "files": out,
+        "summary": Value::Object(totals),
+        "ignored_files": ignored,
+        "dry_run": false,
+    })
+}
+
+// ----- catalog ----------------------------------------------------------
+
+fn section_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "A statement account section, exactly as scan_statements returned it in `section`.",
+        "properties": {
+            "file": { "type": "string" },
+            "index": { "type": "integer", "minimum": 0 },
+        },
+        "required": ["file", "index"],
+        "additionalProperties": false,
+    })
+}
+
+fn paths_properties() -> Value {
+    json!({
+        "path": { "type": "string", "description": "A statement file or a folder, inside an import root." },
+        "paths": { "type": "array", "items": { "type": "string" }, "description": "Several files or folders." },
+        "recursive": { "type": "boolean", "description": "Walk sub-folders too. Default false." },
+    })
+}
+
+pub fn tools() -> Value {
+    let kinds: Vec<&str> = KINDS.iter().map(|(kind, _)| *kind).collect();
+    let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
+    let write = json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false });
+    let scan_props = paths_properties();
+    let mut import_props = paths_properties();
+    import_props["dry_run"] = json!({ "type": "boolean", "description": "Report what would happen, write nothing. Default false." });
+    json!([
+        {
+            "name": "list_entities",
+            "title": "List entities",
+            "description": "List the entities (separate sets of books) in this data directory. There may be none yet.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": read_only,
+        },
+        {
+            "name": "create_entity",
+            "title": "Create entity",
+            "description": "Create an entity (its own database). Only with a name the owner gave you; never invent one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 120 } },
+                "required": ["name"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "list_accounts",
+            "title": "List accounts",
+            "description": "List financial accounts with kind, tracking mode, institution, last 4, ledger accounts and statement mappings. Optionally one entity.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "entity": { "type": "string", "description": "Entity slug." } },
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "scan_statements",
+            "title": "Scan statements",
+            "description": "Read-only. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, product, statement kind, last 4, period, transaction count, mapping (entity and account) and dedupe state (ready, already_imported, would_fail, unmapped). PDFs are extracted into the data directory; books and mappings are not written.",
+            "inputSchema": { "type": "object", "properties": scan_props, "additionalProperties": false },
+            "annotations": read_only,
+        },
+        {
+            "name": "create_account",
+            "title": "Create account",
+            "description": "Create a financial account in an entity (a transparent one also gets its backing ledger account) and, with `section`, map that statement section to it. Ask the owner for the entity, name and kind first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Owning entity slug, confirmed by the owner." },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "kind": { "type": "string", "enum": kinds },
+                    "tracking_mode": { "type": "string", "enum": ["transparent", "black_box"], "description": "black_box only for brokerage and cash. Default transparent." },
+                    "institution": { "type": "string", "maxLength": 120 },
+                    "last4": { "type": "string", "pattern": "^[0-9]{4}$", "description": "Defaults to the section's last 4." },
+                    "section": section_schema(),
+                },
+                "required": ["entity", "name", "kind"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "map_account",
+            "title": "Map statement section",
+            "description": "Map a statement section to an existing financial account (for example the same account in a new statement layout). Refused if the section is already mapped.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string" },
+                    "financial_account_id": { "type": "string" },
+                    "section": section_schema(),
+                },
+                "required": ["entity", "financial_account_id", "section"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "import_statements",
+            "title": "Import statements",
+            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead.",
+            "inputSchema": { "type": "object", "properties": import_props, "additionalProperties": false },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+        },
+    ])
+}
+
+fn prompts() -> Value {
+    json!([{
+        "name": "import_statements_workflow",
+        "title": "Import a folder of statements",
+        "description": "Walk a statement folder with the owner: scan, ask only what cannot be inferred, map, import.",
+        "arguments": [{ "name": "folder", "description": "Folder to import, inside an import root.", "required": false }],
+    }])
+}
+
+fn get_prompt(params: &Value) -> Result<Value, (i64, String)> {
+    if params.get("name").and_then(Value::as_str) != Some("import_statements_workflow") {
+        return Err((INVALID_PARAMS, "unknown prompt".to_string()));
+    }
+    let folder = params
+        .pointer("/arguments/folder")
+        .and_then(Value::as_str)
+        .unwrap_or("the folder the owner names");
+    Ok(json!({
+        "description": "Import a folder of statements with ya",
+        "messages": [{
+            "role": "user",
+            "content": {
+                "type": "text",
+                "text": format!("Import the statements in {folder} with the ya tools, following this workflow.\n\n{WORKFLOW}"),
+            },
+        }],
+    }))
+}
+
+fn read_resource(params: &Value) -> Result<Value, (i64, String)> {
+    match params.get("uri").and_then(Value::as_str) {
+        Some(uri @ "ya://docs/statement-workflow") => Ok(json!({
+            "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": WORKFLOW }],
+        })),
+        _ => Err((INVALID_PARAMS, "unknown resource".to_string())),
+    }
+}

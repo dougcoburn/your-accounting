@@ -2,6 +2,9 @@
 //!
 //! - `ya init`: create the data directory and the (empty) entity registry.
 //! - `ya serve [--port N]`: the local web UI on http://127.0.0.1:N (default 5170).
+//! - `ya mcp [--root <dir>]...`: an MCP server on stdio for agent harnesses.
+//!   Statement paths must be inside a `--root` or a `YA_IMPORT_ROOTS` entry
+//!   (`:`-separated). Stdout is protocol only.
 //! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`: each account
 //!   section goes to the entity that owns its mapped account; `--entity` is the
 //!   default for rows written without an entity.
@@ -13,11 +16,13 @@ use std::process::ExitCode;
 use statement_adapter::load_config;
 use ya_app::accounts::display_key;
 use ya_app::http::{bind, serve};
+use ya_app::intake::Roots;
+use ya_app::mcp::Server;
 use ya_app::registry::Registry;
 use ya_app::routing::{import_routed, SectionStatus};
 use ya_app::web::App;
 
-const USAGE: &str = "usage: ya init | ya serve [--port N] | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...";
+const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...";
 const DEFAULT_PORT: u16 = 5170;
 
 fn main() -> ExitCode {
@@ -25,6 +30,7 @@ fn main() -> ExitCode {
     match args.next().as_deref() {
         Some("init") => init(),
         Some("serve") => serve_cmd(args.collect()),
+        Some("mcp") => mcp_cmd(args.collect()),
         Some("import-statements") => import(args.collect()),
         _ => {
             eprintln!("{USAGE}");
@@ -99,6 +105,62 @@ fn serve_cmd(args: Vec<String>) -> ExitCode {
     println!("ya serve: open http://127.0.0.1:{port}/ (Ctrl-C to stop)");
     serve(listener, |request| app.handle(request));
     ExitCode::SUCCESS
+}
+
+fn mcp_cmd(args: Vec<String>) -> ExitCode {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match (arg.as_str(), arg.strip_prefix("--root=")) {
+            (_, Some(value)) => roots.push(PathBuf::from(value)),
+            ("--root", None) => match iter.next() {
+                Some(value) => roots.push(PathBuf::from(value)),
+                None => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(1);
+                }
+            },
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(value) = env::var_os("YA_IMPORT_ROOTS") {
+        roots.extend(env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()));
+    }
+    if roots.is_empty() {
+        eprintln!(
+            "column=root: ya mcp needs at least one import root: --root <dir> or YA_IMPORT_ROOTS"
+        );
+        return ExitCode::from(1);
+    }
+    let roots = match Roots::new(&roots) {
+        Ok(roots) => roots,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let dir = data_dir();
+    if let Err(err) = Registry::open(&dir) {
+        eprintln!("{err}");
+        return ExitCode::from(1);
+    }
+    eprintln!(
+        "ya mcp: ready on stdio; import roots={}",
+        roots.paths().len()
+    );
+    let server = Server::new(dir, roots);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    match server.run(stdin.lock(), stdout.lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("column=stdio");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn import(args: Vec<String>) -> ExitCode {

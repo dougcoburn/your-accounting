@@ -84,6 +84,10 @@ entity = "example-household"
 
 AFCU statements print account headings without numbers, so the extractor needs `local-data/local/accounts.toml` to map each heading to a stable key (see `tools/bankstmt/README.md`). **Extractor map** lists the heading entries (key, last 4, and whether an OFX bank id is set, never its value) and adds or updates one. Other entries are kept as they are. The file is written with mode 600. If the file uses TOML the page cannot round-trip, the page shows it read-only; edit it by hand.
 
+## Import through an agent: `ya mcp`
+
+`ya mcp --root <statements folder>` is an MCP server on stdio for Cursor, Claude Code or another agent harness. The agent scans a folder, asks you which entity owns each new account and what to call it, creates and maps accounts, and imports, using the same rules as the upload page. Paths outside the import roots are refused. Setup, registration snippets and the tool list are in [`docs/MCP.md`](MCP.md).
+
 ## Import from the command line (optional)
 
 ```bash

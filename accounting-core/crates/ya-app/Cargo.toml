@@ -3,11 +3,12 @@ name = "ya-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local application layer: entity registry, account setup, and the ya serve web UI"
+description = "Local application layer: entity registry, account setup, the ya serve web UI and the ya mcp server"
 
 [dependencies]
 accounting-kernel.workspace = true
 rusqlite.workspace = true
+serde_json = "=1.0.138"
 statement-adapter = { path = "../statement-adapter" }
 
 [lints]
