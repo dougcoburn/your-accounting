@@ -1,6 +1,6 @@
-# ADR 0013: Contributions are single-entity recipes; forgiveness by direction; net settlement is display-only in v1; black-box categories
+# ADR 0013: Contributions are single-entity recipes; forgiveness by direction; open recipe instances are the reimbursement list; net settlement is display-only in v1; black-box categories
 
-Status: Accepted (Doug, 2026-11-28, relayed by Captain after the 2026-11-28 architecture review, findings 1, 2 and 7; addenda the same day: net-settlement commit deferred, forgiveness policy, forgiveness by direction, black-box booking)
+Status: Accepted (Doug, 2026-11-28, relayed by Captain after the 2026-11-28 architecture review, findings 1, 2 and 7; addenda the same day: net-settlement commit deferred, forgiveness policy, forgiveness by direction, black-box booking, reimbursement model)
 
 ## Context
 PR #86 added two glossary terms: **Household contributions** (non-taxable income in Household) and **Owner contributions** (equity in a business entity such as Dragonfly). The review found that the contributing entity's side was undefined. Doug is an entity with books, so his outflow, or a paycheck share deposited into a Household account, had no recipe in his own books and would stay in his Worklist. The review also asked how a net settlement of claims running in both directions is booked without a clearing account.
@@ -46,18 +46,26 @@ _Synthetic example_: Doug moves 500 from Checking D (Doug) to Checking A (Househ
 - **One-entity viewers.** A viewer who can see only one entity sees only that entity's half, with the other entity shown as a Party (ADR 0003). The recipe check reports the other half as "counterpart not visible", which is information, not a failure. _Synthetic_: Household forgives Dragonfly 300. A Dragonfly-only viewer sees "Dr AP / Household 300, Cr Owner contributions 300; counterparty: Household (party)" and no Household accounts. A Household-only viewer sees "Dr Investment in Dragonfly 300, Cr AR / Dragonfly 300; counterparty: Dragonfly (party)".
 - Parties without books (Esther, Acme Corp) keep ADR 0001's rule: the user picks the treatment at decision time, and only the visible entity's half exists.
 
-### 4. Net settlement: AR/AP halves, no clearing account (commit deferred; v1 is display-only)
-- **v1 posts nothing** (addendum, Doug 2026-11-28). The app shows the proposed net settlement: both entities' AR/AP halves and the net remainder, as a preview only. Claims are settled in v1 only by reimbursement payments or forgiveness.
-- The rest of this section is the design a **future** net-settlement commit must follow. It is not v1 scope.
-- A net settlement is a cross-entity recipe per ADR 0004: two halves linked by one `recipe_instance_id`.
-- Each half offsets the claims in its own books: Dr AP / <other entity>, Cr AR / <other entity> for the offset amount. No cash moves for the offset and no `clearing` ledger account is used. The net remainder is a normal reimbursement payment, either in the same instance or a later one.
-- Normative conditions a future net-settlement commit must satisfy (numbered in the SPEC invariant series; **deferred, not v1**, and not enforced until that commit is built):
-  - **INV-021 (claim-linked AR/AP rows).** Every posting on a `receivable` or `payable` ledger account carries the amount it opens, settles, offsets or writes off on one specific Reimbursement claim, and links to that claim and through it to the purchase item it reimburses. This holds on the payable side too: a payment made out of AP links each AP posting to the claim it pays. A payment or offset that touches several claims has one AR/AP posting per claim.
-  - **INV-022 (completed net settlement zeroes the pair).** A net settlement that completes the reimbursements between two entities leaves each entity's AR/AP balance with that counterparty at exactly zero, per currency, once its halves commit.
-  - **INV-023 (no orphan residual).** For each counterparty and currency, an entity's AR/AP balance equals the sum of the remaining amounts of its open claims with that counterparty. No residual (synthetic: 0.30) may carry from month to month disconnected from its claim.
-- Enforcement placement when built (reversible default): INV-021 by the commit validator for the settlement and reconciliation context (U19 family); INV-022 by the cross-entity recipe writer before it writes and by the recipe check after; INV-023 as a `doctor` finding and a month-end check. The storage mapping is not decided here (see Open questions).
+### 4. Reimbursement model: open recipe instances (Doug 2026-11-28, 9:49–9:54pm)
+- **Halves commit immediately.** Each half of a cross-entity recipe commits in its own entity database as soon as it is written, as today (ADR 0004).
+- **The instance stays Open until it nets to zero.** A cross-entity recipe instance whose halves open AR/AP (a **claim instance**, e.g. "Household pays Dragonfly's insurance") stays **Open**, with no time limit, until each entity's AR/AP attributed to that instance nets to exactly zero per currency. Only then can it be marked **Completed**.
+- **Open recipe instances are the unreimbursed list.** There is no separate claims list. The Open reimbursements panel lists Open claim instances.
+- **The claim link stays at event and recipe-instance level** (no posting-level link). A claim (`obligations`) is opened by an event of the instance (`opened_event_id`); a settlement event (payment, forgiveness, or later offset) names the claim(s) and amounts it settles in `obligation_settlements` rows, which link to events. A settlement event's own two halves are still paired by their own recipe-instance id for the missing-counterpart check (ADR 0004); which instance(s) they complete is recorded by those settlement rows.
+- Normative rules (SPEC invariant series):
+  - **INV-021 (event-level claim attribution).** Every event that posts to a `receivable` or `payable` ledger account either opens claim(s) of a claim instance or settles claim(s) through `obligation_settlements` rows. For each counterparty and currency, the event's net AR/AP equals the sum of the amounts it opens or settles, so all of its AR/AP is attributed to specific claim instances.
+  - **INV-022 (completion only at zero).** A claim instance can be marked Completed only when, in each entity, the AR/AP attributed to it nets to exactly zero per currency. There is no time limit, and no automatic completion or write-off.
+  - **INV-023 (no orphan residual).** For each counterparty and currency, an entity's AR/AP balance equals the sum of the attributed nets of its Open claim instances. No residual (synthetic: 0.30) may exist outside an Open instance.
+- Enforcement (reversible default): INV-021 by the settlement and reconciliation context at commit (U19 family); INV-022 by the application when marking Completed; INV-023 as a `doctor` finding. The Completed mark is an append-only row written by the cross-entity recipes context; its table is specified with the build.
+- **Health check.** An Open instance is not a missing half and has no 7-day warning: the orphaned-for-7-days rule (ADR 0004) applies only to missing halves.
+- **Settlement kinds:** `payment` and `forgiveness` (v1), and **`offset`**: decided, deferred with the net-settlement commit, not v1.
 
-_Synthetic example_ (future commit; in v1 this is a preview only): Claim 1: Doug owes Household 100. Claim 2: Household owes Doug 40. Household's half: Dr AP / Doug 40 (claim 2), Cr AR / Doug 40 (claim 1). Doug's half mirrors it. A payment of 60 from Doug then settles claim 1's remaining 60. Afterwards both entities' AR/AP with each other are 0, and every AR/AP row names claim 1 or claim 2.
+_Synthetic example_ (v1): Household pays 120 of Dragonfly's insurance (instance R1, Open). Dragonfly later repays 70, a payment event whose `obligation_settlements` row names R1's claim for 70; R1 stays Open with 50 attributed. A second payment of 50 brings R1 to zero in both entities, and R1 can be marked Completed.
+
+### 4a. Net settlement (target model; commit deferred, v1 is display-only)
+- **v1 posts nothing.** The app shows a proposed net settlement as a preview only. In v1, claim instances complete only by payments or forgiveness.
+- **Target model:** a single net-settlement event, one half per entity paired by its own recipe-instance id, can complete **several** Open claim instances at once. For each instance it adds that instance's missing expected row, funded by cash and/or by offsetting claims in the other direction (what A owes B covers part of what B owes A). The offset portion posts Dr AP / <other entity>, Cr AR / <other entity> in each entity's books, with no clearing account; any cash portion is an ordinary payment line. Each completed instance gets `obligation_settlements` rows of kind `payment` (cash) or `offset`. INV-021 to INV-023 apply unchanged.
+
+_Synthetic example_ (target model; preview only in v1): instance R1, Doug owes Household 100; instance R2, Household owes Doug 40. One net-settlement event: 40 of R1 is offset against R2 (Dr AP / Cr AR in each entity, kind `offset`) and Doug pays 60 cash (kind `payment`). R1 and R2 both net to zero and can be marked Completed.
 
 ### 5. Black-box accounts: expense-like booking (Doug 2026-11-28, 9:10pm; supersedes the earlier relays of decision D)
 - Black-box accounts keep ADR 0005's **expense-like booking**. A black-box account has no tracking asset and no ledger account of its own; it always reads zero.
@@ -71,17 +79,15 @@ _Synthetic example_ (future commit; in v1 this is a preview only): Claim 1: Doug
 - No new recipe-check status and no change to `event_counterpart_expectations`.
 - Two new expense or asset categories per contributing pair (Household contribution, Investment in Dragonfly). Both are ordinary ledger accounts (ADR 0008).
 - The UX shows both halves of any cross-entity recipe in its journal preview, and only one entity's pair for a contribution.
-- `obligation_settlements` today links a claim to an **event**, not a posting, and has kinds `payment` and `forgiveness` only. INV-021 needs a posting-level link, and the offset needs a kind. Those schema changes wait for the deferred net-settlement commit; v1 needs neither.
-- The Open reimbursements panel needs a claim age and a ~3-month review prompt whose default action is reimburse; forgiveness is a secondary manual option that pre-fills the category by direction and, from Dragonfly, offers options (a) and (b) (§3). INV-024 blocks distributions above basis.
+- `obligation_settlements` keeps its event-level link (no posting-level link). The `offset` kind is added with the deferred net-settlement commit; v1 needs only `payment` and `forgiveness`. A Completed mark for claim instances is new (§4).
+- The Open reimbursements panel lists Open claim instances (§4) and needs an instance age and a ~3-month review prompt whose default action is reimburse; forgiveness is a secondary manual option that pre-fills the category by direction and, from Dragonfly, offers options (a) and (b) (§3). INV-024 blocks distributions above basis.
 - New categories: Owner distributions (equity, Dragonfly), Household gift (non-deductible expense, Household), Gift received — Household (non-taxable income, Doug), and Black-box outflow / Black-box inflow per entity (§5).
 
 ## Open questions for Doug
-Deferred with the net-settlement commit (not needed for v1; one-way doors when that work starts):
-1. **Posting-level claim link.** Default proposal: add `posting_id` to `obligation_settlements` (one row per AR/AP posting) and record the opening AR/AP posting on `obligations`. This is a schema shape change on append-only tables.
-2. **Offset kind.** Default proposal: add settlement kind `offset` beside `payment` and `forgiveness`, rather than recording an offset as a `payment`.
+Only one, reversible and not a blocker:
+1. **Owner-share source.** Option (b) matches the forgiven balance per ownership share, but the docs do not define Dragonfly's owners or their shares. Where the shares are recorded (for example an entity setting in the registry, or derived from Owner contributions) is open; until then option (b) asks the reviewer for the matching amounts.
 
-Open, reversible:
-3. **Owner-share source (reversible, not a blocker).** Option (b) matches the forgiven balance per ownership share, but the docs do not define Dragonfly's owners or their shares. Where the shares are recorded (for example an entity setting in the registry, or derived from Owner contributions) is open; until then option (b) asks the reviewer for the matching amounts.
+Decided and removed: the posting-level claim link (dropped; the link stays event- and instance-level) and the `offset` kind (decided, deferred with the net-settlement commit).
 
 ## Alternatives considered
 - **Contributions as cross-entity recipes with equity or expense lines as intercompany.** Rejected: it widens the ADR 0004 intercompany definition and the recipe check for no gain, since nothing is owed back.
