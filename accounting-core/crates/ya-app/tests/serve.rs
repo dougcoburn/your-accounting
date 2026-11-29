@@ -109,7 +109,17 @@ fn post_form(app: &App, target: &str, form: &[(&str, &str)]) -> Response {
 }
 
 fn multipart(files: &[(&str, &[u8])]) -> Vec<u8> {
+    multipart_with(files, None)
+}
+
+fn multipart_with(files: &[(&str, &[u8])], entity: Option<&str>) -> Vec<u8> {
     let mut body = Vec::new();
+    if let Some(entity) = entity {
+        body.extend_from_slice(
+            format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"entity\"\r\n\r\n{entity}\r\n")
+                .as_bytes(),
+        );
+    }
     for (name, data) in files {
         body.extend_from_slice(
             format!(
@@ -124,13 +134,24 @@ fn multipart(files: &[(&str, &[u8])]) -> Vec<u8> {
     body
 }
 
-fn upload(app: &App, slug: &str, files: &[(&str, &[u8])]) -> Response {
+/// Upload with `default` as the default entity for new accounts ("" = none).
+fn upload(app: &App, default: &str, files: &[(&str, &[u8])]) -> Response {
     app.handle(&request(
         "POST",
-        &format!("/e/{slug}/upload"),
+        "/upload",
         Some(&format!("multipart/form-data; boundary={BOUNDARY}")),
-        multipart(files),
+        multipart_with(files, Some(default)),
     ))
+}
+
+fn observations(dir: &Path, slug: &str) -> i64 {
+    Registry::open(dir)
+        .expect("registry")
+        .open_checked(slug)
+        .expect("open")
+        .1
+        .observation_count()
+        .expect("count")
 }
 
 /// Hidden inputs of the first `<form>` whose action ends with `action` and
@@ -526,19 +547,17 @@ fn mapping_rows_route_to_their_entity() {
         );
         assert_eq!(response.status, 303, "{}", response.body_text());
     }
-    // october.json (key 1234) imports into the household only.
+    // october.json (key 1234) goes to the household whatever the default is.
     let ok = upload(
-        &app,
-        &household,
-        &[("october.json", &fixture("october.json"))],
-    );
-    assert!(ok.body_text().contains(">imported<"), "{}", ok.body_text());
-    let wrong = upload(
         &app,
         &business,
         &[("october.json", &fixture("october.json"))],
     );
-    assert!(wrong.body_text().contains("column=account"));
+    let html = ok.body_text();
+    assert!(html.contains(">imported<"), "{html}");
+    assert!(html.contains("<td>Example Household</td>"), "{html}");
+    assert_eq!(observations(tmp.path(), &household), 2);
+    assert_eq!(observations(tmp.path(), &business), 0);
     let business_page = get(&app, &format!("/e/{business}/accounts")).body_text();
     assert!(business_page.contains("example · deposit · 9999"));
     assert!(!business_page.contains("example · deposit · 1234"));
@@ -565,7 +584,7 @@ fn upload_json_with_unmapped_account_then_create_map_and_retry() {
     );
     assert!(tmp.path().join("inbox/unmapped.json").is_file());
 
-    let mut form = form_fields(&html, &format!("/e/{slug}/fix"), "value=\"create\"");
+    let mut form = form_fields(&html, "/fix", "value=\"create\"");
     assert!(form
         .iter()
         .any(|(k, v)| k == "files" && v == "unmapped.json"));
@@ -574,6 +593,7 @@ fn upload_json_with_unmapped_account_then_create_map_and_retry() {
         "the key is re-read from the file"
     );
     for (k, v) in [
+        ("entity", slug.as_str()),
         ("name", "Example Checking"),
         ("kind", "checking"),
         ("tracking_mode", "transparent"),
@@ -583,7 +603,7 @@ fn upload_json_with_unmapped_account_then_create_map_and_retry() {
         form.push((k.to_string(), v.to_string()));
     }
     let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let fixed = post_form(&app, &format!("/e/{slug}/fix"), &pairs);
+    let fixed = post_form(&app, "/fix", &pairs);
     assert_eq!(fixed.status, 200);
     let html = fixed.body_text();
     assert!(html.contains("Mapped example deposit 9999"), "{html}");
@@ -659,7 +679,7 @@ fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
         .is_file());
     assert!(!html.contains("Acme Corp payroll"));
 
-    let form = form_fields(&html, &format!("/e/{slug}/fix"), "value=\"existing\"");
+    let form = form_fields(&html, "/fix", "value=\"existing\"");
     let registry = Registry::open(tmp.path()).expect("registry");
     let id = registry
         .open_checked(&slug)
@@ -670,8 +690,9 @@ fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
         .id
         .clone();
     let mut pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    pairs.push(("financial_account_id", &id));
-    let fixed = post_form(&app, &format!("/e/{slug}/fix"), &pairs);
+    let target = format!("{slug}|{id}");
+    pairs.push(("target", &target));
+    let fixed = post_form(&app, "/fix", &pairs);
     let html = fixed.body_text();
     assert!(html.contains("Mapped example deposit 1234"), "{html}");
     assert!(html.contains(">imported<"));
@@ -683,11 +704,7 @@ fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
     assert_eq!(config.account[0].financial_account_id, id);
 
     // A tampered retry naming a file outside the inbox is refused.
-    let bad = post_form(
-        &app,
-        &format!("/e/{slug}/retry"),
-        &[("files", "../accounts.toml")],
-    );
+    let bad = post_form(&app, "/retry", &[("files", "../accounts.toml")]);
     assert_eq!(bad.status, 400);
 }
 
@@ -894,4 +911,202 @@ fn request_reader_parses_a_body() {
     assert_eq!(request.path, "/entities");
     assert_eq!(request.query, "x=1");
     assert_eq!(request.body, b"name=Acme+LLC");
+}
+
+// ----- per-account routing -------------------------------------------------
+
+fn map(app: &App, slug: &str, name: &str, kind: &str, statement_kind: &str, key: &str) {
+    let response = post_form(
+        app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", name),
+            ("kind", kind),
+            ("bank", "example"),
+            ("statement_kind", statement_kind),
+            ("key", key),
+        ],
+    );
+    assert_eq!(response.status, 303, "{}", response.body_text());
+}
+
+#[test]
+fn one_statement_lands_in_each_owning_entity() {
+    let tmp = Tmp::new("multi");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    map(
+        &app,
+        &business,
+        "Example Card",
+        "credit_card",
+        "card",
+        "5588",
+    );
+
+    let response = upload(
+        &app,
+        "",
+        &[("multi-account.json", &fixture("multi-account.json"))],
+    );
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_eq!(html.matches(">imported<").count(), 2, "{html}");
+    assert!(html.contains("example · deposit · 1234"));
+    assert!(html.contains("example · card · 5588"));
+    assert!(html.contains("<td>Example Household</td>"));
+    assert!(html.contains("<td>Acme LLC</td>"));
+    assert!(!html.contains("Unmapped accounts"));
+    assert!(!html.contains("Acme Corp payroll") && !html.contains("Example Hardware"));
+    assert_eq!(observations(tmp.path(), &household), 2);
+    assert_eq!(observations(tmp.path(), &business), 1);
+
+    let again = upload(
+        &app,
+        "",
+        &[("multi-account.json", &fixture("multi-account.json"))],
+    );
+    assert_eq!(again.body_text().matches(">skipped<").count(), 2);
+}
+
+#[test]
+fn an_unmapped_section_offers_create_and_map_while_the_rest_imports() {
+    let tmp = Tmp::new("multi-unmapped");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &household,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+
+    let html = upload(
+        &app,
+        &business,
+        &[("multi-account.json", &fixture("multi-account.json"))],
+    )
+    .body_text();
+    assert_eq!(html.matches(">imported<").count(), 1, "{html}");
+    assert!(html.contains("Unmapped accounts"));
+    assert!(html.contains("<strong>example · card · 5588</strong>"));
+    assert!(
+        html.contains("<option value=\"acme-llc\" selected>Acme LLC</option>"),
+        "the default entity is preselected for create-and-map"
+    );
+    assert_eq!(observations(tmp.path(), &household), 2);
+    assert_eq!(observations(tmp.path(), &business), 0);
+
+    let mut form = form_fields(&html, "/fix", "value=\"create\"");
+    assert!(form.iter().any(|(k, v)| k == "account" && v == "1"));
+    for (k, v) in [
+        ("entity", "acme-llc"),
+        ("name", "Example Card"),
+        ("kind", "credit_card"),
+        ("tracking_mode", "transparent"),
+        ("last4", "5588"),
+    ] {
+        form.push((k.to_string(), v.to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let fixed = post_form(&app, "/fix", &pairs).body_text();
+    assert!(
+        fixed.contains("Mapped example card 5588 to acme-llc"),
+        "{fixed}"
+    );
+    assert!(
+        fixed.contains(">skipped<"),
+        "the checking section was already imported"
+    );
+    assert!(fixed.contains(">imported<"), "{fixed}");
+    assert_eq!(observations(tmp.path(), &business), 1);
+    let config = load_config(&tmp.path().join("accounts.toml")).expect("config");
+    let card = config
+        .account
+        .iter()
+        .find(|row| row.key == "5588")
+        .expect("card row");
+    assert_eq!(card.entity.as_deref(), Some("acme-llc"));
+}
+
+#[test]
+fn upload_without_a_default_entity_routes_by_mapping() {
+    let tmp = Tmp::new("no-default");
+    let app = app(tmp.path());
+    let _household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    map(
+        &app,
+        &business,
+        "Example Checking",
+        "checking",
+        "deposit",
+        "1234",
+    );
+    let page = get(&app, "/upload");
+    assert_eq!(page.status, 200);
+    assert!(page
+        .body_text()
+        .contains("<option value=\"\" selected>(none)</option>"));
+    let html = upload(&app, "", &[("october.json", &fixture("october.json"))]).body_text();
+    assert!(html.contains(">imported<"), "{html}");
+    assert!(html.contains("<td>Acme LLC</td>"));
+    assert_eq!(observations(tmp.path(), &business), 2);
+    // The old per-entity upload URL now points at the shared page.
+    let old = get(&app, &format!("/e/{business}/upload"));
+    assert_eq!(old.header("location"), Some("/upload?entity=acme-llc"));
+}
+
+#[test]
+fn a_mapping_row_without_entity_needs_a_default_when_several_exist() {
+    let tmp = Tmp::new("legacy-row");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    create_entity(&app, "Acme LLC");
+    let id = {
+        let registry = Registry::open(tmp.path()).expect("registry");
+        let (_, mut kernel) = registry.open_checked(&household).expect("open");
+        create_account(
+            &mut kernel,
+            &AccountForm {
+                name: "Example Checking".to_string(),
+                kind: "checking".to_string(),
+                tracking_mode: String::new(),
+                institution: String::new(),
+                last4: String::new(),
+            },
+        )
+        .expect("account")
+        .financial_account_id
+    };
+    fs::write(
+        tmp.path().join("accounts.toml"),
+        format!(
+            "feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFEED\"\nfeed_name = \"Bank statements\"\n\n\
+[[account]]\nbank = \"example\"\nkind = \"deposit\"\nkey = \"1234\"\nfinancial_account_id = \"{id}\"\n"
+        ),
+    )
+    .expect("legacy config");
+    let html = upload(&app, "", &[("october.json", &fixture("october.json"))]).body_text();
+    assert!(html.contains("column=entity"), "{html}");
+    let html = upload(
+        &app,
+        &household,
+        &[("october.json", &fixture("october.json"))],
+    )
+    .body_text();
+    assert!(html.contains(">imported<"), "{html}");
+    assert_eq!(observations(tmp.path(), &household), 2);
 }

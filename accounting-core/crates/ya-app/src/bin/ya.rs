@@ -2,15 +2,19 @@
 //!
 //! - `ya init`: create the data directory and the (empty) entity registry.
 //! - `ya serve [--port N]`: the local web UI on http://127.0.0.1:N (default 5170).
-//! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`
+//! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`: each account
+//!   section goes to the entity that owns its mapped account; `--entity` is the
+//!   default for rows written without an entity.
 
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use statement_adapter::{import_statement_files, load_config, FileStatus};
+use statement_adapter::load_config;
+use ya_app::accounts::display_key;
 use ya_app::http::{bind, serve};
 use ya_app::registry::Registry;
+use ya_app::routing::{import_routed, SectionStatus};
 use ya_app::web::App;
 
 const USAGE: &str = "usage: ya init | ya serve [--port N] | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...";
@@ -132,61 +136,65 @@ fn import(args: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let registry = match Registry::open(&dir) {
-        Ok(registry) => registry,
+    let routed = match import_routed(&dir, &config, entity.as_deref(), &paths, None) {
+        Ok(routed) => routed,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);
         }
     };
-    let slug = match entity {
-        Some(slug) => slug,
-        None => match registry.list() {
-            Ok(list) if list.len() == 1 => list[0].slug.clone(),
-            Ok(list) if list.is_empty() => {
-                eprintln!("column=entity: no entity yet; run ya serve and create one");
-                return ExitCode::from(1);
-            }
-            Ok(_) => {
-                eprintln!("column=entity: more than one entity; pass --entity <slug>");
-                return ExitCode::from(1);
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::from(1);
-            }
-        },
-    };
-    let mut kernel = match registry.open_checked(&slug) {
-        Ok((_, kernel)) => kernel,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
+    let mut imported = 0;
+    let mut failed = false;
+    for file in &routed {
+        if let Some((_, message)) = &file.error {
+            failed = true;
+            eprintln!("file={} {message}", file.index);
+            continue;
         }
-    };
-    match import_statement_files(&mut kernel, &config, Some(&slug), &dir, &paths, None) {
-        Ok(results) => {
-            let mut imported = 0;
-            let mut failed = false;
-            for result in &results {
-                match &result.status {
-                    FileStatus::Imported { .. } | FileStatus::Skipped => imported += 1,
-                    FileStatus::Failed { message, .. } => {
-                        failed = true;
-                        eprintln!("file={} {message}", result.index);
-                    }
+        for section in &file.sections {
+            let entity = section
+                .entity
+                .as_ref()
+                .map(|entity| entity.slug.as_str())
+                .unwrap_or("-");
+            let key = display_key(&section.key);
+            match &section.status {
+                SectionStatus::Imported { .. } => {
+                    imported += 1;
+                    println!(
+                        "file={} section={} account_key={key} entity={entity} imported",
+                        file.index,
+                        section.section + 1
+                    );
+                }
+                SectionStatus::Skipped => {
+                    imported += 1;
+                    println!(
+                        "file={} section={} account_key={key} entity={entity} skipped",
+                        file.index,
+                        section.section + 1
+                    );
+                }
+                SectionStatus::Unmapped => {
+                    failed = true;
+                    eprintln!("file={} section={} account_key={key} column=account: map this account in ya serve", file.index, section.section + 1);
+                }
+                SectionStatus::Failed { message, .. } => {
+                    failed = true;
+                    eprintln!(
+                        "file={} section={} entity={entity} {}",
+                        file.index,
+                        section.section + 1,
+                        display_key(message)
+                    );
                 }
             }
-            println!("imported={imported}");
-            if failed {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
         }
-        Err(err) => {
-            eprintln!("{err}");
-            ExitCode::from(1)
-        }
+    }
+    println!("imported={imported}");
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }

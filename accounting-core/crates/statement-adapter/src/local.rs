@@ -48,7 +48,8 @@ pub struct ConfigAccount {
     pub key: String,
     pub financial_account_id: String,
     /// Registry slug of the entity database this row routes to. A row without
-    /// one applies to every entity (configs written before `ya serve`).
+    /// one (configs written before `ya serve`) binds in any single-kernel
+    /// import here; `ya` routes it to the default or only entity.
     pub entity: Option<String>,
 }
 
@@ -321,8 +322,61 @@ pub fn import_statement_paths(
     Ok(LocalOutcome { imported, errors })
 }
 
-/// `import_statement_paths` with one result per file. With `entity` set, only
-/// `[[account]]` rows for that entity (or with no entity) are bindings.
+/// One input file after extraction: the canonical JSON, or the column (and
+/// message) that stopped it. Nothing has been imported yet.
+#[derive(Debug, Clone)]
+pub struct ExtractedFile {
+    pub index: u32,
+    pub path: PathBuf,
+    pub json: Result<String, (String, String)>,
+}
+
+/// Expand directories, run the extractor on PDFs, and read every JSON. A
+/// missing extractor stops extraction for the remaining PDFs.
+pub fn extract_statement_files(
+    config: &ImportConfig,
+    data_dir: &Path,
+    paths: &[PathBuf],
+    command: Option<&str>,
+) -> Result<Vec<ExtractedFile>, ImportError> {
+    fs::create_dir_all(data_dir.join("inbox")).map_err(|_| ImportError::file("inbox"))?;
+    fs::create_dir_all(data_dir.join("extracted")).map_err(|_| ImportError::file("extracted"))?;
+    let files = expand(paths).map_err(|_| ImportError::file("path"))?;
+    let executable = resolve_command(config, command);
+    let mut out = Vec::with_capacity(files.len());
+    let mut tool_missing = false;
+    for (index, path) in files.iter().enumerate() {
+        let file_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let fail = |column: &str, message: String| Err((column.to_string(), message));
+        let json = if !path.exists() {
+            fail("missing", "column=missing".to_string())
+        } else if is_json(path) {
+            fs::read_to_string(path).or_else(|_| fail("json", "column=json".to_string()))
+        } else if tool_missing {
+            fail("extractor", "column=extractor".to_string())
+        } else {
+            match extract_pdf(&executable, config.bankstmt_debug, data_dir, path) {
+                Ok(extracted) => fs::read_to_string(extracted)
+                    .or_else(|_| fail("json", "column=json".to_string())),
+                Err(ExtractError::MissingTool) => {
+                    tool_missing = true;
+                    fail("extractor", SETUP_HINT.to_string())
+                }
+                Err(ExtractError::Column(column)) => fail(column, format!("column={column}")),
+            }
+        };
+        out.push(ExtractedFile {
+            index: file_no,
+            path: path.clone(),
+            json,
+        });
+    }
+    Ok(out)
+}
+
+/// `import_statement_paths` with one result per file, all into one kernel.
+/// With `entity` set, only `[[account]]` rows for that entity (or with no
+/// entity) are bindings.
 pub fn import_statement_files(
     kernel: &mut Kernel,
     config: &ImportConfig,
@@ -331,58 +385,26 @@ pub fn import_statement_files(
     paths: &[PathBuf],
     command: Option<&str>,
 ) -> Result<Vec<FileResult>, ImportError> {
-    fs::create_dir_all(data_dir.join("inbox")).map_err(|_| ImportError::file("inbox"))?;
-    fs::create_dir_all(data_dir.join("extracted")).map_err(|_| ImportError::file("extracted"))?;
-    let files = expand(paths).map_err(|_| ImportError::file("path"))?;
-    let executable = resolve_command(config, command);
+    let extracted = extract_statement_files(config, data_dir, paths, command)?;
     let bindings = bindings(config, entity);
-    let mut results = Vec::with_capacity(files.len());
-    let mut tool_missing = false;
-    for (index, path) in files.iter().enumerate() {
-        let file_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        let failed = |column: &str, message: String| FileResult {
-            index: file_no,
-            path: path.clone(),
-            status: FileStatus::Failed {
-                column: column.to_string(),
-                message,
-            },
-            unmapped: Vec::new(),
-        };
-        if !path.exists() {
-            results.push(failed("missing", "column=missing".to_string()));
-            continue;
-        }
-        let json_path = if is_json(path) {
-            path.clone()
-        } else if tool_missing {
-            results.push(failed("extractor", "column=extractor".to_string()));
-            continue;
-        } else {
-            match extract_pdf(&executable, config.bankstmt_debug, data_dir, path) {
-                Ok(extracted) => extracted,
-                Err(ExtractError::MissingTool) => {
-                    tool_missing = true;
-                    results.push(failed("extractor", SETUP_HINT.to_string()));
-                    continue;
-                }
-                Err(ExtractError::Column(column)) => {
-                    results.push(failed(column, format!("column={column}")));
-                    continue;
-                }
-            }
-        };
-        let json = match fs::read_to_string(&json_path) {
+    let mut results = Vec::with_capacity(extracted.len());
+    for file in extracted {
+        let json = match file.json {
             Ok(json) => json,
-            Err(_) => {
-                results.push(failed("json", "column=json".to_string()));
+            Err((column, message)) => {
+                results.push(FileResult {
+                    index: file.index,
+                    path: file.path,
+                    status: FileStatus::Failed { column, message },
+                    unmapped: Vec::new(),
+                });
                 continue;
             }
         };
         match import_one(kernel, config, &bindings, &json) {
             Ok(report) => results.push(FileResult {
-                index: file_no,
-                path: path.clone(),
+                index: file.index,
+                path: file.path,
                 status: if report.noop {
                     FileStatus::Skipped
                 } else {
@@ -401,16 +423,22 @@ pub fn import_statement_files(
                 } else {
                     Vec::new()
                 };
-                let mut result = failed(column, err.to_string());
-                result.unmapped = unmapped;
-                results.push(result);
+                results.push(FileResult {
+                    index: file.index,
+                    path: file.path,
+                    status: FileStatus::Failed {
+                        column: column.to_string(),
+                        message: err.to_string(),
+                    },
+                    unmapped,
+                });
             }
         }
     }
     Ok(results)
 }
 
-fn error_column(err: &ImportError) -> &'static str {
+pub fn error_column(err: &ImportError) -> &'static str {
     match err {
         ImportError::File { column } => column,
         ImportError::Accounts(faults) => faults

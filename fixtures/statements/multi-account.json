@@ -1,0 +1,91 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.1.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.combined",
+  "source": {
+    "sha256": "d6c1b7462133e5a75346271268f2075ffaeb411a92a759c308be92e4ef0815cd",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-10-01",
+    "end": "2026-10-31"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Checking",
+        "kind": "deposit",
+        "account_key": "1234",
+        "number_last4": "1234"
+      },
+      "period": {
+        "start": "2026-10-01",
+        "end": "2026-10-31"
+      },
+      "summary": {
+        "beginning_balance": "1100.00",
+        "ending_balance": "1160.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "55d5e10bdc12c7b70e0b365cea91277e",
+          "section": "deposits",
+          "date": "2026-09-02",
+          "description": "Acme Corp payroll",
+          "description_lines": [
+            "Acme Corp payroll"
+          ],
+          "amount": "100.00",
+          "direction": "credit"
+        },
+        {
+          "index": 1,
+          "transaction_id": "cad99505ced7876148d8779ac4ff8128",
+          "section": "purchases",
+          "date": "2026-10-03",
+          "description": "Example Hardware",
+          "description_lines": [
+            "Example Hardware"
+          ],
+          "amount": "40.00",
+          "direction": "debit",
+          "transaction_date": "2026-10-01"
+        }
+      ]
+    },
+    {
+      "account": {
+        "product": "Example Card",
+        "kind": "card",
+        "account_key": "5588",
+        "number_last4": "5588"
+      },
+      "period": {
+        "start": "2026-10-01",
+        "end": "2026-10-31"
+      },
+      "summary": {
+        "beginning_balance": "212.00",
+        "new_balance": "222.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "1a2b3c4d5e6f708192a3b4c5d6e7f804",
+          "section": "purchases",
+          "date": "2026-10-06",
+          "description": "Example Hardware",
+          "description_lines": [
+            "Example Hardware"
+          ],
+          "amount": "10.00",
+          "direction": "debit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}

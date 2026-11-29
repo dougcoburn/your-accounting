@@ -74,11 +74,11 @@ financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GACCT"
 entity = "example-household"
 ```
 
-`key` is the last 4, or `account_key` when the statement prints no last 4. `kind` is `deposit`, `loan`, or `card`. A row without `entity` (written before `ya serve`) applies to every entity. `ya serve` creates the file, with a fresh `feed_id`, the first time you map an account.
+`key` is the last 4, or `account_key` when the statement prints no last 4. `kind` is `deposit`, `loan`, or `card`. A row without `entity` (written before `ya serve`) routes to the default entity, or to the only entity when there is one. `ya serve` creates the file, with a fresh `feed_id`, the first time you map an account.
 
 ### Upload page
 
-Choose one or more PDF statements or extracted `bank-statement` JSON files. They are saved in `local-data/inbox/` and imported into the selected entity. Each file gets its own result: **imported** (new, revised and unchanged row counts), **skipped** (already imported, nothing changed), or an error column such as `column=account` (unmapped), `column=chain`, `column=extractor`, `column=reconciliation`, or `column=unsupported`. For an unmapped account the page offers **Create, map and retry** (prefilled from the statement's bank, kind and key) or **Map and retry** to an existing account; both write the row to `local-data/accounts.toml` and retry the whole upload.
+**Upload statements** in the header is one page for every entity; you do not pick an entity to import. Choose one or more PDF statements or extracted `bank-statement` JSON files. They are saved in `local-data/inbox/`. Each financial account belongs to exactly one entity, so each **account section** of a statement is imported into the entity that owns its mapped account (the `entity` of its row in `local-data/accounts.toml`). One statement with, for example, a checking section and a card section can therefore feed two entities. Each section commits on its own and gets its own result, with the entity it went to and its last 4 or key: **imported** (new, revised and unchanged row counts), **skipped** (already imported, nothing changed), or an error column such as `column=account` (unmapped), `column=chain` or `column=entity` (a row without `entity` when several entities exist and no default is picked). A file-level failure (`column=extractor`, `column=reconciliation`, `column=unsupported`) has no sections. For an unmapped section the page offers **Create, map and retry** in an entity you choose, prefilled from the statement's bank, kind and key, or **Map and retry** to an existing account in any entity; both write the row to `local-data/accounts.toml` and retry the whole upload. The optional **Default entity for new accounts** only preselects that entity in the create form (and is the entity for older rows that name none). Splitting a single transaction across entities is a recipe concern, not an import one.
 
 ### Extractor map page
 
@@ -88,11 +88,11 @@ AFCU statements print account headings without numbers, so the extractor needs `
 
 ```bash
 ./accounting-core/target/debug/ya import-statements statement.pdf
-./accounting-core/target/debug/ya import-statements --entity example-household local-data/inbox
-./accounting-core/target/debug/ya import-statements --entity acme-llc local-data/extracted/statement.json
+./accounting-core/target/debug/ya import-statements local-data/inbox
+./accounting-core/target/debug/ya import-statements --entity example-household local-data/extracted/statement.json
 ```
 
-`--entity` is required when more than one entity is registered. A PDF is copied into `local-data/inbox/` and extracted with:
+Each account section goes to the entity of its mapping row, as on the upload page, and is reported as `file=<n> section=<m> account_key=<last 4 or key> entity=<slug> imported|skipped`. `--entity` is only the entity for older rows that name none (needed when more than one entity exists). A PDF is copied into `local-data/inbox/` and extracted with:
 
 ```text
 bankstmt extract <pdf> -o local-data/extracted/<name>.json

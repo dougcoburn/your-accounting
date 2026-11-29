@@ -1069,3 +1069,39 @@ fn statement_accounts_lists_map_keys_only() {
     assert_eq!(accounts[0].last4.as_deref(), Some("9999"));
     assert!(!format!("{accounts:?}").contains("Acme Corp inflow"));
 }
+
+#[test]
+fn import_statement_sections_imports_only_the_chosen_sections() {
+    let tmp = Tmp::new("sections");
+    let mut kernel = open(tmp.path());
+    let (seq, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let json = fixture("multi-account.json");
+    let rows = [checking(ids[0].clone())];
+    let bound = bindings(&rows);
+    let request = |revision| ImportRequest {
+        json: &json,
+        feed_id: FEED,
+        feed_name: "Synthetic statements",
+        expected_revision: revision,
+        accounts: &bound,
+    };
+    // The whole document fails: the card section has no binding here.
+    let err = import_statement_json(&mut kernel, &request(seq)).expect_err("card unmapped");
+    assert!(err.to_string().contains("account_key=5588"));
+    let err = statement_adapter::import_statement_sections(&mut kernel, &request(seq), Some(&[2]))
+        .expect_err("out of range");
+    assert_eq!(err.to_string(), "column=section");
+    let report =
+        statement_adapter::import_statement_sections(&mut kernel, &request(seq), Some(&[0]))
+            .expect("checking only");
+    assert_eq!(report.inserted, 2);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+}

@@ -1,7 +1,8 @@
 # Synthetic account map. ya serve writes local-data/accounts.toml for you; this
 # file shows the format. Ids must be financial accounts that already exist in
-# the entity database named by entity (a registry slug; a row without entity
-# applies to every entity). key is the last 4, or account_key when the
+# the entity database named by entity (a registry slug). Each account section
+# of a statement is imported into its row's entity; a row without entity goes
+# to the default entity, or the only one. key is the last 4, or account_key when the
 # statement prints no last 4. kind is deposit, loan, or card.
 # BANKSTMT_CMD overrides bankstmt_cmd. bankstmt_debug passes the global --debug flag.
 
