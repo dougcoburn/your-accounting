@@ -197,6 +197,25 @@ class InspectFileTests(unittest.TestCase):
         data = b'{"_synthetic": true, "rows": []}\n'
         self.assertEqual(guard.inspect_file("docs/ok.json", data), [])
 
+    def test_json_schema_document_needs_no_marker(self) -> None:
+        data = b'{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object"}\n'
+        self.assertEqual(guard.inspect_file("schema/x-1.0.0.schema.json", data), [])
+
+    def test_json_schema_exemption_needs_name_and_meta(self) -> None:
+        schema = b'{"$schema": "https://json-schema.org/draft/2020-12/schema"}\n'
+        no_meta = b'{"$schema": "https://example.invalid/x", "rows": []}\n'
+        for path, data in (("schema/x.json", schema), ("schema/x.schema.json", no_meta)):
+            findings = guard.inspect_file(path, data)
+            self.assertTrue(any("missing synthetic marker" in f for f in findings), path)
+
+    def test_json_schema_lines_still_scanned(self) -> None:
+        data = (
+            '{"$schema": "https://json-schema.org/draft/2020-12/schema",\n'
+            f' "example": "{LONG_ACCT}"}}\n'
+        ).encode()
+        findings = guard.inspect_file("schema/x.schema.json", data)
+        self.assertTrue(findings)
+
 
 class AccountScanScopeTests(unittest.TestCase):
     def test_python_source_is_not_an_account_scan_target(self) -> None:

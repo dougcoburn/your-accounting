@@ -21,6 +21,11 @@ JSON
     example ``// # synthetic``. JSON arrays cannot carry the key, so they
     must use the comment form.
 
+JSON Schema
+    A ``*.schema.json`` file whose top-level ``$schema`` is a
+    json-schema.org URL is a schema, not data, and needs no marker. Its
+    lines are still scanned for account-number-like digit runs.
+
 Modes
 -----
   (default)   inspect staged paths (``git diff --cached``); for pre-commit
@@ -185,9 +190,18 @@ def has_synthetic_marker(path: str, text: str) -> bool:
             return True
         payload = _json_without_leading_comments(text)
         if payload is not None and isinstance(payload, dict):
-            return payload.get("_synthetic") is True
+            return payload.get("_synthetic") is True or _is_json_schema(path, payload)
         return False
     return True
+
+
+def _is_json_schema(path: str, payload: dict[str, object]) -> bool:
+    meta = payload.get("$schema")
+    return (
+        _posix(path).lower().endswith(".schema.json")
+        and isinstance(meta, str)
+        and meta.startswith("https://json-schema.org/")
+    )
 
 
 def _json_without_leading_comments(text: str) -> object | None:

@@ -998,8 +998,8 @@ fn extractor_failures_are_per_file_and_a_missing_tool_names_the_setup() {
     assert_eq!(missing.imported, 0);
     let hint = &missing.errors[0];
     assert!(hint.contains("uv tool install"));
-    assert!(hint.contains("Get the bank-statements checkout"));
-    assert!(hint.contains("m5-all-october-formats"));
+    assert!(hint.contains("./tools/bankstmt"));
+    assert!(hint.contains("docs/LOCAL_SETUP.md"));
     assert!(!hint.contains("Acme"));
 }
 

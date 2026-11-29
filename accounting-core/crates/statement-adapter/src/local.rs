@@ -2,8 +2,13 @@
 //! then import the canonical JSON. Already-extracted JSON is imported directly.
 //!
 //! The extractor command is `BANKSTMT_CMD`, then `bankstmt_cmd` in the config,
-//! then `bankstmt` on `PATH`. The argument shape is fixed:
-//! `bankstmt extract <pdf> -o <data>/extracted/<name>.json`.
+//! then `bankstmt` on `PATH`, then `uv run --frozen --quiet --project
+//! <checkout>/tools/bankstmt bankstmt` when `uv` is on `PATH` and the vendored
+//! extractor is present. A configured command is split on whitespace (no shell
+//! quoting). The argument shape is fixed:
+//! `bankstmt extract <pdf> -o <data>/extracted/<name>.json`, with absolute
+//! paths, run from the data directory so the extractor's own map is
+//! `<data>/local/accounts.toml`.
 //! Exit 2 and exit 3 are distinct per-file errors. Other files still run.
 //! A missing executable stops PDF extraction and explains how to install it.
 //! Extractor stderr is not printed.
@@ -19,9 +24,13 @@ use crate::error::ImportError;
 use crate::{import_statement_json, AccountBinding, ImportRequest};
 
 const SETUP_HINT: &str = "\
-bankstmt is not on PATH. Install with: uv tool install <path-to-bank-statements-checkout>. \
-Get the bank-statements checkout (see note) in docs/LOCAL_SETUP.md. \
-The extractor branch is m5-all-october-formats.";
+bankstmt is not on PATH and uv was not found. Install uv, then from the checkout run: \
+uv tool install --python 3.12 ./tools/bankstmt (see docs/LOCAL_SETUP.md).";
+
+/// The vendored extractor in this checkout, located at build time.
+fn vendored_extractor() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/bankstmt")
+}
 
 #[derive(Debug, Clone)]
 pub struct ImportConfig {
@@ -237,17 +246,56 @@ fn bindings(config: &ImportConfig) -> Vec<AccountBinding<'_>> {
         .collect()
 }
 
-fn resolve_command(config: &ImportConfig, command: Option<&str>) -> String {
-    if let Some(command) = command.map(str::trim).filter(|value| !value.is_empty()) {
-        return command.to_string();
+fn resolve_command(config: &ImportConfig, command: Option<&str>) -> Vec<String> {
+    let usable = |value: &String| !value.trim().is_empty();
+    let explicit = command
+        .map(str::to_string)
+        .filter(usable)
+        .or_else(|| std::env::var("BANKSTMT_CMD").ok().filter(usable))
+        .or_else(|| config.bankstmt_cmd.clone().filter(usable));
+    if let Some(value) = explicit {
+        return split_command(&value);
     }
-    std::env::var("BANKSTMT_CMD")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| config.bankstmt_cmd.clone())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "bankstmt".to_string())
+    default_command(on_path("bankstmt"), on_path("uv"), &vendored_extractor())
+}
+
+fn default_command(has_bankstmt: bool, has_uv: bool, vendored: &Path) -> Vec<String> {
+    if !has_bankstmt && has_uv && vendored.join("pyproject.toml").is_file() {
+        let project = vendored
+            .canonicalize()
+            .unwrap_or_else(|_| vendored.to_path_buf());
+        return vec![
+            "uv".to_string(),
+            "run".to_string(),
+            "--frozen".to_string(),
+            "--quiet".to_string(),
+            "--project".to_string(),
+            project.to_string_lossy().into_owned(),
+            "bankstmt".to_string(),
+        ];
+    }
+    vec!["bankstmt".to_string()]
+}
+
+/// Whitespace split. A relative program path with a separator is made
+/// absolute because the extractor runs from the data directory.
+fn split_command(value: &str) -> Vec<String> {
+    let mut parts: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+    if let Some(program) = parts.first_mut() {
+        let path = Path::new(program.as_str());
+        if path.is_relative() && path.components().count() > 1 {
+            if let Ok(cwd) = std::env::current_dir() {
+                *program = cwd.join(path).to_string_lossy().into_owned();
+            }
+        }
+    }
+    parts
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        .unwrap_or(false)
 }
 
 enum ExtractError {
@@ -256,11 +304,16 @@ enum ExtractError {
 }
 
 fn extract_pdf(
-    executable: &str,
+    executable: &[String],
     debug: bool,
     data_dir: &Path,
     pdf: &Path,
 ) -> Result<PathBuf, ExtractError> {
+    let (program, prefix) = executable.split_first().ok_or(ExtractError::MissingTool)?;
+    let data_dir = data_dir
+        .canonicalize()
+        .map_err(|_| ExtractError::Column("inbox"))?;
+    let data_dir = data_dir.as_path();
     let stored = copy_inbox(data_dir, pdf).map_err(|_| ExtractError::Column("inbox"))?;
     let name = stored
         .file_stem()
@@ -268,7 +321,8 @@ fn extract_pdf(
         .filter(|stem| !stem.is_empty())
         .unwrap_or("statement");
     let output = data_dir.join("extracted").join(format!("{name}.json"));
-    let mut command = Command::new(executable);
+    let mut command = Command::new(program);
+    command.args(prefix).current_dir(data_dir);
     if debug {
         command.arg("--debug");
     }
@@ -334,4 +388,44 @@ fn is_json(path: &Path) -> bool {
 
 fn is_pdf(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("pdf")
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn default_prefers_bankstmt_on_path() {
+        let vendored = vendored_extractor();
+        assert_eq!(default_command(true, true, &vendored), vec!["bankstmt"]);
+    }
+
+    #[test]
+    fn default_falls_back_to_uv_run_on_vendored_copy() {
+        let vendored = vendored_extractor();
+        let command = default_command(false, true, &vendored);
+        assert_eq!(
+            command[..5],
+            ["uv", "run", "--frozen", "--quiet", "--project"]
+        );
+        assert!(command[5].ends_with("bankstmt"));
+        assert_eq!(command[6], "bankstmt");
+    }
+
+    #[test]
+    fn default_without_uv_is_plain_bankstmt() {
+        let vendored = vendored_extractor();
+        assert_eq!(default_command(false, false, &vendored), vec!["bankstmt"]);
+        let missing = Path::new("/nonexistent/tools/bankstmt");
+        assert_eq!(default_command(false, true, missing), vec!["bankstmt"]);
+    }
+
+    #[test]
+    fn configured_command_splits_on_whitespace() {
+        assert_eq!(
+            split_command("uv run --project /x bankstmt"),
+            vec!["uv", "run", "--project", "/x", "bankstmt"]
+        );
+        assert_eq!(split_command("/abs/bankstmt"), vec!["/abs/bankstmt"]);
+    }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build ya and create the local data directory. Does not install the extractor.
+# Build ya, install the vendored extractor (tools/bankstmt) with uv, and create
+# the local data directory. Safe to run again after every pull.
 # bankstmt requires Python 3.12 and pins pdfplumber==0.11.10, pdfminer.six==20260107, jsonschema==4.25.1.
 set -euo pipefail
 
@@ -12,8 +13,16 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 if ! command -v uv >/dev/null 2>&1; then
-  echo "uv is not on PATH. Install uv so Python 3.12 is available for bankstmt." >&2
+  echo "uv is not on PATH. Install uv (https://docs.astral.sh/uv/, e.g. brew install uv), then run this again." >&2
+  echo "bankstmt is installed from ./tools/bankstmt with uv and needs Python 3.12." >&2
   exit 1
+fi
+
+# --reinstall picks up a re-copied tools/bankstmt; it is a no-op otherwise.
+uv tool install --quiet --reinstall --python 3.12 ./tools/bankstmt
+if ! command -v bankstmt >/dev/null 2>&1; then
+  echo "bankstmt was installed but is not on PATH. Run: uv tool update-shell, then open a new terminal." >&2
+  echo "Until then ya falls back to: uv run --project tools/bankstmt bankstmt" >&2
 fi
 
 mkdir -p local-data/inbox local-data/extracted local-data/db local-data/evidence
