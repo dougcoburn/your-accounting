@@ -1,0 +1,115 @@
+"""local/accounts.toml: afcu:<heading> entries, chase:<last4>, bank_id resolution (synthetic)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bankstmt.accounts import (
+    AccountsFileError,
+    UnmappedHeadingError,
+    bank_ids,
+    load_accounts,
+    lookup_heading,
+    normalize_heading,
+)
+from bankstmt.cli import main
+from bankstmt.output import build_document, dumps, load_statement
+from tests.contract_synth import FAKE_BANK_ID, doc_of, multi_statement
+
+AFCU_TOML = """
+[accounts."afcu:Share   SAVINGS"]
+key = "savings"
+last4 = "0001"
+bank_id = "999999999"
+
+[accounts."afcu:fake visa"]
+key = "visa"
+
+[accounts."chase:1234"]
+bank_id = "888888888"
+"""
+
+
+def _write(tmp_path: Path, body: str) -> Path:
+    f = tmp_path / "accounts.toml"
+    f.write_text(body, "utf-8")
+    return f
+
+
+def test_normalize_heading() -> None:
+    assert normalize_heading("  Share\tSAVINGS \n") == "share savings"
+
+
+def test_heading_lookup_and_bank_ids(tmp_path: Path) -> None:
+    s = load_accounts(_write(tmp_path, AFCU_TOML))
+    hit = lookup_heading(s, "afcu", "SHARE savings")
+    assert (hit.key, hit.last4, hit.bank_id) == ("savings", "0001", FAKE_BANK_ID)
+    assert lookup_heading(s, "afcu", "Fake  Visa").last4 is None
+    assert bank_ids(s) == {"afcu:savings": FAKE_BANK_ID, "chase:1234": "888888888"}
+
+
+def test_unmapped_heading_names_heading_only(tmp_path: Path) -> None:
+    s = load_accounts(_write(tmp_path, AFCU_TOML))
+    with pytest.raises(UnmappedHeadingError) as exc:
+        lookup_heading(s, "afcu", "Money  Market")
+    msg = str(exc.value)
+    assert '"afcu:money market"' in msg and "key" in msg
+    assert not any(ch.isdigit() for ch in msg)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[accounts."afcu:x"]\nlast4 = "0001"\n',  # heading entry without key
+        '[accounts."afcu:x"]\nkey = "a"\nlast4 = "001"\n',
+        '[accounts."afcu:x"]\nkey = "a"\nlast4 = "12ab"\n',
+        '[accounts."afcu:x"]\nkey = ""\n',
+        '[accounts."afcu:x"]\nkey = "a"\n[accounts."afcu:X "]\nkey = "b"\n',  # dup heading
+        '[accounts."afcu:x"]\nkey = "a"\nbank_id = "1"\n'
+        '[accounts."afcu:y"]\nkey = "a"\nbank_id = "2"\n',  # two headings, one key
+        '[accounts."chase:1234"]\nbank_id = "12x"\n',
+    ],
+)
+def test_malformed_entries_rejected_without_values(tmp_path: Path, body: str) -> None:
+    with pytest.raises(AccountsFileError) as exc:
+        bank_ids(load_accounts(_write(tmp_path, body)))
+    assert "0001" not in str(exc.value) and "12x" not in str(exc.value)
+
+
+def _afcu_doc(tmp_path: Path) -> Path:
+    doc: dict[str, Any] = json.loads(dumps(doc_of(multi_statement())))
+    doc["bank"] = "afcu"
+    doc["accounts"][0]["account"]["account_key"] = "savings"
+    doc = json.loads(dumps(build_document(load_statement(doc), source_sha256="0" * 64, pages=2)))
+    src = tmp_path / "a.json"
+    src.write_text(json.dumps(doc), "utf-8")
+    return src
+
+
+@pytest.mark.usefixtures("fixture_layouts")
+def test_export_afcu_bank_id_from_heading_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "bankstmt.cli.reconcile_exit_code", lambda _s: 0
+    )  # OFX-shape fixture; not balanced
+    src, ofx = _afcu_doc(tmp_path), tmp_path / "a.ofx"
+    (tmp_path / "local").mkdir()
+    toml = tmp_path / "local/accounts.toml"
+    toml.write_text('[accounts."afcu:share savings"]\nkey = "savings"\n', "utf-8")
+    assert main(["export", "--ofx", str(src), "-o", str(ofx)]) == 3
+    assert "add bank_id for this account" in capsys.readouterr().err
+    assert not ofx.exists()
+    toml.write_text(AFCU_TOML, "utf-8")
+    assert main(["export", "--ofx", str(src), "-o", str(ofx)]) == 0
+    text = ofx.read_text("utf-8")
+    assert f"<BANKID>{FAKE_BANK_ID}</BANKID>" in text and "<CCSTMTTRNRS>" in text
+    err = capsys.readouterr().err
+    assert "skipped card" not in err
+    assert "skipped loan Fake HELOC ...fakecu-heloc" in err
+    assert "1234567" not in err and "Secret" not in err

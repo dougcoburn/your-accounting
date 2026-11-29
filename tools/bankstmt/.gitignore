@@ -1,0 +1,21 @@
+# Real financial data - never commit
+samples/
+local/
+reference/
+*.pdf
+*.csv
+*.ofx
+*.qfx
+!tests/fixtures/**/*.csv
+!tests/fixtures/**/*.ofx
+!tests/fixtures/**/*.qfx
+# Python / tooling
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
