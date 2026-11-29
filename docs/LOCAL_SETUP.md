@@ -100,6 +100,10 @@ Entity databases created before 2026-11-29 are schema migration 1. The first tim
 
 AFCU statements print account headings without numbers, so the extractor needs `local-data/local/accounts.toml` to map each heading to a stable key (see `tools/bankstmt/README.md`). **Extractor map** lists the heading entries (key, last 4, and whether an OFX bank id is set, never its value) and adds or updates one. Other entries are kept as they are. The file is written with mode 600. If the file uses TOML the page cannot round-trip, the page shows it read-only; edit it by hand.
 
+## Import through an agent: `ya mcp`
+
+`ya mcp --root <statements folder>` is an MCP server on stdio for Cursor, Claude Code or another agent harness. The agent scans a folder, proposes the owning entity, name, kind and institution for each new account in one question for you to confirm, creates and maps accounts, imports, and can move an account to another entity, using the same rules as the upload page. Paths outside the import roots are refused. Setup, registration snippets and the tool list are in [`docs/MCP.md`](MCP.md).
+
 ## Import from the command line (optional)
 
 ```bash

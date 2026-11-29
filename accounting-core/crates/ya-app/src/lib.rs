@@ -8,6 +8,10 @@
 //!   (`<data>/local/accounts.toml`) without echoing its values.
 //! - [`web`] and [`http`]: `ya serve`, a server-rendered UI bound to
 //!   127.0.0.1 only. No JavaScript, no CDN, no outbound requests.
+//! - [`service`]: the data-directory services both front ends share.
+//! - [`intake`] and [`mcp`]: `ya mcp`, an MCP server on stdio for agent
+//!   harnesses: scan a statement folder, map accounts, import. Paths are
+//!   limited to allowlisted import roots.
 //!
 //! Nothing here logs statement text, descriptions, or amounts.
 
@@ -16,10 +20,14 @@ pub mod error;
 pub mod extractor_map;
 pub mod html;
 pub mod http;
+pub mod institutions;
+pub mod intake;
+pub mod mcp;
 pub mod multipart;
 pub mod registry;
 pub mod relocate;
 pub mod routing;
+pub mod service;
 pub mod web;
 
 pub use error::AppError;
