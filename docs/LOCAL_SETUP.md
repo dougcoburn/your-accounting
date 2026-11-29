@@ -57,7 +57,7 @@ Then open <http://127.0.0.1:5170/>. You do not need any other command.
 
 ### First launch: create an entity
 
-The registry starts with **no entities**. The first page asks for the name of your first entity, for example `Example Household`. Each entity is one set of books in its own SQLite database (ADR 0004), named from a safe slug of the name: `Acme LLC` becomes `local-data/db/acme-llc.sqlite`. Add more entities from **+ Add entity**; the switcher in the header lists every registered entity. A database file that already exists but is not registered is never adopted.
+The registry starts with **no entities**. The first page asks for the name of your first entity, for example `Example Household`. Each entity is one set of books in its own SQLite database (ADR 0004), named from a safe slug of the name: `Acme LLC` becomes `local-data/db/acme-llc.sqlite`. Add more entities from **+ Add entity**; the switcher in the header lists every registered entity. A database file that already exists but is not registered is never adopted. There is one entity registry per data directory, shared by every entity in it; to keep a separate set of books with its own registry, run `ya` with a separate `YA_DATA_DIR`.
 
 ### Accounts page
 
