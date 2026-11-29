@@ -22,6 +22,7 @@ use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
 use crate::registry::{valid_slug, RegisteredEntity, Registry};
+use crate::relocate::move_account;
 use crate::routing::{import_routed, RoutedFile, SectionStatus};
 
 const STATEMENT_KINDS: &[&str] = &["deposit", "card", "loan"];
@@ -145,6 +146,7 @@ impl App {
             (false, ["e", slug, "accounts"]) => self.accounts_page(slug, None, &request.query),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
+            (true, ["e", slug, "accounts", id, "move"]) => self.move_account(slug, id, request),
             (false, ["e", slug, "upload"]) => {
                 Ok(Response::redirect(&format!("/upload?entity={}", esc(slug))))
             }
@@ -397,7 +399,13 @@ business. Each entity gets its own database. You can add more entities later.</p
             (None, "mapping") => body.push_str(&notice("Mapping saved.", false)),
             _ => {}
         }
-        body.push_str(&accounts_table(&accounts, &mappings));
+        let targets: Vec<RegisteredEntity> = self
+            .registry()?
+            .list()?
+            .into_iter()
+            .filter(|other| other.slug != slug)
+            .collect();
+        body.push_str(&accounts_table(slug, &accounts, &mappings, &targets));
         body.push_str("<div class=\"row\">");
         body.push_str(&create_account_form(slug, &AccountDefaults::default()));
         body.push_str(&map_existing_form(slug, &accounts));
@@ -462,6 +470,30 @@ business. Each entity gets its own database. You can add more entities later.</p
         Ok(Response::redirect(&format!(
             "/e/{slug}/accounts?created=account"
         )))
+    }
+
+    /// "Move to entity…": the account, its imported data and its mapping
+    /// rows go to another entity (see `relocate`).
+    fn move_account(&self, slug: &str, id: &str, request: &Request) -> Result<Response, AppError> {
+        // Same 404 as the other entity routes for an unknown source.
+        drop(self.entity_kernel(slug)?);
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let target = field(&form, "target");
+        match move_account(&self.data_dir, slug, target, id) {
+            Ok(outcome) => self.accounts_page(
+                target,
+                Some((
+                    &format!(
+                        "Moved “{}” here with {}.",
+                        outcome.account_name,
+                        outcome.summary()
+                    ),
+                    false,
+                )),
+                "",
+            ),
+            Err(err) => self.accounts_page(slug, Some((&err.message, true)), ""),
+        }
     }
 
     fn map_existing(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
@@ -947,7 +979,29 @@ fn map_existing_form(slug: &str, accounts: &[AccountListing]) -> String {
     )
 }
 
-fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> String {
+fn move_form(slug: &str, account_id: &str, targets: &[RegisteredEntity]) -> String {
+    if targets.is_empty() {
+        return "—".to_string();
+    }
+    let options: String = targets
+        .iter()
+        .map(|entity| option(&entity.slug, &entity.name, false))
+        .collect();
+    format!(
+        "<form method=\"post\" action=\"/e/{}/accounts/{}/move\" class=\"inline\">\
+<select name=\"target\" aria-label=\"Move to entity\" required>{options}</select> \
+<button type=\"submit\">Move</button></form>",
+        esc(slug),
+        esc(account_id)
+    )
+}
+
+fn accounts_table(
+    slug: &str,
+    accounts: &[AccountListing],
+    mappings: &[ConfigAccount],
+    targets: &[RegisteredEntity],
+) -> String {
     if accounts.is_empty() {
         return "<section><p class=\"muted\">No financial accounts yet.</p></section>".to_string();
     }
@@ -975,7 +1029,7 @@ fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> St
             })
             .collect();
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(&account.name),
             esc(&account.kind),
             esc(&account.currency),
@@ -987,12 +1041,13 @@ fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> St
                 .map(|last4| format!("…{}", esc(last4)))
                 .unwrap_or_else(|| "—".to_string()),
             ledger,
-            if mapped.is_empty() { "—".to_string() } else { mapped.join("<br>") }
+            if mapped.is_empty() { "—".to_string() } else { mapped.join("<br>") },
+            move_form(slug, &account.id, targets)
         ));
     }
     format!(
         "<section><h2>Financial accounts</h2><table><tr><th>Name</th><th>Kind</th><th>Currency</th>\
-<th>Tracking</th><th>Institution</th><th>Last 4</th><th>Ledger account</th><th>Statement mappings</th></tr>{rows}</table></section>"
+<th>Tracking</th><th>Institution</th><th>Last 4</th><th>Ledger account</th><th>Statement mappings</th><th>Move to entity…</th></tr>{rows}</table></section>"
     )
 }
 

@@ -76,6 +76,18 @@ entity = "example-household"
 
 `key` is the last 4, or `account_key` when the statement prints no last 4. `kind` is `deposit`, `loan`, or `card`. A row without `entity` (written before `ya serve`) routes to the default entity, or to the only entity when there is one. `ya serve` creates the file, with a fresh `feed_id`, the first time you map an account.
 
+#### Moving an account to another entity
+
+If an account was created under the wrong entity, use **Move** in the last column of its row on the Accounts page and pick the entity it belongs to. The move carries the financial account (same id, name, kind, institution, last 4 and tracking mode), its ledger account, and everything imported for it: statements, balance checks, import runs and imported transactions (with their revisions or voids). The target database re-seals those rows in new commits; the source keeps its old commit rows, now empty, so its revision never goes back. Every `[[account]]` row for the account in `local-data/accounts.toml` is repointed to `entity = "<target>"`; the rest of the file and its permissions are kept. Re-importing the same statement afterwards lands in the target and is skipped as already imported. The target is written and checked in one transaction, then the source in another; if the source step fails, the copy is removed again, and the statement map is rewritten last.
+
+The move is refused, with nothing changed and every reason listed, when:
+
+- the account's data reaches another account: a journal event or transfer posting against another financial account or a category, or one import commit (or import run) that also holds another account's rows, as the single-entity CLI path writes for a multi-account statement;
+- it is linked to parties, tags, evidence documents, or a cross-entity recipe half;
+- the target entity already has an account with the same id, the same kind and last 4, or the same kind and name, or already maps one of the account's statement keys.
+
+Editing and deleting accounts are not offered.
+
 ### Upload page
 
 **Upload statements** in the header is one page for every entity; you do not pick an entity to import. Choose one or more PDF statements or extracted `bank-statement` JSON files. They are saved in `local-data/inbox/`. Each financial account belongs to exactly one entity, so each **account section** of a statement is imported into the entity that owns its mapped account (the `entity` of its row in `local-data/accounts.toml`). One statement with, for example, a checking section and a card section can therefore feed two entities. Each section commits on its own and gets its own result, with the entity it went to and its last 4 or key: **imported** (new, revised and unchanged row counts), **skipped** (already imported, nothing changed), or an error column such as `column=account` (unmapped), `column=chain` or `column=entity` (a row without `entity` when several entities exist and no default is picked). A file-level failure (`column=extractor`, `column=reconciliation`, `column=unsupported`) has no sections. For an unmapped section the page offers **Create, map and retry** in an entity you choose, prefilled from the statement's bank, kind and key, or **Map and retry** to an existing account in any entity; both write the row to `local-data/accounts.toml` and retry the whole upload. The optional **Default entity for new accounts** only preselects that entity in the create form (and is the entity for older rows that name none). Splitting a single transaction across entities is a recipe concern, not an import one.

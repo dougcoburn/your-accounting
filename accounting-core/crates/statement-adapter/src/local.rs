@@ -245,6 +245,96 @@ pub fn append_config_account(
     write_replacing(path, text.as_bytes()).map_err(|_| ImportError::file("config"))
 }
 
+/// `text` with every `[[account]]` row for `financial_account_id` set to
+/// `entity = "<entity>"` (an existing `entity` line is replaced, otherwise
+/// one is added after the `financial_account_id` line). Every other line,
+/// comments included, is kept byte for byte. Returns the new text and how
+/// many rows changed. `column=config` when the text does not parse before
+/// or after; `column=config_value` for an unsafe entity value.
+pub fn repoint_config_text(
+    text: &str,
+    financial_account_id: &str,
+    entity: &str,
+) -> Result<(String, usize), ImportError> {
+    if !plain_value(entity) {
+        return Err(ImportError::file("config_value"));
+    }
+    parse_config(text).map_err(|_| ImportError::file("config"))?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // (start, end) line ranges of each [[account]] table.
+    let mut blocks = Vec::new();
+    let mut start = None;
+    for (index, raw) in lines.iter().enumerate() {
+        if strip_comment(raw).trim() == "[[account]]" {
+            if let Some(begin) = start.replace(index) {
+                blocks.push((begin, index));
+            }
+        }
+    }
+    if let Some(begin) = start {
+        blocks.push((begin, lines.len()));
+    }
+    let field = |raw: &str| -> Option<(String, String)> {
+        let line = strip_comment(raw).trim();
+        let (key, value) = line.split_once('=')?;
+        Some((key.trim().to_string(), quoted(value.trim()).ok()?))
+    };
+    let entity_line = format!("entity = \"{entity}\"\n");
+    let mut replace = std::collections::BTreeMap::new();
+    let mut insert_after = std::collections::BTreeMap::new();
+    let mut changed = 0;
+    for (begin, end) in blocks {
+        let mut id_line = None;
+        let mut existing = None;
+        let mut matches = false;
+        for (index, raw) in lines.iter().enumerate().take(end).skip(begin + 1) {
+            match field(raw) {
+                Some((key, value)) if key == "financial_account_id" => {
+                    id_line = Some(index);
+                    matches = value == financial_account_id;
+                }
+                Some((key, _)) if key == "entity" => existing = Some(index),
+                _ => {}
+            }
+        }
+        if !matches {
+            continue;
+        }
+        changed += 1;
+        match (existing, id_line) {
+            (Some(index), _) => {
+                replace.insert(index, entity_line.clone());
+            }
+            (None, Some(index)) => {
+                insert_after.insert(index, entity_line.clone());
+            }
+            (None, None) => return Err(ImportError::file("config")),
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 32 * changed);
+    for (index, raw) in lines.iter().enumerate() {
+        match replace.get(&index) {
+            Some(line) => out.push_str(line),
+            None => out.push_str(raw),
+        }
+        if let Some(line) = insert_after.get(&index) {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
+    parse_config(&out).map_err(|_| ImportError::file("config"))?;
+    Ok((out, changed))
+}
+
+/// Replace the config file with `text` after checking it parses. Keeps the
+/// old file's permissions (temp file, then rename).
+pub fn write_config_text(path: &Path, text: &str) -> Result<(), ImportError> {
+    parse_config(text).map_err(|_| ImportError::file("config"))?;
+    write_replacing(path, text.as_bytes()).map_err(|_| ImportError::file("config"))
+}
+
 /// Write to a sibling temp file, keep the old file's permissions, then rename.
 pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
