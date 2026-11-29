@@ -1,6 +1,6 @@
 //! Application layer (ADR 0007 layer 3) for the local `ya` binary.
 //!
-//! - [`registry`]: the per-login entity registry (ADR 0004). One SQLite
+//! - [`registry`]: the entity registry (ADR 0004), one per data directory. One SQLite
 //!   database per entity under `<data>/db/<slug>.sqlite`. It starts empty.
 //! - [`accounts`]: create a financial account (a transparent one together
 //!   with its backing ledger account; a black-box one has none), and list them.
