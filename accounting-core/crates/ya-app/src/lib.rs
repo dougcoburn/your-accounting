@@ -18,6 +18,7 @@ pub mod html;
 pub mod http;
 pub mod multipart;
 pub mod registry;
+pub mod routing;
 pub mod web;
 
 pub use error::AppError;

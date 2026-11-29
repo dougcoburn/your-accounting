@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 use accounting_kernel::v2::Kernel;
 use statement_adapter::{
-    append_config_account, import_statement_files, load_config, new_id, statement_accounts,
-    ConfigAccount, FileResult, FileStatus, ImportConfig,
+    append_config_account, load_config, new_id, statement_accounts, ConfigAccount, ImportConfig,
 };
 
 use crate::accounts::{
@@ -23,6 +22,7 @@ use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
 use crate::registry::{valid_slug, RegisteredEntity, Registry};
+use crate::routing::{import_routed, RoutedFile, SectionStatus};
 
 const STATEMENT_KINDS: &[&str] = &["deposit", "card", "loan"];
 
@@ -122,10 +122,13 @@ impl App {
             (false, ["e", slug, "accounts"]) => self.accounts_page(slug, None, &request.query),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
-            (false, ["e", slug, "upload"]) => self.upload_page(slug),
-            (true, ["e", slug, "upload"]) => self.upload(slug, request),
-            (true, ["e", slug, "fix"]) => self.fix(slug, request),
-            (true, ["e", slug, "retry"]) => self.retry(slug, request),
+            (false, ["e", slug, "upload"]) => {
+                Ok(Response::redirect(&format!("/upload?entity={}", esc(slug))))
+            }
+            (false, ["upload"]) => self.upload_page(&request.query),
+            (true, ["upload"]) => self.upload(request),
+            (true, ["fix"]) => self.fix(request),
+            (true, ["retry"]) => self.retry(request),
             _ => Ok(Response::html(
                 404,
                 page("Not found", &self.nav(None, ""), "<h1>Not found</h1>"),
@@ -168,13 +171,24 @@ impl App {
         }
         out.push_str("<a href=\"/entities/new\">+ Add entity</a></nav>");
         if let Some(slug) = current {
-            for (path, label) in [("accounts", "Accounts"), ("upload", "Upload statements")] {
-                out.push_str(&format!(
-                    "<a href=\"/e/{}/{path}\"{}>{label}</a>",
-                    esc(slug),
-                    if tab == path { " class=\"on\"" } else { "" }
-                ));
-            }
+            out.push_str(&format!(
+                "<a href=\"/e/{}/accounts\"{}>Accounts</a>",
+                esc(slug),
+                if tab == "accounts" {
+                    " class=\"on\""
+                } else {
+                    ""
+                }
+            ));
+        }
+        if !entities.is_empty() {
+            out.push_str(&format!(
+                "<a href=\"/upload{}\"{}>Upload statements</a>",
+                current
+                    .map(|slug| format!("?entity={}", esc(slug)))
+                    .unwrap_or_default(),
+                if tab == "upload" { " class=\"on\"" } else { "" }
+            ));
         }
         out.push_str(&format!(
             "<a href=\"/extractor-map\"{}>Extractor map</a>",
@@ -456,76 +470,122 @@ business. Each entity gets its own database. You can add more entities later.</p
 
     // ----- upload -------------------------------------------------------
 
-    fn upload_page(&self, slug: &str) -> Result<Response, AppError> {
-        let (entity, _) = self.entity_kernel(slug)?;
+    /// A default entity from a form or query: empty means none.
+    fn default_entity(&self, value: &str) -> Result<Option<RegisteredEntity>, AppError> {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if !valid_slug(value) {
+            return Err(AppError::new(
+                "entity",
+                "no registered entity has that short name",
+            ));
+        }
+        self.registry()?
+            .get(value)?
+            .map(Some)
+            .ok_or_else(|| AppError::new("entity", "no registered entity has that short name"))
+    }
+
+    fn entity_options(
+        &self,
+        selected: Option<&str>,
+        blank: Option<&str>,
+    ) -> Result<String, AppError> {
+        let mut out = blank
+            .map(|label| option("", label, selected.is_none()))
+            .unwrap_or_default();
+        for entity in self.registry()?.list()? {
+            out.push_str(&option(
+                &entity.slug,
+                &entity.name,
+                selected == Some(entity.slug.as_str()),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn upload_page(&self, query: &str) -> Result<Response, AppError> {
+        if self.registry()?.list()?.is_empty() {
+            return Ok(Response::redirect("/entities/new"));
+        }
+        let query = parse_urlencoded(query);
+        let default = self.default_entity(field(&query, "entity"))?;
+        let slug = default.as_ref().map(|entity| entity.slug.as_str());
         let body = format!(
-            "<h1>{} · Upload statements</h1><section>\
-<form method=\"post\" action=\"/e/{}/upload\" enctype=\"multipart/form-data\">\
+            "<h1>Upload statements</h1><section>\
+<form method=\"post\" action=\"/upload\" enctype=\"multipart/form-data\">\
 <label><span>Statement files</span><input type=\"file\" name=\"files\" accept=\".pdf,.json,application/pdf,application/json\" multiple required></label>\
-<p class=\"muted\">PDF statements are copied into <code>local-data/inbox/</code> and extracted with bankstmt. \
-Already-extracted <code>bank-statement</code> JSON is imported directly. Files stay on this computer.</p>\
+<label><span>Default entity for new accounts</span><select name=\"entity\">{}</select></label>\
+<p class=\"muted\">Each account section of a statement is imported into the entity that owns its mapped account, \
+so one statement can feed several entities. The default entity is only preselected when you create an account \
+for an unmapped section. PDF statements are copied into <code>local-data/inbox/</code> and extracted with bankstmt; \
+already-extracted <code>bank-statement</code> JSON is imported directly. Files stay on this computer.</p>\
 <button>Upload and import</button></form></section>",
-            esc(&entity.name),
-            esc(slug)
+            self.entity_options(slug, Some("(none)"))?
         );
         Ok(Response::html(
             200,
-            page("Upload", &self.nav(Some(slug), "upload"), &body),
+            page("Upload", &self.nav(slug, "upload"), &body),
         ))
     }
 
-    fn upload(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
-        self.entity_kernel(slug)?;
+    fn upload(&self, request: &Request) -> Result<Response, AppError> {
         let parts = request
             .header("content-type")
             .and_then(boundary)
             .and_then(|boundary| parse_multipart(&request.body, &boundary))
             .ok_or_else(|| AppError::new("upload", "send the files as multipart/form-data"))?;
+        let default = parts
+            .iter()
+            .find(|part| part.name == "entity" && part.filename.is_none())
+            .map(|part| String::from_utf8_lossy(&part.data).trim().to_string())
+            .unwrap_or_default();
+        let default = self.default_entity(&default)?;
         let inbox = self.data_dir.join("inbox");
         fs::create_dir_all(&inbox).map_err(|_| AppError::new("inbox", "cannot create inbox"))?;
         let mut stored = Vec::new();
-        let mut rejected = Vec::new();
+        let mut rejected = 0;
         for part in parts.iter().filter(|part| part.name == "files") {
             let Some(original) = part.filename.as_deref().filter(|name| !name.is_empty()) else {
                 continue;
             };
             match safe_upload_name(original) {
                 Some(name) => stored.push(store_upload(&inbox, &name, &part.data)?),
-                None => rejected.push(original.to_string()),
+                None => rejected += 1,
             }
         }
-        if stored.is_empty() && rejected.is_empty() {
+        if stored.is_empty() && rejected == 0 {
             return Err(AppError::new(
                 "upload",
                 "choose at least one PDF or JSON file",
             ));
         }
-        let mut message = String::new();
-        if !rejected.is_empty() {
-            message = format!(
-                "{} file(s) skipped: only .pdf and .json statements are accepted (column=unsupported).",
-                rejected.len()
-            );
-        }
-        self.import_and_render(
-            slug,
-            &stored,
-            (!message.is_empty()).then_some((message, true)),
-        )
+        let message = (rejected > 0).then(|| {
+            (
+                format!(
+                    "{rejected} file(s) skipped: only .pdf and .json statements are accepted (column=unsupported)."
+                ),
+                true,
+            )
+        });
+        self.import_and_render(&stored, default.as_ref(), message)
     }
 
-    fn retry(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+    fn retry(&self, request: &Request) -> Result<Response, AppError> {
         let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
         let files = self.stored_files(&form)?;
-        self.import_and_render(slug, &files, None)
+        let default = self.default_entity(field(&form, "default_entity"))?;
+        self.import_and_render(&files, default.as_ref(), None)
     }
 
-    /// Create-and-map (or map-to-existing) one unmapped statement account, then
-    /// retry the batch. The account is re-read from the stored file, so keys
+    /// Create-and-map (or map-to-existing) one unmapped account section, then
+    /// retry the batch. The section is re-read from the stored file, so keys
     /// never travel in the page.
-    fn fix(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+    fn fix(&self, request: &Request) -> Result<Response, AppError> {
         let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
         let files = self.stored_files(&form)?;
+        let default = self.default_entity(field(&form, "default_entity"))?;
         let source = field(&form, "file");
         if !files.iter().any(|name| name == source) {
             return Err(AppError::new(
@@ -545,35 +605,42 @@ Already-extracted <code>bank-statement</code> JSON is imported directly. Files s
             .ok()
             .and_then(|index| accounts.get(index))
             .ok_or_else(|| AppError::new("account", "that statement account is not in the file"))?;
-        let (_, mut kernel) = self.entity_kernel(slug)?;
         let outcome = match field(&form, "action") {
-            "create" => create_account(&mut kernel, &account_form(&form))
-                .map(|created| created.financial_account_id),
+            "create" => {
+                let slug = field(&form, "entity");
+                self.entity_kernel(slug).and_then(|(entity, mut kernel)| {
+                    create_account(&mut kernel, &account_form(&form))
+                        .map(|created| (entity.slug, created.financial_account_id))
+                })
+            }
             "existing" => {
-                let id = field(&form, "financial_account_id");
-                match kernel.financial_account(id)? {
-                    Some(row) => Ok(row.id),
-                    None => Err(AppError::new("account", "pick an existing account")),
-                }
+                let (slug, id) = field(&form, "target").split_once('|').unwrap_or(("", ""));
+                self.entity_kernel(slug).and_then(|(entity, kernel)| {
+                    match kernel.financial_account(id)? {
+                        Some(row) => Ok((entity.slug, row.id)),
+                        None => Err(AppError::new("account", "pick an existing account")),
+                    }
+                })
             }
             _ => Err(AppError::new("action", "unknown action")),
         };
-        drop(kernel);
-        let message = match outcome
-            .and_then(|id| self.add_mapping(slug, &account.bank, &account.kind, &account.key, &id))
-        {
-            Ok(()) => (
+        let message = match outcome.and_then(|(slug, id)| {
+            self.add_mapping(&slug, &account.bank, &account.kind, &account.key, &id)
+                .map(|()| slug)
+        }) {
+            Ok(slug) => (
                 format!(
-                    "Mapped {} {} {}. Retried the upload.",
+                    "Mapped {} {} {} to {}. Retried the upload.",
                     account.bank,
                     account.kind,
-                    display_key(&account.key)
+                    display_key(&account.key),
+                    slug
                 ),
                 false,
             ),
             Err(err) => (err.message, true),
         };
-        self.import_and_render(slug, &files, Some(message))
+        self.import_and_render(&files, default.as_ref(), Some(message))
     }
 
     /// Stored names from a retry form. Each must be a plain name in the inbox.
@@ -605,47 +672,71 @@ Already-extracted <code>bank-statement</code> JSON is imported directly. Files s
         }
     }
 
+    /// Every entity's accounts, for "map to existing": `(entity, listing)`.
+    fn all_accounts(&self) -> Result<Vec<(RegisteredEntity, AccountListing)>, AppError> {
+        let registry = self.registry()?;
+        let mut out = Vec::new();
+        for entity in registry.list()? {
+            let Ok((entity, kernel)) = registry.open_checked(&entity.slug) else {
+                continue;
+            };
+            for listing in list_accounts(&kernel)? {
+                out.push((entity.clone(), listing));
+            }
+        }
+        Ok(out)
+    }
+
     fn import_and_render(
         &self,
-        slug: &str,
         files: &[String],
+        default: Option<&RegisteredEntity>,
         message: Option<(String, bool)>,
     ) -> Result<Response, AppError> {
         let config = self.ensure_config()?;
-        let (entity, mut kernel) = self.entity_kernel(slug)?;
         let paths: Vec<PathBuf> = files
             .iter()
             .map(|name| self.data_dir.join("inbox").join(name))
             .collect();
-        let results = import_statement_files(
-            &mut kernel,
-            &config,
-            Some(slug),
+        let default_slug = default.map(|entity| entity.slug.as_str());
+        let results = import_routed(
             &self.data_dir,
+            &config,
+            default_slug,
             &paths,
             self.bankstmt_cmd.as_deref(),
         )?;
-        let accounts = list_accounts(&kernel)?;
-        drop(kernel);
-        let mut body = format!("<h1>{} · Import results</h1>", esc(&entity.name));
+        let mut body = String::from("<h1>Import results</h1>");
         if let Some((text, error)) = &message {
             body.push_str(&notice(text, *error));
         }
-        body.push_str(&results_table(&results, files));
-        body.push_str(&unmapped_section(slug, &results, files, &accounts));
-        let mut retry = format!("<form method=\"post\" action=\"/e/{}/retry\">", esc(slug));
+        body.push_str(&results_table(&results));
+        if results.iter().any(RoutedFile::has_unmapped) {
+            let entities = self.entity_options(default_slug, None)?;
+            let accounts = self.all_accounts()?;
+            body.push_str(&unmapped_section(
+                &results,
+                files,
+                default_slug,
+                &entities,
+                &accounts,
+            ));
+        }
+        let mut retry = String::from("<form method=\"post\" action=\"/retry\">");
         for name in files {
             retry.push_str(&hidden("files", name));
         }
+        retry.push_str(&hidden("default_entity", default_slug.unwrap_or("")));
         retry.push_str("<button class=\"alt\">Retry these files</button></form>");
         body.push_str(&format!(
-            "<section>{retry}<p><a href=\"/e/{}/upload\">Upload more</a> · \
-<a href=\"/e/{0}/accounts\">Accounts</a></p></section>",
-            esc(slug)
+            "<section>{retry}<p><a href=\"/upload{}\">Upload more</a></p></section>",
+            default_slug
+                .map(|slug| format!("?entity={}", esc(slug)))
+                .unwrap_or_default()
         ));
         Ok(Response::html(
             200,
-            page("Import results", &self.nav(Some(slug), "upload"), &body),
+            page("Import results", &self.nav(default_slug, "upload"), &body),
         ))
     }
 
@@ -882,117 +973,162 @@ fn accounts_table(accounts: &[AccountListing], mappings: &[ConfigAccount]) -> St
     )
 }
 
-fn status_cell(result: &FileResult) -> String {
-    match &result.status {
-        FileStatus::Imported {
+fn failure_hint(column: &str) -> &'static str {
+    match column {
+        "account" => "Map this account below; the upload is then retried.",
+        "chain" => "The opening balance does not match the previous statement's closing balance in that entity.",
+        "reconciliation" => "The extractor could not reconcile this statement (exit 2).",
+        "unsupported" => "The extractor does not support this statement (exit 3). An AFCU heading may need an entry on the Extractor map page.",
+        "extractor" => "The extractor is not installed or failed. Run ./scripts/local.sh (see docs/LOCAL_SETUP.md).",
+        "entity" => "Add entity = \"<slug>\" to this mapping in local-data/accounts.toml, or pick a default entity.",
+        _ => "",
+    }
+}
+
+fn failure_cell(column: &str, message: &str) -> String {
+    let hint = failure_hint(column);
+    format!(
+        "<span class=\"err\">column={}</span><br><span class=\"muted\">{}</span>{}",
+        esc(column),
+        esc(&display_key(message)),
+        if hint.is_empty() {
+            String::new()
+        } else {
+            format!("<br>{}", esc(hint))
+        }
+    )
+}
+
+fn section_cell(status: &SectionStatus) -> String {
+    match status {
+        SectionStatus::Imported {
             inserted,
             revised,
             unchanged,
         } => format!(
             "<span class=\"ok\">imported</span> <span class=\"muted\">{inserted} new, {revised} revised, {unchanged} unchanged</span>"
         ),
-        FileStatus::Skipped => {
+        SectionStatus::Skipped => {
             "<span class=\"skip\">skipped</span> <span class=\"muted\">already imported, nothing changed</span>".to_string()
         }
-        FileStatus::Failed { column, message } => {
-            let hint = match column.as_str() {
-                "account" => "An account in this statement is not mapped. Fix it below, then the file is retried.",
-                "chain" => "This statement's opening balance does not match the previous statement's closing balance.",
-                "reconciliation" => "The extractor could not reconcile this statement (exit 2).",
-                "unsupported" => "The extractor does not support this statement (exit 3). An AFCU heading may need an entry on the Extractor map page.",
-                "extractor" => "The extractor is not installed or failed. Run ./scripts/local.sh (see docs/LOCAL_SETUP.md).",
-                _ => "",
-            };
-            format!(
-                "<span class=\"err\">column={}</span><br><span class=\"muted\">{}</span>{}",
-                esc(column),
-                esc(message),
-                if hint.is_empty() { String::new() } else { format!("<br>{}", esc(hint)) }
-            )
-        }
+        SectionStatus::Unmapped => failure_cell(
+            "account",
+            "no [[account]] row maps this bank, kind and key",
+        ),
+        SectionStatus::Failed { column, message } => failure_cell(column, message),
     }
 }
 
-fn results_table(results: &[FileResult], files: &[String]) -> String {
+fn results_table(results: &[RoutedFile]) -> String {
     let mut rows = String::new();
-    for result in results {
-        let name = result
+    for file in results {
+        let name = file
             .path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("file");
-        rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-            result.index,
-            esc(name),
-            status_cell(result)
-        ));
+        if let Some((column, message)) = &file.error {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>—</td><td>—</td><td>{}</td></tr>",
+                file.index,
+                esc(name),
+                failure_cell(column, message)
+            ));
+            continue;
+        }
+        if file.sections.is_empty() {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td class=\"muted\">no account sections</td><td>—</td><td>—</td></tr>",
+                file.index,
+                esc(name)
+            ));
+        }
+        for section in &file.sections {
+            rows.push_str(&format!(
+                "<tr><td>{}.{}</td><td>{}</td><td>{} · {} · {}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td></tr>",
+                file.index,
+                section.section + 1,
+                esc(name),
+                esc(&section.bank),
+                esc(&section.kind),
+                esc(&display_key(&section.key)),
+                esc(&section.product),
+                section
+                    .entity
+                    .as_ref()
+                    .map(|entity| esc(&entity.name))
+                    .unwrap_or_else(|| "—".to_string()),
+                section_cell(&section.status)
+            ));
+        }
     }
     if rows.is_empty() {
-        rows = format!(
-            "<tr><td colspan=\"3\" class=\"muted\">No files ({} given).</td></tr>",
-            files.len()
-        );
+        rows = "<tr><td colspan=\"5\" class=\"muted\">No files.</td></tr>".to_string();
     }
     format!(
-        "<section><h2>Files</h2><table><tr><th>#</th><th>File</th><th>Result</th></tr>{rows}</table></section>"
+        "<section><h2>Account sections</h2><table><tr><th>#</th><th>File</th><th>Account</th><th>Entity</th><th>Result</th></tr>{rows}</table></section>"
     )
 }
 
+fn existing_options(accounts: &[(RegisteredEntity, AccountListing)]) -> String {
+    accounts
+        .iter()
+        .map(|(entity, listing)| {
+            let label = match &listing.account.last4 {
+                Some(last4) => format!("{} · {} (…{last4})", entity.name, listing.account.name),
+                None => format!("{} · {}", entity.name, listing.account.name),
+            };
+            option(
+                &format!("{}|{}", entity.slug, listing.account.id),
+                &label,
+                false,
+            )
+        })
+        .collect()
+}
+
 fn unmapped_section(
-    slug: &str,
-    results: &[FileResult],
+    results: &[RoutedFile],
     files: &[String],
-    accounts: &[AccountListing],
+    default_slug: Option<&str>,
+    entity_options: &str,
+    accounts: &[(RegisteredEntity, AccountListing)],
 ) -> String {
     let mut seen: Vec<(String, String, String)> = Vec::new();
     let mut out = String::new();
-    for result in results {
-        let Some(stored) = result.path.file_name().and_then(|name| name.to_str()) else {
+    for file in results {
+        let Some(stored) = file.path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if result.unmapped.is_empty() {
-            continue;
-        }
-        let Ok(all) = fs::read_to_string(json_path_for(&result.path))
-            .map_err(|_| ())
-            .and_then(|json| statement_accounts(&json).map_err(|_| ()))
-        else {
-            continue;
-        };
-        for unmapped in &result.unmapped {
+        for section in &file.sections {
+            if section.status != SectionStatus::Unmapped {
+                continue;
+            }
             let id = (
-                unmapped.bank.clone(),
-                unmapped.kind.clone(),
-                unmapped.key.clone(),
+                section.bank.clone(),
+                section.kind.clone(),
+                section.key.clone(),
             );
             if seen.contains(&id) {
                 continue;
             }
-            let Some(index) = all.iter().position(|account| {
-                account.bank == unmapped.bank
-                    && account.kind == unmapped.kind
-                    && account.key == unmapped.key
-            }) else {
-                continue;
-            };
             seen.push(id);
             let mut common = hidden("file", stored);
-            common.push_str(&hidden("account", &index.to_string()));
+            common.push_str(&hidden("account", &section.section.to_string()));
+            common.push_str(&hidden("default_entity", default_slug.unwrap_or("")));
             for name in files {
                 common.push_str(&hidden("files", name));
             }
             let defaults = AccountDefaults {
-                name: unmapped.product.clone(),
-                kind: suggested_kind(&unmapped.kind).to_string(),
-                institution: unmapped.bank.clone(),
-                last4: unmapped
+                name: section.product.clone(),
+                kind: suggested_kind(&section.kind).to_string(),
+                institution: section.bank.clone(),
+                last4: section
                     .last4
                     .clone()
                     .or_else(|| {
-                        (unmapped.key.len() == 4
-                            && unmapped.key.bytes().all(|b| b.is_ascii_digit()))
-                        .then(|| unmapped.key.clone())
+                        (section.key.len() == 4 && section.key.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| section.key.clone())
                     })
                     .unwrap_or_default(),
             };
@@ -1000,24 +1136,23 @@ fn unmapped_section(
                 String::new()
             } else {
                 format!(
-                    "<form method=\"post\" action=\"/e/{}/fix\">{common}{}\
+                    "<form method=\"post\" action=\"/fix\">{common}{}\
 <h2>…or map to an existing account</h2>\
-<label><span>Account</span><select name=\"financial_account_id\">{}</select></label>\
+<label><span>Account</span><select name=\"target\">{}</select></label>\
 <button class=\"alt\">Map and retry</button></form>",
-                    esc(slug),
                     hidden("action", "existing"),
-                    account_select(accounts)
+                    existing_options(accounts)
                 )
             };
             out.push_str(&format!(
                 "<div class=\"fix\"><p><strong>{} · {} · {}</strong> <span class=\"muted\">{}</span></p>\
-<div class=\"row\"><form method=\"post\" action=\"/e/{}/fix\">{common}{}<h2>Create and map</h2>{}\
+<div class=\"row\"><form method=\"post\" action=\"/fix\">{common}{}<h2>Create and map</h2>\
+<label><span>Entity</span><select name=\"entity\">{entity_options}</select></label>{}\
 <button>Create, map and retry</button></form>{existing}</div></div>",
-                esc(&unmapped.bank),
-                esc(&unmapped.kind),
-                esc(&display_key(&unmapped.key)),
-                esc(&unmapped.product),
-                esc(slug),
+                esc(&section.bank),
+                esc(&section.kind),
+                esc(&display_key(&section.key)),
+                esc(&section.product),
                 hidden("action", "create"),
                 account_fields(&defaults)
             ));
@@ -1027,22 +1162,6 @@ fn unmapped_section(
         return String::new();
     }
     format!("<section><h2>Unmapped accounts</h2>{out}</section>")
-}
-
-fn json_path_for(stored: &Path) -> PathBuf {
-    let is_json = stored.extension().and_then(|ext| ext.to_str()) == Some("json");
-    if is_json {
-        return stored.to_path_buf();
-    }
-    let stem = stored
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("statement");
-    stored
-        .parent()
-        .and_then(Path::parent)
-        .map(|data| data.join("extracted").join(format!("{stem}.json")))
-        .unwrap_or_default()
 }
 
 /// A plain inbox name: ASCII letters, digits, `.`, `_`, `-`; a `.pdf` or

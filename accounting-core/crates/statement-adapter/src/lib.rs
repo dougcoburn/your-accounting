@@ -45,9 +45,9 @@ use crate::parse::{parse_document, ParsedAccount, ParsedTxn, StatementDoc};
 
 pub use crate::error::{AccountFault, ImportError};
 pub use crate::local::{
-    append_config_account, import_statement_files, import_statement_paths, load_config,
-    statement_accounts, ConfigAccount, FileResult, FileStatus, ImportConfig, LocalOutcome,
-    UnmappedAccount,
+    append_config_account, error_column, extract_statement_files, import_statement_files,
+    import_statement_paths, load_config, statement_accounts, ConfigAccount, ExtractedFile,
+    FileResult, FileStatus, ImportConfig, LocalOutcome, UnmappedAccount,
 };
 pub use crate::system::{new_id, open_entity, open_local, RandomIds, UtcClock};
 
@@ -98,7 +98,30 @@ pub fn import_statement_json(
     kernel: &mut Kernel,
     request: &ImportRequest<'_>,
 ) -> Result<ImportReport, ImportError> {
-    let doc = parse_document(request.json)?;
+    import_statement_sections(kernel, request, None)
+}
+
+/// `import_statement_json` limited to some account sections of the document
+/// (0-based positions in `accounts`). The application uses this to route each
+/// section to the entity database that owns its financial account. The
+/// selected sections commit together; the others are not read.
+pub fn import_statement_sections(
+    kernel: &mut Kernel,
+    request: &ImportRequest<'_>,
+    sections: Option<&[usize]>,
+) -> Result<ImportReport, ImportError> {
+    let mut doc = parse_document(request.json)?;
+    if let Some(sections) = sections {
+        if sections.is_empty() || sections.iter().any(|index| *index >= doc.accounts.len()) {
+            return Err(ImportError::file("section"));
+        }
+        let mut position = 0;
+        doc.accounts.retain(|_| {
+            let keep = sections.contains(&position);
+            position += 1;
+            keep
+        });
+    }
     let mut ready = prepare(kernel, request, &doc)?;
     let pass_through = ready
         .iter()
