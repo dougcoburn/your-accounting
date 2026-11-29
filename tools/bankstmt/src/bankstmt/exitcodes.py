@@ -1,0 +1,5 @@
+"""Process exit codes."""
+
+EXIT_OK = 0
+EXIT_RECONCILIATION_FAILED = 2
+EXIT_UNSUPPORTED = 3
