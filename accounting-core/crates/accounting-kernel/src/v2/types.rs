@@ -285,7 +285,6 @@ pub fn ledger_matches_financial(ledger: LedgerKind, financial: FinancialKind) ->
             FinancialKind::Checking
                 | FinancialKind::Savings
                 | FinancialKind::Cash
-                | FinancialKind::GiftCard
                 | FinancialKind::StoreCredit
         ),
         LedgerKind::Card => financial == FinancialKind::CreditCard,
@@ -303,7 +302,10 @@ pub fn ledger_matches_financial(ledger: LedgerKind, financial: FinancialKind) ->
                 FinancialKind::RealEstate | FinancialKind::Vehicle
             )
         }
-        LedgerKind::OtherAsset => financial == FinancialKind::OtherAsset,
+        LedgerKind::OtherAsset => matches!(
+            financial,
+            FinancialKind::GiftCard | FinancialKind::OtherAsset
+        ),
         _ => false,
     }
 }

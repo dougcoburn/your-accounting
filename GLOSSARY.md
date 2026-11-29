@@ -57,7 +57,7 @@ Transparent (balance tracked; money between two transparent accounts is a **Tran
 Real property and vehicles (financial kinds `real_estate`, `vehicle`), whose value is tracked over time from estimates as valuation snapshots (ADR 0005). Book basis is purchase cost plus improvements. _Avoid_: using it for any other owned asset.
 
 **Other asset** (financial kind and ledger kind `other_asset`; 2026-11-29):
-Anything else owned that holds a balance and is not cash, an investment or a fixed asset, for example a balance held with a merchant. Its own ledger kind, never `fixed_asset` or `cash` (ADR 0008 amendment 2026-11-29).
+Anything else owned that holds a balance and is not cash, an investment or a fixed asset, for example a balance held with a merchant. **Gift cards** (financial kind `gift_card`) use this ledger kind too. Its own ledger kind, never `fixed_asset` or `cash` (ADR 0008 amendment 2026-11-29). A gift card account created earlier with a `cash` ledger account is kept as created and flagged.
 
 **Pass-through service** ("via"; 2026-11-29):
 A service that only carries money between real accounts and keeps no balance, for example a payment courier. It is **not a financial account**: a payment through it is the real account's transaction, and the service's statement is evidence for that transaction (follow-up; not built). Its statements print no opening or closing balance, so the statement adapter reads them as pass-through (opening 0, closing 0). _Avoid_: creating a financial account for it.

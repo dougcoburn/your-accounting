@@ -50,7 +50,7 @@ pub use crate::local::{
     write_config_text, ConfigAccount, ExtractedFile, FileResult, FileStatus, ImportConfig,
     LocalOutcome, UnmappedAccount,
 };
-pub use crate::system::{new_id, open_entity, open_local, RandomIds, UtcClock};
+pub use crate::system::{new_id, open_entity, RandomIds, UtcClock};
 
 const IMPORTER: &str = "statement_json";
 const IMPORTER_VERSION: &str = "1";

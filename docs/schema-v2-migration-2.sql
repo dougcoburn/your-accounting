@@ -12,9 +12,11 @@
 --    account). SQLite cannot change a CHECK in place, so the table is rebuilt
 --    and its indexes and triggers are recreated byte for byte from
 --    docs/schema-v2.sql.
--- 2. ledger_accounts_financial_kind: other_asset -> 'other_asset' only;
---    fixed_asset -> real_estate, vehicle. Insert-only, so a migration-1 row
---    that backed an other_asset account with 'cash' or 'fixed_asset' stays.
+-- 2. ledger_accounts_financial_kind: other_asset and gift_card ->
+--    'other_asset' only; fixed_asset -> real_estate, vehicle; cash no longer
+--    backs gift_card. Insert-only, so a migration-1 row that backed an
+--    other_asset account with 'cash' or 'fixed_asset', or a gift_card account
+--    with 'cash', stays.
 -- 3. financial_accounts_black_box_cash: black box is for cash accounts only
 --    (ADR 0005 amendment 2026-11-29). Insert-only, so an existing black-box
 --    account of another kind stays readable.
@@ -60,12 +62,12 @@ WHEN NEW.parent_id IS NOT NULL AND (
 BEGIN SELECT RAISE(ABORT, 'INV-003/ADR 0008: category parent must be a same-type category with no postings'); END;
 CREATE TRIGGER ledger_accounts_financial_kind BEFORE INSERT ON ledger_accounts
 WHEN NEW.financial_account_id IS NOT NULL AND NOT (
-     (NEW.kind = 'cash'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('checking','savings','cash','gift_card','store_credit'))
+     (NEW.kind = 'cash'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('checking','savings','cash','store_credit'))
   OR (NEW.kind = 'card'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) = 'credit_card')
   OR (NEW.kind = 'loan'        AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('loan','other_liability'))
   OR (NEW.kind = 'investment'  AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('brokerage','retirement','hsa'))
   OR (NEW.kind = 'fixed_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('real_estate','vehicle'))
-  OR (NEW.kind = 'other_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) = 'other_asset'))
+  OR (NEW.kind = 'other_asset' AND (SELECT kind FROM financial_accounts WHERE id = NEW.financial_account_id) IN ('gift_card','other_asset')))
 BEGIN SELECT RAISE(ABORT, 'ADR 0008: ledger kind does not match the financial account kind'); END;
 CREATE TRIGGER financial_accounts_black_box_cash BEFORE INSERT ON financial_accounts
 WHEN NEW.tracking_mode = 'black_box' AND NEW.kind <> 'cash'

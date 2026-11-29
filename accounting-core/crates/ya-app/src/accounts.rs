@@ -2,11 +2,12 @@
 //!
 //! Creating a transparent financial account also creates its ledger account
 //! in the same commit (owner decision for `ya serve`). The ledger kind
-//! follows ADR 0008: checking, savings, cash-like -> `cash` (asset); credit
+//! follows ADR 0008: checking, savings, cash, store credit -> `cash` (asset); credit
 //! card -> `card` (liability); loan -> `loan` (liability); brokerage,
 //! retirement, HSA -> `investment` (asset); real estate, vehicle ->
 //! `fixed_asset` (asset: property whose value is tracked over time from
-//! estimates); other asset -> `other_asset` (asset; schema migration 2).
+//! estimates); gift card, other asset -> `other_asset` (asset; schema
+//! migration 2).
 //!
 //! Tracking mode (ADR 0005, amended 2026-11-29): black box is for cash only.
 //! Every other kind, brokerage and HSA included, is transparent. A black-box
@@ -43,14 +44,14 @@ pub const KINDS: &[(&str, &str)] = &[
 pub fn ledger_for(kind: FinancialKind) -> (AccountType, LedgerKind) {
     use FinancialKind as F;
     match kind {
-        F::Checking | F::Savings | F::Cash | F::GiftCard | F::StoreCredit => {
+        F::Checking | F::Savings | F::Cash | F::StoreCredit => {
             (AccountType::Asset, LedgerKind::Cash)
         }
         F::CreditCard => (AccountType::Liability, LedgerKind::Card),
         F::Loan | F::OtherLiability => (AccountType::Liability, LedgerKind::Loan),
         F::Brokerage | F::Retirement | F::Hsa => (AccountType::Asset, LedgerKind::Investment),
         F::RealEstate | F::Vehicle => (AccountType::Asset, LedgerKind::FixedAsset),
-        F::OtherAsset => (AccountType::Asset, LedgerKind::OtherAsset),
+        F::GiftCard | F::OtherAsset => (AccountType::Asset, LedgerKind::OtherAsset),
     }
 }
 
