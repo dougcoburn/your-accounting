@@ -2,7 +2,14 @@
 
 Status: Proposal (PM), 2026-11-28. Nothing here changes a settled decision; where the input brief meets one, [section 3](#3-where-the-brief-meets-settled-decisions) says which way it is reconciled.
 Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0012, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
-Revision 4 (Architect review, designer input and Doug's group-date answer applied). Decided: the settlement group header label is **Source-document date**, and the event date is the Source-document date if present, else the Occurred date (Doug, 2026-11-28). Items still marked **Pending Doug** (net-settlement build scope, Void without Restore) are open slots, not decisions. Anything labeled **PM interpretation** is not Doug's wording.
+**Revision log**
+- r1 (2026-11-28): PM proposal.
+- r2: Architect review applied (contributor side not locked, Occurred date wording, sub-states of Interpreted, Black-box button label, both-halves previews, glossary terms from PR #86).
+- r3: Frontend Engineer (designer) input folded in; PM decisions on the settlement group label and the read-only contributor link.
+- r4: Source-document date decided (Doug, 2026-11-28).
+- r5: Doug's decisions of 2026-11-28 applied: (1) the November test imports **all accounts from statements** and hand-entered statement endings are removed from the plan; (2) the Source-document date rule is confirmed through the Architect round; (3) net settlement (R-06) acceptance criteria and states are added, with build scope still open.
+
+**Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date (confirmed through the Architect round). The November test imports all accounts from statements. Items still marked **Pending Doug** (net-settlement commit scope, Void without Restore) are open slots, not decisions. Anything labeled **PM interpretation** is not Doug's wording.
 **Designer input: Frontend Engineer (acting as designer)** — palette and shortcut keys, per-settlement-group Commit, both-halves AR/AP previews, the Close step (4.10), accessibility and density notes, the import and edge-state tables, and the keyboard walkthrough of the November test are the designer's, folded into the matching sections. Where the two drafts differed, the PM's decisions stand and the difference is stated in [section 3](#3-where-the-brief-meets-settled-decisions). Wireframes are text sketches of behavior, not a visual design.
 All examples are synthetic (Checking A, Card B, Brokerage C, Acme Corp, relative days).
 
@@ -24,7 +31,7 @@ All examples are synthetic (Checking A, Card B, Brokerage C, Acme Corp, relative
 - Re-deciding MAP/ADR items: no open-reason enum, occurred date decides the period, valuation snapshots are display-only, no committed clearing for missing counterparts, mode-switch wizard and party-to-entity conversion deferred.
 - A sixth spine step: Commit is an action inside Review and Open items, not a stage (designer input, agreed).
 - The contributor-side recipe flow for Household contributions (post-v1). v1 has only a **read-only Related recipes link** to the contributor's own single-entity recipe, shown **only when the viewer has access to the contributor's Division**; nothing is written from it and its absence is never a missing counterpart.
-- The statement extractor as a feed (MAP out of scope, paused). The UI only needs a feed-adapter seam; see [section 9](#9-dependencies-on-other-units-not-ux-decisions).
+- Building the statement parsers themselves (separate units, one parser per institution format). The UI needs only the **import-source seam** (feed id, external id, account) so statements are the November source and other feeds can plug in later; see [section 9](#9-dependencies-on-other-units-not-ux-decisions).
 
 ## 2. Challenge to the brief's UX-shape hypothesis
 
@@ -83,12 +90,12 @@ Designer notes per view: the Register is a dense `role="grid"` with multi-select
 | Brief section 9 lists "Registry" and "Division" | Glossary: Division is the user-facing synonym of Accounting entity | UI shows **Division** with an info chip that opens the **Accounting entity** definition |
 | Net settlement vs reimbursement previews | Brief R-06 is net settlement (not v1); brief R-07 is the one-step "X reimburses Y" action (v1) | **Both-halves AR/AP previews** (both Divisions' postings, joined by `recipe_instance_id`) apply to the R-07 reimbursement preview and to Apply a payment in v1, and to the R-06 net settlement preview, which is display-only and not v1 ([4.4](#44-step-3-open-items)). The Architect's both-halves item is net settlement (R-06); R-07 is only the reimbursement preview |
 | "Allocate a payment", "Commit allocation" | Glossary: **Allocation** is retired (_Avoid_: allocation; say posting) | The UI says **Apply a payment** (designer input); the brief's R-06 and A-14 "allocation" wording is not used |
-| Sort key and Offset anchor | MAP: Occurred date decides the period; Posted date is evidence | Register sort uses **Occurred date** (the designer draft sorted by source-document date). **Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the group's event date is its Source-document date if present, else its Occurred date; offsets are measured against Occurred date. **PM interpretation, not Doug's words:** for a multi-member group with no source document, the event date is the earliest member's Occurred date (Doug's rule says only "Occurred date"); the fallback is kept for buildability and can be replaced by a different member rule without changing any other screen |
+| Sort key and Offset anchor | MAP: Occurred date decides the period; Posted date is evidence | Register sort uses **Occurred date** (the designer draft sorted by source-document date). **Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the group's event date is its Source-document date if present, else its Occurred date; offsets are measured against Occurred date. The rule is **confirmed through the Architect round**. **PM interpretation, not Doug's words, kept only because an anchor is still needed:** the header event date and the Offset column need one date per group, so for a multi-member group with no source document (card payoff, transfers) the anchor is the earliest member's Occurred date (Doug's rule says only "Occurred date"). Single-member groups and groups with a Source-document date never use it |
 | Flags vs sub-states (designer draft) | ADR 0006 states; Architect item 3 | The designer draft listed Blocked and Needs answer as derived flags and withdrew "Ready". This document keeps them as **sub-states of Interpreted** (Draft, Needs answer, Blocked, Ready), per settlement group, so counts sum; Rule changed and the health-check items stay flags |
 | R-10 "no contributing-entity side" | Glossary **Household contributions**: one debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe | The Household group shows exactly that pair, using the glossary term and leaf name (Household contributions — <party>) verbatim. The UI does **not** lock the absence of a contributor side: the contributor's own single-entity recipe, in the contributor's books, is allowed and appears only as a read-only **Related recipes** link, shown only when the viewer has access to the contributor's Division; the contributor-side recipe flow is post-v1. Owner contributions (owner equity in a business Division) are a different term and never offered for a Household deposit |
 | R-16 source-document date as the date of the group | MAP: Occurred date decides the period; Posted date is evidence only | Matching, window, Offset and period use **Occurred date**; Posted date is evidence only. The header shows a **Source-document date** field (label decided, Doug, 2026-11-28); the group's event date is the Source-document date if present, else the Occurred date |
 | W-4 Open/Blocked as states | ADR 0006: unreviewed, interpreted (draft), reconciled | Sub-states of Interpreted (Draft, Needs answer, Blocked, Ready); Blocked belongs to the single settlement group missing its counterpart ([section 5](#5-states-as-the-user-sees-them)) |
-| Nov test imports "November statements for all accounts" | MAP out of scope: statement extractor as a feed; month 1 uses manual offline extraction for accounts Monarch lacks | UI needs only a feed-adapter seam (ADR 0012 identity: feed id, external id, account). Which adapter feeds statement-only accounts is a dependency, not a UX call |
+| Nov test imports "November statements for all accounts" | MAP out of scope: statement extractor as a feed; month 1 used manual offline extraction for accounts Monarch lacks | **Decided by Doug 2026-11-28:** the statement extractor is unpaused (one parser per institution format, validated on October) and **November imports all accounts from statements**. The earlier default (Monarch CSV plus manually entered statement endings) is withdrawn; no screen asks the user to type a statement opening or closing balance. The UI keeps the import-source seam (ADR 0012 identity: feed id, external id, account) so other feeds can plug in later. This supersedes the MAP out-of-scope line for November; the MAP edit is outside this file |
 
 ## 4. Screens and flows
 
@@ -124,7 +131,8 @@ flowchart LR
 
 ```
 Import month 2026-11
-  Feed: Monarch CSV   [Choose file]     Statement-only accounts: [Accounts from statements ▸]
+  Source: Statements (one parser per institution format)   [Choose files]     Other feeds plug into the same import-source seam
+  Parsed: Checking A · Card B · Brokerage C · Loan D     Unrecognised format: [none]     Opening and closing balances come from the statements, never typed
   Result (re-import safe):  new 118 · unchanged 10 · revised 0 · skipped voids 4 (stay voided)
   Account flags:  ⚠ 2 accounts share identifier ••12 (Checking A, Card B)  [Resolve]   ⓘ Paystub destination looks like Checking A [Confirm / Not the same / Don't know yet]
 ```
@@ -139,7 +147,7 @@ Behaviour: import is idempotent (ADR 0012, C-7): the result shows new/unchanged/
 | Error | "Row 17: date not recognised" (row number and field name only, never the row); parsed rows stay usable |
 | Revised row | A revision (ADR 0012) marks the member "changed"; Review lists "N suggestions changed since this import" |
 
-Account display is name primary, identifier secondary; never last-4 alone (R-15).
+Account display is name primary, identifier secondary; never last-4 alone (R-15). A statement-sourced Observation may carry no imported category hint, so type suggestions rest on account types, description patterns and saved rules; an unrecognised statement format is reported by file name and parser, never by row content.
 
 ### 4.3 Step 2: Review (Register, Triage, Journal views)
 
@@ -183,7 +191,7 @@ Expected / missing: 1 (see slot)                   Open questions: none         
 Verdict log: (timestamp · who · from → to)         [ Commit (disabled: slot missing) ]  [ Resolve block ▸ ]  [ Correct ]  [ Make a rule ]  [ Clear recipe ]  [ Undo ]
 ```
 
-- **Offsets and windows use Occurred date.** The Offset column is each member's Occurred date minus the group's **event date**, which is its Source-document date if present, else its Occurred date (Doug, 2026-11-28). **PM interpretation, not Doug's words:** for a multi-member group with no source document the event date is the earliest member's Occurred date. **Posted date** is shown only as evidence and never drives matching or the Offset (MAP statement cutoff: Occurred date decides the period; Posted date explains in-flight items).
+- **Offsets and windows use Occurred date.** The Offset column is each member's Occurred date minus the group's **event date**, which is its Source-document date if present, else its Occurred date (Doug, 2026-11-28). **PM interpretation, not Doug's words, kept only because the Offset needs one anchor per group:** for a multi-member group with no source document the anchor is the earliest member's Occurred date; groups with a Source-document date and single-member groups never use it. **Posted date** is shown only as evidence and never drives matching or the Offset (MAP statement cutoff: Occurred date decides the period; Posted date explains in-flight items).
 
 **Per-line example (fixture 2, paycheck; designer).** The deferral line is missing, so only that settlement group is Blocked.
 
@@ -283,6 +291,21 @@ Net settlement preview — NOT committed, not v1 (default; Pending Doug)       h
 ```
 
   Both halves are AR/AP lines against known claims, so neither is a missing counterpart (ADR 0006). Committing an offset still needs the ADR 0001 amendment described in [section 8](#8-recommended-defaults-for-the-10-open-questions), question 7; until then the preview is the whole feature.
+
+  **Net settlement acceptance criteria (constraints settled, Doug via Captain, 2026-11-28; apply to the preview now and to the commit if it is ever built):**
+  - **NS-1** Each Division's books carry its own AR/AP halves; **no clearing account** on either side.
+  - **NS-2** Every AR/AP row links to its **specific claim** and its amount equals the amount applied to that claim; a row with no claim link, or a mismatched amount, is rejected (shown as a typed one-line reason).
+  - **NS-3** A completing net settlement must **zero each Division's AR/AP against the counterparty**: after it, each Division's open balance against that counterparty is 0.00 for the claims it covers, in each currency.
+  - **NS-4** **No orphan residual may carry over**: a partial offset that leaves a residual on one side only is not a completing net settlement and is not offered as one; the residual stays on its own claim as an open Reimbursement claim.
+  - **NS-5** The two halves are one cross-entity recipe joined by `recipe_instance_id` (ADR 0004); a missing half is reported by the health check, not hidden.
+
+  | Net settlement state (as the user sees it) | Meaning |
+  |---|---|
+  | Preview only | Display-only net owed and the both-halves preview; nothing writable (v1 default) |
+  | Complete offset | NS-1 to NS-5 all met: both Divisions' AR/AP vs the counterparty end at 0.00 |
+  | Not completing | The offset would leave an orphan residual (NS-4) or a row without a claim link (NS-2); the preview says which and the action is unavailable |
+
+  Build scope stays **Pending Doug**: PM default is display-only net owed in v1, with an ADR 0001 amendment first.
 - Blocked and Expected items from Review also list here so one screen answers "what is still open".
 - Keys: `g o` opens Open items; `j/k` move claims; `Enter` expands linked purchases. **Write-off** is never Income, never Contra-expense, never called a refund.
 
@@ -333,7 +356,7 @@ Keys (designer): `j/k` move accounts, `Enter` expands In-flight items, `g v` ope
 
 ### 4.8 Setup drawers: Accounts, Names, Rules and decisions
 
-**Accounts**: per account the name (identifier is secondary text, never last-4 alone, R-15), Division and the **entity default** ("untagged rows belong to Household") (R-22), Tracking mode (set at creation only, deferred wizard), pass-through setting (R-13), aliases and collisions, **Accounts from statements** (create with opening balance and import statement lines, R-14), and for investment accounts Book basis, last Valuation snapshot and the unrealized residual with an "Add Valuation snapshot" action (R-18).
+**Accounts**: per account the name (identifier is secondary text, never last-4 alone, R-15), Division and the **entity default** ("untagged rows belong to Household") (R-22), Tracking mode (set at creation only, deferred wizard), pass-through setting (R-13), aliases and collisions, **Accounts from statements** (create an account from its parsed statement: the opening balance and lines come from the statement, never typed; R-14), and for investment accounts Book basis, last Valuation snapshot and the unrealized residual with an "Add Valuation snapshot" action (R-18).
 
 **Names**: **Recipe types** and **Categories** lists (R-03). A rename shows an **impact preview**: how many Reconciled groups display the name and whether any Posting changes (a display rename changes none; a merge or re-parent reposts and flags **Rule changed**). A **lint view** lists labels that differ from the list (P-3).
 
@@ -463,7 +486,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | R-03 | Setup (Names) | Recipe types and Categories lists feed every label; rename with impact preview; lint view of off-list labels. Screens are not called "registry" (glossary) | v1 |
 | R-04 | Detail (`card_payoff`) | Out-legs and in-legs as slots, several payments in one group, compare to statement balance (equal, partial, over); no reimbursement slot exists in this type | v1; the statement comparison appears only when a statement balance is known |
 | R-05 | Open, Detail (`reimbursement`) | Candidate deposits across all accounts of the owed Division, ranked by (payer party, payee Division, amount, window), deterministic; partial and N-to-1 allowed; user confirms | v1 |
-| R-06 | Open | Open reimbursement claims panel (direction, from → to, opened, amount, age, linked purchases, "blocks commit? no"); lump **Apply a payment** with live residual (the term "allocation" is retired). Net settlement preview shows **both Divisions' AR/AP halves**, display only | Allocation and panel v1. Net settlement commit **not v1** (default; **Pending Doug**): ADR 0001 settles claims only by linked reimbursement or Write-off, so an offset needs an amendment |
+| R-06 | Open | Open reimbursement claims panel (direction, from → to, opened, amount, age, linked purchases, "blocks commit? no"); lump **Apply a payment** with live residual (the term "allocation" is retired). Net settlement preview shows **both Divisions' AR/AP halves**, display only, with acceptance criteria NS-1 to NS-5 ([4.4](#44-step-3-open-items)) | Allocation and panel v1. Net settlement commit **not v1** (default; **Pending Doug**): ADR 0001 settles claims only by linked reimbursement or Write-off, so an offset needs an amendment |
 | R-07 | Detail | One-step "X reimburses Y" buttons in both directions, named from the group's Divisions, create the claim halves without changing the recipe so it commits now. The journal preview shows **both Divisions' AR/AP halves** (joined by `recipe_instance_id`), as does Apply a payment. Net settlement is R-06, not R-07 | v1 |
 | R-08 | Picker | Classification chosen explicitly with definitions inline; a deposit matching more than one type shows all, none preselected, with the "Why" line | v1 |
 | R-09 | Open, Setup (Rules) | **Write-off** form (user picks treatment) commits as a new event; recurring patterns have Active/Ended with an end note; Ended patterns stop proposing and stop the "pattern missing" hint | v1 |
@@ -471,7 +494,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | R-11 | Detail | Ratio line (Household contributions — <party> leaves) as a hint only ("found at different ratio"), checkbox **Different ratio, intended**; other side shown as a Party when not visible, not as a missing half | v1 |
 | R-12 | Picker, Close | Transfer into a business Division asks "Owner contributions (equity) or loan, reimbursement, other?" and shows the consequence; Close has the monthly "Did any funding move from Household into a business Division?" check (found / none found) | v1 |
 | R-13 | Blocked | **Only the settlement group missing its counterpart is Blocked** (sub-state of Interpreted); sibling groups still commit. Three resolutions with consequences and a journal-preview diff each, (c) labeled "Book as expense (Black-box destination)" with no contra-expense wording; future claim settlement never blocks; pass-through wallets skipped, no expected counterpart | v1; (b) depends on R-14 |
-| R-14 | Setup (Accounts), Import | **Accounts from statements**: create with opening balance, import statement lines, then appears on Balance | v1 shell; the feed adapter that supplies statement lines is a dependency |
+| R-14 | Setup (Accounts), Import | **Accounts from statements**: create an account from its parsed statement (opening balance and lines come from the statement, never hand-entered), then it appears on Balance. **Decided by Doug 2026-11-28:** November imports all accounts from statements | v1; depends on the statement parsers (one per institution format) behind the import-source seam |
 | R-15 | Import, Setup (Accounts) | Accounts identified by institution, name/type and feed id, never last-4 alone; name primary, identifier secondary; collisions and possible aliases asked once and stored as an alias rule | v1 |
 | R-16 | Detail | Per-Observation table with **Occurred date**, **Posted date** (evidence only) and Offset measured on Occurred date; per-recipe-type window setting on Occurred date; header shows the **Source-document date** (label and rule decided, Doug, 2026-11-28): event date = Source-document date if present, else Occurred date; the earliest-member fallback for multi-member groups without a source document is a **PM interpretation** | v1 |
 | R-17 | Balance | In-transit asset | **Not v1**: default off in the brief, and no MAP/ADR treatment exists; legs post on occurred dates and in-flight items show on Balance both directions |
@@ -533,14 +556,14 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | 4 | Bulk accept stays suggestion-only | The user **selects** (filter then "Select all N matching"), the app shows a summary (count by recipe type and Division, total amount, flags excluded) and the user clicks **Commit N**. Only T1 or T2, no open question, no flag, and a simple recipe type are selectable. Each group gets its own verdict log entry. Nothing commits without that click |
 | 5 | Reopening after a rule change | Show the **Rule changed** flag per group; under about 25 groups list them inline with before/after. Above that, or more than 3 distinct effects, use a **batch view** grouped by (recipe type, Division, effect) with one representative diff per group and "Re-Commit group" with a summary. Committed groups stay Reconciled and unchanged until the user acts |
 | 6 | Viewer-relative visibility | Render a Division the viewer cannot open as a **Party** with an "Books not visible to you" info chip. It never counts as Missing half (ADR 0004: counterpart not visible is information). Ratio hints say "other side not visible", not "not found". Month 1 is one user with one grant, so v1 builds the rendering rule and tests it on a fixture; the multi-user UI stays deferred (MAP) |
-| 7 | Net settlement and clearing (brief R-06) | **Not v1 by default; build scope Pending Doug.** The preview already shows both Divisions' AR/AP halves (display only). Represent it later as a two-half offset recipe that posts Dr payable / Cr receivable to the counterpart on each Division's books against two known claims (a complete group, zero residual, no clearing account, no missing counterpart). That conflicts with ADR 0001 as written, so it needs an ADR amendment first. Until then the net owed is display-only |
+| 7 | Net settlement and clearing (brief R-06) | **Not v1 by default; build scope Pending Doug (PM default: display-only net owed in v1; ADR 0001 amendment first).** The preview already shows both Divisions' AR/AP halves (display only), and the settled constraints are acceptance criteria NS-1 to NS-5 in 4.4: no clearing account, each AR/AP row linked to its claim with a matching amount, a completing net settlement zeroes each Division's AR/AP against the counterparty, and no orphan residual carries over. Represent it later as a two-half offset recipe that posts Dr payable / Cr receivable to the counterpart on each Division's books against two known claims (a complete group, zero residual, no clearing account, no missing counterpart). That conflicts with ADR 0001 as written, so it needs an ADR amendment first. Until then the net owed is display-only |
 | 8 | Decision log home | **Project decisions** (GLOSSARY, ADRs, MAP) stay in the repo and the app ships a read-only index built from them. **Review answers** (alias confirmed, different ratio intended) are stored in the app as rule or decision rows. Minimum record for a settled term: term, definition, status (settled / proposed), decided by, decision date, source link, supersedes. The app never edits repo files; "Change the decision" writes a draft decision record file for the user to commit |
 | 9 | What a correction commit looks like for "fix a label" | One screen: the group preview with the **Committed** postings struck through and the **Replacement**, "dated to the Observation's Occurred date, recorded-at = now", one confirm. The reversal pair is **Superseded** (hidden) and visible with the audit toggle. A display rename of a Category is a Names action with no Commit at all (confirm with the Architect that a ledger account name is not part of immutable history) |
 | 10 | Telemetry for November | Local only, no network, **counts and timings, no row content**: per verdict (group id, verdict, from → to, timestamp, active seconds capped by idle), reversals (Undo after Commit and Correct), bulk run sizes, free-text field counts (S-3), rule hit and accepted-as-proposed counts (S-6). Exported as aggregate counts only to the private data directory, never the repo (privacy guards) |
 
 ## 9. Dependencies on other units (not UX decisions)
 
-- **U22/U23 feed seam**: ADR 0012 identity is feed id, external id and account. Statement-only accounts in the November test need an adapter (Monarch CSV alone is the only planned adapter); the UI treats any feed identically.
+- **U22/U23 import-source seam and statement parsers**: ADR 0012 identity is feed id, external id and account. **Decided by Doug 2026-11-28:** the statement extractor is unpaused, one parser per institution format validated on October, and November imports all accounts from statements. The Monarch CSV adapter (U23) is no longer the November source; the UI treats any source identically and the seam stays so other feeds can plug in later.
 - **U25/U30 recipe contract**: recipe types must declare slots (expected roles), Match hints, window and definition text so the picker, slots and Why line are generated, not hand-written.
 - **U26 settlement exclusivity**: the "Used in" disabled state reads the kernel rule.
 - **U25/U28 paystub staging**: how a Blocked deferral group's lines are staged relative to the paystub's committed lines is the recipe contract; the UI relies only on per-settlement-group Commit.
@@ -562,7 +585,7 @@ Used in the UI only after a decision record exists; until then wording falls bac
 | Recipe (header) | The recipe applied, shown over several groups when it has several lines such as a paycheck | "case" |
 | Recipe instance | Existing term, kept for a cross-entity recipe whose halves, one per entity database, share a `recipe_instance_id` (ADR 0004) | using it for single-entity groups |
 | Interpreted sub-states (Draft, Needs answer, Blocked, Ready) | Per settlement group refinement of Interpreted; Blocked only on the group missing its counterpart | new Review states, "Open" as an end state |
-| Source-document date | Date printed on the supporting document (paystub pay date). **Decided (Doug, 2026-11-28):** it is the settlement group header label, and the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date | calling it Occurred date or Posted date |
+| Source-document date | Date printed on the supporting document (paystub pay date). **Decided (Doug, 2026-11-28; confirmed through the Architect round):** it is the settlement group header label, and the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date | calling it Occurred date or Posted date |
 | Suggestion | A computed, unsaved group from a recipe's Match hints; becomes Interpreted when the user uses it | "proposal that commits" |
 | Tier (T1-T4) | Deterministic evidence level of a suggestion from declared hints and rules | "confidence" |
 | Saved rule | A scoped condition and effect that pre-fills a suggestion; never commits | "auto-accept" |
@@ -572,7 +595,7 @@ Used in the UI only after a decision record exists; until then wording falls bac
 
 ## 11. How the November test exercises the flows
 
-The test imports the November statements and Observations, resolves every row in the app, then cross-checks outside the app. The app supports it with a **Test export** (aggregates only, written to the private data directory) and the telemetry in Q10.
+The test imports **all November accounts from statements** (Decided by Doug 2026-11-28; no hand-entered statement endings), resolves every row in the app, then cross-checks outside the app. The app supports it with a **Test export** (aggregates only, written to the private data directory) and the telemetry in Q10.
 
 ### 11.1 Rehearse on the synthetic month first
 
