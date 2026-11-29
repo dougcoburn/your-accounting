@@ -2,8 +2,8 @@
 //!
 //! - [`registry`]: the per-login entity registry (ADR 0004). One SQLite
 //!   database per entity under `<data>/db/<slug>.sqlite`. It starts empty.
-//! - [`accounts`]: create a financial account together with its backing
-//!   ledger account, and list them.
+//! - [`accounts`]: create a financial account (a transparent one together
+//!   with its backing ledger account; a black-box one has none), and list them.
 //! - [`extractor_map`]: edit the extractor's heading map
 //!   (`<data>/local/accounts.toml`) without echoing its values.
 //! - [`web`] and [`http`]: `ya serve`, a server-rendered UI bound to
