@@ -27,17 +27,22 @@ _Synthetic example_: Doug moves 500 from Checking D (Doug) to Checking A (Househ
 - **The intercompany definition is not widened.** Only `receivable`/`payable` postings for the counterpart count (ADR 0004). Equity and Investment-in lines never count, so a cash Owner contribution is invisible to the recipe check by design.
 
 ### 3. Forgiveness policy and booking by direction (addenda, Doug 2026-11-28)
-- A claim not reimbursed within about **3 months** will most likely be forgiven as a gift to the other entity, per ADR 0001 forgiveness. The 3 months is a **review prompt**: the Open reimbursements panel flags claims older than about 3 months, asks the reviewer to forgive, keep open, or chase payment, and **suggests the category by direction** (table below). Nothing posts automatically; forgiveness is a new event the reviewer commits (ADR 0001, INV-012).
+- **Reimbursement is the expected path; forgiveness is never automatic** (Doug 2026-11-28, 9:40pm). After about **3 months** unreimbursed, the Open reimbursements panel shows a **review prompt** whose default suggested action is **reimburse** (record or chase the payment), with keep open beside it. Forgiving the claim (ADR 0001) is a rare, secondary manual option the reviewer has to choose; it is not a suggested outcome. If the reviewer chooses it, the prompt pre-fills the category by direction (table below). Nothing posts automatically; forgiveness is a new event the reviewer commits (ADR 0001, INV-012).
 - Every forgiveness closes AR in the forgiving (creditor) entity and AP in the owing (debtor) entity, so it is a cross-entity recipe (ADR 0004): two halves, one `recipe_instance_id`, and the AR/AP lines are the intercompany postings. The intercompany definition is unchanged.
 - Booking by direction (approved, Doug 2026-11-28). "Forgiver" holds the AR; "owing side" holds the AP.
 
 | Direction (forgiver → owing side) | Treatment | Forgiver's half | Owing side's half |
 |---|---|---|---|
 | Doug or Household → Dragonfly | Owner contribution | Dr Investment in Dragonfly / Cr AR / Dragonfly | Dragonfly: Dr AP / <forgiver> / Cr Owner contributions (equity) |
-| Dragonfly → Doug or Household | Owner distribution | Dragonfly: Dr Owner distributions (equity) / Cr AR / <owing side> | Dr AP / Dragonfly / Cr Investment in Dragonfly (return of basis) |
+| Dragonfly → Doug or Household | Owner distribution, option (a) or (b) below | Dragonfly: Dr Owner distributions (equity) / Cr AR / <owing side> | Dr AP / Dragonfly / Cr Investment in Dragonfly (return of basis) |
 | Doug → Household | Household contribution | Doug: Dr Household contribution (non-deductible expense) / Cr AR / Household | Household: Dr AP / Doug / Cr Household contributions — Doug (non-taxable income) |
 | Household → Doug | Household gift | Household: Dr Household gift (non-deductible expense) / Cr AR / Doug | Doug: Dr AP / Household / Cr Gift received — Household (non-taxable income) |
 
+- **Dragonfly forgiving a claim on an owner offers two options** (Doug 2026-11-28, 9:40pm):
+  - **(a) Owner distribution only:** the row above, nothing else.
+  - **(b) Equal treatment of owners:** the same forgiveness, booked as that owner's distribution (row above), **plus** separate matching distribution event(s) to the other owner(s), so that owners are treated equally. Each matching payout is its own event pair, written as two single-entity recipes like a cash Owner contribution (§2): Dragonfly Dr Owner distributions / Cr <Dragonfly account>; the receiving owner Dr <its account> / Cr Investment in Dragonfly. The amounts match the forgiven balance **per ownership share**. The docs do not define Dragonfly's owners or their shares; where those shares come from is a reversible open item (Open questions), not a blocker.
+  - Every distribution in (a) or (b) is subject to INV-024.
+- **INV-024 (no distribution above basis; application-layer validation, not kernel-enforced).** A forgiveness or distribution that credits a receiver's Investment in Dragonfly must not take that account below zero, per currency. The cross-entity recipe writer checks the receiver's balance before writing either half and refuses the whole recipe (proposed code `DistributionExceedsBasis`). There is no excess-income line and no partial booking: the UI blocks with an explanation (receiver's basis, requested amount, shortfall) instead of warning.
 - **One-entity viewers.** A viewer who can see only one entity sees only that entity's half, with the other entity shown as a Party (ADR 0003). The recipe check reports the other half as "counterpart not visible", which is information, not a failure. _Synthetic_: Household forgives Dragonfly 300. A Dragonfly-only viewer sees "Dr AP / Household 300, Cr Owner contributions 300; counterparty: Household (party)" and no Household accounts. A Household-only viewer sees "Dr Investment in Dragonfly 300, Cr AR / Dragonfly 300; counterparty: Dragonfly (party)".
 - Parties without books (Esther, Acme Corp) keep ADR 0001's rule: the user picks the treatment at decision time, and only the visible entity's half exists.
 
@@ -67,7 +72,7 @@ _Synthetic example_ (future commit; in v1 this is a preview only): Claim 1: Doug
 - Two new expense or asset categories per contributing pair (Household contribution, Investment in Dragonfly). Both are ordinary ledger accounts (ADR 0008).
 - The UX shows both halves of any cross-entity recipe in its journal preview, and only one entity's pair for a contribution.
 - `obligation_settlements` today links a claim to an **event**, not a posting, and has kinds `payment` and `forgiveness` only. INV-021 needs a posting-level link, and the offset needs a kind. Those schema changes wait for the deferred net-settlement commit; v1 needs neither.
-- The Open reimbursements panel needs a claim age and a ~3-month forgiveness prompt that suggests the category by direction (§3).
+- The Open reimbursements panel needs a claim age and a ~3-month review prompt whose default action is reimburse; forgiveness is a secondary manual option that pre-fills the category by direction and, from Dragonfly, offers options (a) and (b) (§3). INV-024 blocks distributions above basis.
 - New categories: Owner distributions (equity, Dragonfly), Household gift (non-deductible expense, Household), Gift received — Household (non-taxable income, Doug), and Black-box outflow / Black-box inflow per entity (§5).
 
 ## Open questions for Doug
@@ -75,8 +80,8 @@ Deferred with the net-settlement commit (not needed for v1; one-way doors when t
 1. **Posting-level claim link.** Default proposal: add `posting_id` to `obligation_settlements` (one row per AR/AP posting) and record the opening AR/AP posting on `obligations`. This is a schema shape change on append-only tables.
 2. **Offset kind.** Default proposal: add settlement kind `offset` beside `payment` and `forgiveness`, rather than recording an offset as a `payment`.
 
-Needed now:
-3. **Distribution above basis.** An Owner distribution credits the receiver's Investment in Dragonfly as a return of basis. If a forgiven claim from Dragonfly exceeds the receiver's basis, that asset would go negative. Default until Doug decides: the review prompt warns and does not propose the commit.
+Open, reversible:
+3. **Owner-share source (reversible, not a blocker).** Option (b) matches the forgiven balance per ownership share, but the docs do not define Dragonfly's owners or their shares. Where the shares are recorded (for example an entity setting in the registry, or derived from Owner contributions) is open; until then option (b) asks the reviewer for the matching amounts.
 
 ## Alternatives considered
 - **Contributions as cross-entity recipes with equity or expense lines as intercompany.** Rejected: it widens the ADR 0004 intercompany definition and the recipe check for no gain, since nothing is owed back.
