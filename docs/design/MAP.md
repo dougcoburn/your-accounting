@@ -109,6 +109,8 @@ ADRs: docs/adr/0001-0013 (drafted 2026-11-19, revised after Eng Leads review 202
 
 - Statement extractor in scope (Doug, 2026-11-28): the extractor is unpaused, and November is imported for all accounts from their statements (the November test in the UX brief, section 8). The feed itself is the U45 entry above: an observation feed under ADR 0012 identity rules, with the statement as the reconciliation authority through its start and end balances. Its output stays outside the repo; fixtures derived from it are synthetic. This removes the former out-of-scope line "Statement extractor as an observation feed"; only saving statements as Evidence attached to transactions stays out of scope (see Out of scope).
 
+- Account kinds and tracking modes (2026-11-29, owner, PR 91 Q2 reversed and Q5): black box is for cash accounts only; brokerage is always transparent. `fixed_asset` is real property and vehicles whose value is tracked over time from estimates; other assets get their own ledger kind `other_asset` (schema migration 2; ADR 0005 and ADR 0008 amendments). A pass-through ("via") service such as a payment courier keeps no balance and is not a financial account; using its statements as evidence for the real accounts' transactions is a follow-up.
+
 - Prototype A review (Doug, 2026-11-26). There is no separate product brief or feedback log. These points are the record:
   - PA-01, open design issue (U43): navigation is hard. Primary workflows must be easy to reach. No navigation pattern is chosen.
   - PA-02 (U07): the user can clear an assigned recipe and clear an assigned category.

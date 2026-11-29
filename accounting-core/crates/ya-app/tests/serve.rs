@@ -547,18 +547,39 @@ fn creating_an_account_creates_its_ledger_account() {
     .expect_err("savings");
     assert_eq!(err.code, "tracking_mode");
 
-    let brokerage = create_account(
+    // Black box is for cash only; brokerage is always transparent.
+    let err = create_account(
         &mut kernel,
         &form("Example Brokerage", "brokerage", "black_box"),
     )
-    .expect("brokerage");
-    assert_eq!(brokerage.ledger_account_id, None);
+    .expect_err("brokerage black box");
+    assert_eq!(err.code, "tracking_mode");
+    let cash = create_account(&mut kernel, &form("Example Cash", "cash", "black_box"))
+        .expect("black-box cash");
+    assert_eq!(cash.ledger_account_id, None);
     let open_brokerage = create_account(
         &mut kernel,
         &form("Example Brokerage 2", "brokerage", "transparent"),
     )
     .expect("brokerage transparent");
     assert!(open_brokerage.ledger_account_id.is_some());
+
+    // Other asset has its own ledger kind; fixed_asset is property and vehicles.
+    for (name, kind, ledger_kind) in [
+        ("Example Other", "other_asset", "other_asset"),
+        ("Example House", "real_estate", "fixed_asset"),
+        ("Example Car", "vehicle", "fixed_asset"),
+    ] {
+        let created = create_account(&mut kernel, &form(name, kind, "")).expect(kind);
+        let rows = kernel
+            .ledger_accounts_for_financial_account(&created.financial_account_id)
+            .expect("rows");
+        assert_eq!(
+            (rows[0].account_type.as_str(), rows[0].kind.as_str()),
+            ("asset", ledger_kind),
+            "{kind}"
+        );
+    }
 
     let mut bad = form("Example Loan", "loan", "");
     bad.last4 = "12345".to_string();
@@ -568,21 +589,13 @@ fn creating_an_account_creates_its_ledger_account() {
     );
 
     let listed = kernel.list_financial_accounts().expect("list");
-    assert_eq!(listed.len(), 5);
-    let modes: Vec<_> = listed
+    assert_eq!(listed.len(), 8);
+    let black_box: Vec<_> = listed
         .iter()
-        .map(|row| row.tracking_mode.as_str())
+        .filter(|row| row.tracking_mode == "black_box")
+        .map(|row| row.kind.as_str())
         .collect();
-    assert_eq!(
-        modes,
-        [
-            "transparent",
-            "transparent",
-            "transparent",
-            "black_box",
-            "transparent"
-        ]
-    );
+    assert_eq!(black_box, ["cash"]);
     assert!(listed.iter().all(|row| row.currency == "USD"));
 }
 
@@ -721,7 +734,7 @@ fn upload_json_with_unmapped_account_then_create_map_and_retry() {
     assert_eq!(first.status, 200);
     let html = first.body_text();
     assert!(html.contains("column=account"), "{html}");
-    assert!(html.contains("Unmapped accounts"));
+    assert!(html.contains("Unmapped account sections"));
     assert!(html.contains("example · deposit · 9999"));
     assert!(html.contains("Create, map and retry"));
     assert!(
@@ -1111,7 +1124,7 @@ fn one_statement_lands_in_each_owning_entity() {
     assert!(html.contains("example · card · 5588"));
     assert!(html.contains("<td>Example Household</td>"));
     assert!(html.contains("<td>Acme LLC</td>"));
-    assert!(!html.contains("Unmapped accounts"));
+    assert!(!html.contains("Unmapped account sections"));
     assert!(!html.contains("Acme Corp payroll") && !html.contains("Example Hardware"));
     assert_eq!(observations(tmp.path(), &household), 2);
     assert_eq!(observations(tmp.path(), &business), 1);
@@ -1146,7 +1159,7 @@ fn an_unmapped_section_offers_create_and_map_while_the_rest_imports() {
     )
     .body_text();
     assert_eq!(html.matches(">imported<").count(), 1, "{html}");
-    assert!(html.contains("Unmapped accounts"));
+    assert!(html.contains("Unmapped account sections"));
     assert!(html.contains("<strong>example · card · 5588</strong>"));
     assert!(
         html.contains("<option value=\"acme-llc\" selected>Acme LLC</option>"),
@@ -1692,4 +1705,97 @@ fn a_cross_site_move_is_refused() {
     }
     assert!(account_id(tmp.path(), &household, "Example Checking").is_some());
     assert_eq!(account_id(tmp.path(), &business, "Example Checking"), None);
+}
+
+// ----- owner decisions 2026-11-29: black box cash only; pass-through -----
+
+#[test]
+fn the_form_offers_no_brokerage_black_box_and_labels_fixed_assets() {
+    let tmp = Tmp::new("labels");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let html = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(html.contains("Black box is for cash only"), "{html}");
+    assert!(html.contains("Real estate (fixed asset)"));
+    assert!(!html.contains("brokerage and cash"));
+    assert!(!html.to_lowercase().contains("paypal"));
+    let refused = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Brokerage"),
+            ("kind", "brokerage"),
+            ("tracking_mode", "black_box"),
+        ],
+    );
+    assert_eq!(refused.status, 400);
+    assert!(refused
+        .body_text()
+        .contains("black box is for cash accounts only"));
+}
+
+#[test]
+fn an_existing_black_box_brokerage_account_is_shown_and_not_rewritten() {
+    let tmp = Tmp::new("legacy-black-box");
+    let app = app(tmp.path());
+    let household = create_entity(&app, "Example Household");
+    let business = create_entity(&app, "Acme LLC");
+    // A row the earlier rule allowed (written before the storage trigger).
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join(format!("db/{household}.sqlite")))
+            .expect("open");
+        let trigger: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'financial_accounts_black_box_cash'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("trigger");
+        conn.execute_batch(&format!(
+            "BEGIN;
+             DROP TRIGGER financial_accounts_black_box_cash;
+             INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at)
+               VALUES('01J0000000000000000000FBR1','Example Brokerage','brokerage','USD','black_box','2026-01-02T03:04:05Z');
+             {trigger};
+             COMMIT;"
+        ))
+        .expect("legacy row");
+    }
+    let page = get(&app, &format!("/e/{household}/accounts"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("Example Brokerage"), "{html}");
+    assert!(
+        html.contains("now for cash only; kept as created"),
+        "{html}"
+    );
+    let moved = move_to(&app, &household, "01J0000000000000000000FBR1", &business);
+    assert_eq!(moved.status, 400);
+    assert!(moved.body_text().contains("created under an earlier rule"));
+    assert_eq!(rows_in(tmp.path(), &household, "financial_accounts"), 1);
+    assert_eq!(rows_in(tmp.path(), &business, "financial_accounts"), 0);
+}
+
+#[test]
+fn a_pass_through_section_is_not_offered_as_an_account() {
+    let tmp = Tmp::new("pass-through");
+    let app = app(tmp.path());
+    create_entity(&app, "Example Household");
+    let response = upload(
+        &app,
+        "",
+        &[("passthrough.json", &fixture("passthrough.json"))],
+    );
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert!(
+        html.contains("pass-through service, not an account"),
+        "{html}"
+    );
+    assert!(html.contains("keeps no balance"), "{html}");
+    assert!(!html.contains("Create, map and retry"), "{html}");
+    assert!(!html.contains("Map and retry"), "{html}");
+    // A section with balances in the same flow still gets the offer.
+    let other = upload(&app, "", &[("unmapped.json", &fixture("unmapped.json"))]);
+    assert!(other.body_text().contains("Create, map and retry"));
 }

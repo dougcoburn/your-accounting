@@ -14,7 +14,8 @@ use statement_adapter::{
 };
 
 use crate::accounts::{
-    create_account, display_key, list_accounts, suggested_kind, AccountForm, AccountListing, KINDS,
+    create_account, display_key, legacy_note, list_accounts, suggested_kind, AccountForm,
+    AccountListing, KINDS,
 };
 use crate::error::AppError;
 use crate::extractor_map::{map_path, ExtractorMap};
@@ -23,7 +24,7 @@ use crate::http::{Request, Response};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
 use crate::registry::{valid_slug, RegisteredEntity, Registry};
 use crate::relocate::move_account;
-use crate::routing::{import_routed, RoutedFile, SectionStatus};
+use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
 
 const STATEMENT_KINDS: &[&str] = &["deposit", "card", "loan"];
 
@@ -914,8 +915,10 @@ fn account_fields(defaults: &AccountDefaults) -> String {
 <label><span>Kind</span><select name=\"kind\">{}</select></label>\
 <label><span>Currency</span><input value=\"USD\" disabled size=\"4\"></label>\
 <label><span>Tracking mode</span><select name=\"tracking_mode\">{}{}</select></label>\
-<p class=\"muted\">Black box is allowed for brokerage and cash only. HSA and all other kinds are transparent. \
-A transparent account also gets its ledger account.</p>\
+<p class=\"muted\">Black box is for cash only; every other kind, brokerage included, is transparent. \
+A transparent account also gets its ledger account. Real estate and vehicles are fixed assets, \
+whose value is tracked over time from estimates. Other asset is for anything else you own that \
+holds a balance.</p>\
 <label><span>Institution</span><input name=\"institution\" maxlength=\"120\" value=\"{}\"></label>\
 <label><span>Last 4</span><input name=\"last4\" maxlength=\"4\" inputmode=\"numeric\" pattern=\"[0-9]{{4}}\" value=\"{}\"></label>",
         esc(&defaults.name),
@@ -1033,7 +1036,14 @@ fn accounts_table(
             esc(&account.name),
             esc(&account.kind),
             esc(&account.currency),
-            esc(&account.tracking_mode),
+            match legacy_note(account, &listing.ledger) {
+                Some(note) => format!(
+                    "{}<br><span class=\"muted\">{}</span>",
+                    esc(&account.tracking_mode),
+                    esc(&note)
+                ),
+                None => esc(&account.tracking_mode).to_string(),
+            },
             esc(account.institution.as_deref().unwrap_or("—")),
             account
                 .last4
@@ -1077,8 +1087,11 @@ fn failure_cell(column: &str, message: &str) -> String {
     )
 }
 
-fn section_cell(status: &SectionStatus) -> String {
-    match status {
+fn section_cell(section: &SectionResult) -> String {
+    if section.pass_through && section.status == SectionStatus::Unmapped {
+        return "<span class=\"skip\">not imported</span> <span class=\"muted\">pass-through service, not an account</span>".to_string();
+    }
+    match &section.status {
         SectionStatus::Imported {
             inserted,
             revised,
@@ -1136,7 +1149,7 @@ fn results_table(results: &[RoutedFile]) -> String {
                     .as_ref()
                     .map(|entity| esc(&entity.name))
                     .unwrap_or_else(|| "—".to_string()),
-                section_cell(&section.status)
+                section_cell(section)
             ));
         }
     }
@@ -1191,6 +1204,20 @@ fn unmapped_section(
                 continue;
             }
             seen.push(id);
+            if section.pass_through {
+                out.push_str(&format!(
+                    "<div class=\"fix\"><p><strong>{} · {} · {}</strong> <span class=\"muted\">{}</span></p>\
+<p class=\"muted\">No opening or closing balance is printed, so this is a pass-through (\"via\") service \
+that moves money between your accounts and keeps no balance. It is not a financial account, so no \
+account is suggested for it. Using such statements as evidence for the real accounts' transactions \
+is planned; until then this section is left unimported.</p></div>",
+                    esc(&section.bank),
+                    esc(&section.kind),
+                    esc(&display_key(&section.key)),
+                    esc(&section.product),
+                ));
+                continue;
+            }
             let mut common = hidden("file", stored);
             common.push_str(&hidden("account", &section.section.to_string()));
             common.push_str(&hidden("default_entity", default_slug.unwrap_or("")));
@@ -1239,7 +1266,7 @@ fn unmapped_section(
     if out.is_empty() {
         return String::new();
     }
-    format!("<section><h2>Unmapped accounts</h2>{out}</section>")
+    format!("<section><h2>Unmapped account sections</h2>{out}</section>")
 }
 
 /// A plain inbox name: ASCII letters, digits, `.`, `_`, `-`; a `.pdf` or

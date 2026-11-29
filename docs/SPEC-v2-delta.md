@@ -2,7 +2,7 @@
 
 **Status:** Proposed (U15, 2026-11-22). Principal approved the direction (PR 19 review) and the required fixes are applied; Doug merges.
 **Applies to:** `docs/SPEC.md` (v0.2, amended 2026-11-22).
-**Executable schema:** `docs/schema-v2.sql` (fresh migration 1). Smoke checks: `docs/schema-v2-smoke.sh` (synthetic data only).
+**Executable schema:** `docs/schema-v2.sql` (fresh migration 1; migration 2 of 2026-11-29 adds ledger kind `other_asset` and the cash-only black-box rule, KERNEL_INTERFACE_SPEC §8.17). Smoke checks: `docs/schema-v2-smoke.sh` (synthetic data only).
 
 This file lists what v2 changes in the v0.2 spec and why. Where this delta and `docs/SPEC.md` disagree, this delta wins. Where this delta and an ADR disagree, the ADR wins, and the delta has a bug. The SPEC text itself gets rewritten after the month-1 interaction spec freezes (U13). This delta is meant to make that rewrite mechanical.
 
@@ -44,7 +44,7 @@ This file lists what v2 changes in the v0.2 spec and why. Where this delta and `
 
 ### §2.2 Financial accounts
 - The owner is implicit: every financial account in a database belongs to that database's entity. INV-004 holds by construction.
-- New `tracking_mode` is either transparent or black_box, fixed at creation for month 1 (ADR 0005).
+- New `tracking_mode` is either transparent or black_box, fixed at creation for month 1 (ADR 0005). Black box is for cash accounts only (ADR 0005 amendment 2026-11-29).
 - Only `last4` is stored, never a full account number. This matches the U01 data guard.
 - Account ownership transfer between entities (open decision 7) stays deferred.
 

@@ -51,6 +51,9 @@ pub(crate) fn map_message(msg: &str, site: SqlSite) -> Error {
         return Error::new(Code::InvalidShape, &["ADR 0004"], vec![])
             .with_token("counterpart_expectations");
     }
+    if msg.contains("black box is for cash accounts only") {
+        return Error::new(Code::InvalidShape, &["ADR 0005"], vec![]).with_token("tracking_mode");
+    }
     if let Some((code, seal_is_miss)) = map_raise(msg) {
         if matches!(site, SqlSite::Seal) && seal_is_miss {
             return Error::new(Code::ValidatorMissed, &[code.as_str()], vec![]);
