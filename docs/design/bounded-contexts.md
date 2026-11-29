@@ -64,8 +64,8 @@ Each context gets a one-page `docs/contexts/<name>/INTERFACE.md` (§7). Below is
 
 ### 3.0 Shared kernel (a small shared vocabulary, not a context)
 
-- **Types:** `Money { amount_minor: positive int, currency: ISO 4217 }`; `Ulid`; `Revision` (`expected_revision`, `seq`); `CommitId`; dates (`effective_date` is the occurred date and assigns the period); the error envelope `{ code, class: user|import|bugcheck, refs, ids }` (KIS §4).
-- **Terms (about 7):** Minor units, Commit, Effective date vs. recorded-at, Occurred date, Accounting entity, Entity id, Append-only journal.
+- **Types:** `Money { amount_minor: positive int, currency: ISO 4217 }`; `Ulid`; `Revision` (`expected_revision`, `seq`); `CommitId`; dates (`effective_date` is the source-document date when present, else the occurred date, and assigns the period; amended 2026-11-28); the error envelope `{ code, class: user|import|bugcheck, refs, ids }` (KIS §4).
+- **Terms (about 6):** Minor units, Commit, Dates (effective date, occurred date, recorded-at; one GLOSSARY entry since 2026-11-28), Accounting entity, Entity id, Append-only journal.
 - **Load:** KIS §2 (revision protocol) and the §4 preamble. Delta §3 (commit protocol).
 - **Rule:** keep it under about 10 terms. Anything added here costs every context.
 
@@ -74,7 +74,7 @@ Each context gets a one-page `docs/contexts/<name>/INTERFACE.md` (§7). Below is
 - **Purpose:** one entity database's books: reference rows, events and postings, corrections, the commit seal, the numbered invariants that are not owned below, and the write freeze.
 - **Interface:** `open(path, clock, ids)`, `begin_transaction(expected_revision)`, `append_event(event, postings)` (event and lines only, ADR 0011), `correct(target, replacement)`, `commit()`, `record_write_freeze` / `clear_write_freeze`, and the kernel half of a recipe write (§3.9: an event carrying `recipe_instance_id` and counterpart fields, where an identical retry is a no-op). It also exposes a **validator rule hook**, so a context can add a per-event commit rule without editing core rules (FX uses this), and the **context participant hook** (decided, ADR 0011 option (i); normative in KIS §3.14). Participants are registered at `open`. `stage(tx, kernel-staged ids, payload)` runs after each `append_event`/`correct`, and `validate(tx, staged set)` runs at `commit` before the seal. Both use a `ContextTx` scoped to the participant's own tables. Context link rows therefore commit in the kernel's transaction.
 - **Errors:** `Unbalanced`, `InsufficientPostings`, `NonLeafCategory`, `CategoryParentInvalid`, `LedgerKindMismatch`, `CurrencyMismatch`, the reversal and supersede family, `StaleRevision`, `MissingExpectedRevision`, `WriteLocked`, `CommitSealed`, `IdempotencyConflict`, `InvalidShape` (closed token list), the §4.2 bugchecks.
-- **Owns terms:** Posting, Ledger account, Account type, Category, Superseded, Party, Party id, Tracking mode, Black-box account, Contra-expense, Income, Valuation snapshot, Book basis.
+- **Owns terms:** Posting, Ledger account, Account type, Category, Superseded, Party, Party id, Tracking mode (Black-box account folded in, 2026-11-28), Contra-expense, Income, Valuation snapshot, Book basis, Unrealized gain/loss (moved from FX, 2026-11-28).
 - **Load:** KIS §1, §2, §3.1–§3.4, §3.9, §3.11, §3.13, §4, §5, §8.4–§8.8, §8.14, §8.15. Delta §3 and §4. ADRs 0002, 0003, 0005, 0008. Tables: `entity`, `commits`, `kernel_state`, `parties`, `party_aliases`, `reference_renames`, `recipes`, `financial_accounts`, `ledger_accounts`, `accounting_events`, `event_counterpart_expectations`, `journal_postings`, `valuation_snapshots`. (`tags`, `posting_tags` and `refund_links` left the kernel with ADR 0011.)
 - **Must NOT need to know:** tags, observation/evidence/refund links (ADR 0011), feed formats, match hints, suggestion ranking, the registry, other entity databases, rate sources, viewer-relative presentation, or screens.
 - **Units:** U17 (done), U18, U19, U20, U35 (core part).
@@ -98,7 +98,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 - **Purpose:** settlement groups (draft, reconcile, dissolve), obligations and reimbursement claims, balance assertions and statements.
 - **Interface:** `draft_group`, `reconcile_group`, `dissolve_group`, obligation open/settle/forgive, and `assert_balance(account, date, balance_minor)`.
 - **Errors:** `DraftHasPostings`, `ReconciledGroupEmpty`, `NonzeroClearingResidual`, `PostingAlreadySettled`, `InvalidGroupTransition`, `SettlementPostingNotCurrent`, `DissolveWithoutReversal`, `DissolveWithoutRepost`, `LegsNotRegrouped`, `RecipeIncomplete`, `ClaimAccountMismatch`, `ClaimSettlementExceedsOpen`, `TransitiveInvalid`, `ClosedMonthViolation`, `StatementNotAgreed`.
-- **Owns terms:** Reimbursement claim, Write-off, Expected movement, In-flight item.
+- **Owns terms:** Reimbursement claim, Write-off, Expected movement, In-flight item, Date offset, and the claim rules INV-021 to INV-023 (ADR 0013 §4, 2026-11-28: event-level attribution, completion only at zero, no orphan residual), settlement kinds (`payment`, `forgiveness`; `offset` deferred), plus the ~3-month review prompt (default action: reimburse; forgiveness is a secondary manual option that pre-fills the category by direction).
 - **Load:** KIS §3.7, §3.8, §3.10, §8.3, §8.8, §8.10–§8.12. Delta §2.6 and §6. ADRs 0001 and 0006. Tables: `settlement_*`, `obligation*`, `statements`, `balance_assertions`.
 - **Must NOT need to know:** feed formats, the registry, or FX rates. FX Clearing rows are never settlement legs (ADR 0009).
 
@@ -107,7 +107,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 - **Purpose:** turn observations into ChangeSets. Own match hints and suggestion ranking.
 - **Interface:** `Recipe { code, version, build(observations, params) -> ChangeSet }` and `suggest(observation) -> ranked, deterministic list`. A ChangeSet holds the kernel part (events and lines) plus context parts (observation links, refund links, tag hints), each handed to its owning context. Refund links are owned here: `link_refund(refund line position, purchase_posting_id, amount_minor)` (ADR 0008 shape, INV-015 cap; ADR 0011). Recipes are a registered participant (KIS §3.14): the refund-link payload is staged by `stage` and checked by `validate` in the kernel's transaction.
 - **Errors:** `UnknownRecipe`, `RefundShapeInvalid`, `RefundCapExceeded` (owned here, ADR 0011), and the kernel's codes passed through unchanged (`RecipeIncomplete` and others).
-- **Owns terms:** Recipe code, Match hint, Entity tag (as a hint), refund link, Non-taxable fringe benefit, Investment income, Allocation (retired).
+- **Owns terms:** Recipe code, Match hint, Entity tag (as a hint), refund link, Non-taxable fringe benefit, Investment income, Allocation (retired), and since 2026-11-28 (ADR 0013): Household contributions, Owner contributions, Owner distributions, Household gift, Transfer, Black-box outflow / Black-box inflow, and the Non-taxable flag and black-box marker (category metadata). Forgiveness bookings by direction (ADR 0013 §3) are recipe shapes here, written as cross-entity halves through §3.5. Contributions are single-entity recipes, one in each entity's books, so they never reach §3.5. `card_payoff` is a specialization of `internal_transfer`.
 - **Load:** ADRs 0006, 0007, 0008 and 0011. KIS §3.3, for the ChangeSet shape only. Table `refund_links`. The §4.1 code list. Delta §11 (acceptance tests).
 - **Must NOT need to know:** triggers, §4.3 storage mapping, the freeze, other databases.
 - **Units:** U25, U27, U28, U30.
@@ -116,7 +116,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 
 - **Purpose:** write and correct the two halves of a cross-entity recipe instance. Run the recipe check across the registry.
 - **Interface:** `write_instance(instance_id, half_a, half_b)` (ordered writes, retries are idempotent), `correct_instance(...)` (always both halves), and `recipe_check(registry) -> [status]`. Status is one of: ok, counterpart not visible, missing half, orphaned for 7 days, duplicate, mismatched counterpart, or mismatched amount (per currency).
-- **Owns terms:** Recipe-instance id, Counterpart entity id, Counterpart expectation, Intercompany account and half amount, and the recipe-check half of "Health check".
+- **Owns terms:** Recipe-instance id, Counterpart entity id, Counterpart expectation, Intercompany account and half amount, Open / Completed claim instances (ADR 0013 §4; this context writes the Completed mark), Net settlement (ADR 0013 §4a; display-only in v1, commit deferred), and the recipe-check half of "Health check". The intercompany definition stays receivable/payable only (not widened, 2026-11-28). This context runs INV-024 (no distribution above the receiver's Investment in Dragonfly basis) before writing either half.
 - **Load:** ADR 0004. KIS §3.9 (the kernel's published language for one half), §8.9, §8.14, §8.15. The glossary "How these relate" paragraph. Tables: `accounting_events` (instance columns), `event_counterpart_expectations`, `entity`, `parties`.
 - **Upstream:** ledger core (§3.9), recipes, and the registry in the application shell.
 - **Must NOT need to know:** storage triggers, the commit seal internals, or FX rates. Under ADR 0009, cross-half FX is booked inside the converting side's own half, so this context sees only same-currency halves.
@@ -127,7 +127,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 - **Purpose:** single-currency ledger accounts, the one FX Clearing account, derived rates, rate plausibility, and per-currency reporting of FX groups.
 - **Interface, kernel side:** an account-currency rule and the FX Clearing shape rule, registered through the ledger core's validator rule hook, plus a `doctor_fx_clearing_shape` check. Errors: `CurrencyMismatch` (owned by core), and `InvalidShape` tokens `fx_clearing` and `account_currency`.
 - **Interface, application side:** `derived_rate(event) -> exact rational, displayed to 7 places`; `RateSource` port `(pair, date) -> reference rate and tolerance | no reference | needs a person`; and `plausibility(groups) -> findings`, which are information or warning only and always exit 0.
-- **Owns terms:** Account currency, Logical category vs. category ledger account, FX Clearing account, FX group, Derived rate, Effective balance, Net exchanged, Realized exchange gain/loss, Rate plausibility check, Unrealized gain/loss, FX translation.
+- **Owns terms:** Account currency, Logical category vs. category ledger account, FX Clearing account, FX group, Derived rate, Effective balance, Net exchanged, Realized exchange gain/loss, Rate plausibility check. (Unrealized gain/loss moved to ledger core and FX translation dropped, 2026-11-28.)
 - **Load:** ADR 0009, plus the ledger-core interface page. Delta §2.3 and §6.
 - **Must NOT need to know:** the registry internals, rate providers (behind the port), settlement groups, or feed formats. Observation `original_amount_minor` is just a feed fact.
 - **ACL:** `RateSource` is the anti-corruption layer toward any external rate data, including a person's gut check.
@@ -152,6 +152,7 @@ See §6. The kernel owns the runner and the finding shape. Contexts contribute c
 ### 3.10 UI (U37)
 
 - **Purpose:** screens over the JSON API.
+- **Owns terms:** Case (the review view of one settlement group; verdict states are sub-states of Interpreted; 2026-11-28).
 - **Load:** the JSON API page, and the prototype decisions in [MAP](MAP.md) and the month-1 plan. It does **not** load the KIS, the schema or the ADRs. Error codes reach it as codes plus messages, which the shell maps.
 
 ## 4. Context map

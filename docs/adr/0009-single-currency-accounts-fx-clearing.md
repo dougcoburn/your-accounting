@@ -230,3 +230,6 @@ Household's bank statement shows EUR 1,000.00 received and converted to USD 1,18
 
 ## Open questions for Doug
 None. The last one, FX across recipe halves, was decided on 2026-11-26 (decision 13).
+
+## Note (2026-11-28): effective date
+An FX group's effective date is its event's effective date: the source-document date when there is one, otherwise the Occurred date (ADR 0002 amendment 2026-11-28). The rate plausibility check uses that date. The deferred FX translation glossary entry was removed on 2026-11-28; this ADR adds no translation.

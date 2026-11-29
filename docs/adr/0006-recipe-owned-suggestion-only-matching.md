@@ -1,6 +1,6 @@
 # ADR 0006: Matching is recipe-owned and always a suggestion; groups commit only when complete
 
-Status: Proposed (revised 2026-11-20)
+Status: Proposed (revised 2026-11-20; amended 2026-11-28)
 
 ## Decision
 - Each **recipe type declares its own match hints** (amount tolerance, max participants such as N-sum up to 4, date window, party/memo patterns, counterparty account). Every match is made within exactly one recipe type; matching is a pure suggestion function outside the kernel.
@@ -12,3 +12,9 @@ Status: Proposed (revised 2026-11-20)
 
 ## Consequences
 Predictable, auditable matching with more clicks than auto-settle. Evidence strength may later rank suggestions but never commits them.
+
+## Amendment (2026-11-28): cases, blocking, and card payoff
+- A **Case** in the review UI is a view of one proposed settlement group. Its verdict states (Open, Specified, Corrected, Blocked, Accepted) are sub-states of Interpreted; the review states above are unchanged.
+- **Only the group missing its counterpart blocks.** Other groups split from the same observation (for example the paystub's other lines) may commit (Decision, "Reconciliation is per line").
+- `card_payoff` stays a separate recipe type: a specialization of `internal_transfer` with the same posting shape plus its own match hints and statement-balance comparison.
+- Cross-bank pairing windows match on the observations' Occurred dates; the offset shown is Occurred date minus the event's effective date (GLOSSARY "Dates").

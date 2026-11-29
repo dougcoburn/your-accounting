@@ -19,7 +19,7 @@ Refreshed again 2026-11-26 against `main` at 523a3c622401c9341f80dd1356155721153
 - #34 — kernel write path attaches `InvalidShape` token `recipe_party`
 
 **Destination (MAP):** the October 2025 Monarch CSV goes from imported observations to a posted, balanced ledger. Every observation is explained by a recipe and ends reconciled or voided, or stays open on the worklist.
-**Out of scope:** issues #6–#17 (deferred), MCP and agent auth, multi-month work, polished reports. Statement feeds are U45.
+**Out of scope:** issues #6–#17 (deferred), MCP and agent auth, multi-month work, polished reports. Statement feeds are U45 and in scope (2026-11-28, Doug: the statement extractor is unpaused, and the November test imports November for all accounts from statements; see MAP).
 
 ## Progress as of 2026-11-26
 

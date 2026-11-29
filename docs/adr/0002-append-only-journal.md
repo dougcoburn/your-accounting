@@ -1,6 +1,6 @@
 # ADR 0002: Append-only journal; corrections are atomic, validated commits
 
-Status: Proposed (revised 2026-11-20; amended 2026-11-22). Resolves Spec v0.2 open decision 9.
+Status: Proposed (revised 2026-11-20; amended 2026-11-22; effective-date amendment 2026-11-28). Resolves Spec v0.2 open decision 9.
 
 ## Context
 Settled groups sometimes need correcting. v0.2's schema is mutate-and-audit (`state`/`revision` columns, replacement current state), which contradicts the append-only intent.
@@ -27,3 +27,7 @@ Doug: a commit-time "superseded" flag does not violate the spirit of append-only
 - `doctor` rebuilds and verifies the flag from reversal links (`reverses_id`) and reports any drift.
 - **Never compact the journal.** Speed-ups are rebuildable caches or indexes, never deletions.
 - Correction of a correction works the same way: each corrected entry is superseded by its own reversal (Spec AT-033).
+
+## Amendment (2026-11-28, Doug): effective date is the source-document date when present
+- An event's effective date is its **source-document date** when the recipe has one (for example the paystub pay date), otherwise the observation's **Occurred date**. This amends the 2026-11-22 decision (MAP "Statement cutoff"), which used the occurred date alone.
+- "Effective-dated to the underlying observation's date" above now reads: a correction keeps the effective date of the event it corrects, and a replacement may carry a corrected effective date (SPEC-v2-delta §5 Q2, unchanged).

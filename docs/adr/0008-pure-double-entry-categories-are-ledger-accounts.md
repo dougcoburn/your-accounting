@@ -1,6 +1,6 @@
 # ADR 0008: Kernel is pure double-entry; categories are income/expense ledger accounts
 
-Status: Accepted (2026-11-22, Doug; amended 2026-11-26, Doug)
+Status: Accepted (2026-11-22, Doug; amended 2026-11-26, Doug; non-taxable flag 2026-11-28)
 
 ## Context
 Spec v0.2 split the books in two: balance-sheet lines lived in `journal_postings`, while income and expense lived in a separate `allocations` table keyed to a `categories` tree. A purchase therefore never appeared in the journal as "debit expense, credit card liability", and the balance (Assets = Liabilities + Equity + Income - Expenses) could not be proved from postings alone. Doug expected ordinary double-entry in the kernel.
@@ -33,3 +33,7 @@ This follows ADR 0004's 2026-11-26 amendment: one database is one entity, so led
 - **The leaf/same-entity rule becomes leaf-only.** A posting to an income/expense account must use a leaf account. There is no posting-entity check, because every ledger account in the database is the entity's.
 - **INV-001:** for every accounting event, sum(debits) = sum(credits) **per currency** within `journal_postings` alone. The trial balance and A = L + Eq + (I - X) close per currency from that one table.
 - **Schema:** this removes `ledger_accounts.entity_id`, `journal_postings.entity_id`, their foreign keys to `entity`, the `journal_postings_entity_valid` trigger and the entity term in `ledger_accounts_parent_valid`. `commits_seal`, the clearing-residual check, `trial_balance` and `doctor_unbalanced_events` group by currency without `entity_id`.
+
+## Amendment (2026-11-28, Doug): home of the non-taxable flag
+- Tax treatment (non-taxable income such as Household contributions or a Non-taxable fringe benefit; non-deductible expense such as the contributor's Household contribution) is **category metadata in the recipes context's category registry**. The **black-box** marker on Black-box outflow and Black-box inflow (ADR 0013 §5), which reports them separately from regular spending, lives in the same place. It is not a sixth Account type and not a kernel column, and the kernel never reads it. Its storage is specified when the registry is built.
+- The fringe-benefit gross-up stays as decided: compensation plus an equal expense or transfer, one balanced pair inside the earner's own books (INV-001).

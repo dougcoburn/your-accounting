@@ -1,6 +1,6 @@
 # ADR 0004: Entities are isolated databases; the application orchestrates cross-entity recipes
 
-Status: Proposed (revised 2026-11-20; amended 2026-11-26; rewritten 2026-11-26, Doug: "Yes, rewrite it"; recipe-check and multi-currency answers 2026-11-26, Doug)
+Status: Proposed (revised 2026-11-20; amended 2026-11-26; rewritten 2026-11-26, Doug: "Yes, rewrite it"; recipe-check and multi-currency answers 2026-11-26, Doug; contributions and net settlement amended 2026-11-28, ADR 0013)
 
 The rewrite below is the current decision. The earlier decision text and the earlier amendment are kept under "History" so the reasoning stays traceable. Where the history and the rewrite differ, the rewrite wins.
 
@@ -109,6 +109,12 @@ Each half's intercompany amount is its AR / Dragonfly or AP / Household line, 1,
   - one database restored from an older backup
   - a registry row whose file now holds a different `entity` (`RegistryMismatch`, nothing written)
   - a counterpart database missing from the registry (reported as "counterpart not visible", not as a missing half)
+
+## Amendment (2026-11-28, Doug): what is and is not a cross-entity recipe (ADR 0013)
+- **Contributions are not cross-entity recipes.** A Household contribution and a cash Owner contribution are two single-entity recipes, one in each entity's books: no `recipe_instance_id`, no `counterpart_entity_id`, no counterpart expectation, and no missing-half finding (ADR 0013 §1 and §2).
+- **The intercompany definition is not widened.** Only `receivable`/`payable` postings for the counterpart's party id count. Equity, expense and Investment-in lines never count.
+- **Open claim instances** (Doug 2026-11-28; ADR 0013 §4). Halves still commit immediately. A claim instance stays Open, with no time limit, until each entity's AR/AP attributed to it nets to zero; then it can be marked Completed. Settlement events (payments, forgiveness) keep their own recipe-instance ids for pairing and record which claim instance(s) they complete in `obligation_settlements` (event level). An Open instance is not a missing half: the missing-half and orphaned-for-7-days checks apply only to halves. **Net settlement** (one event completing several instances, cash and/or offsets, Dr AP / Cr AR, no clearing account; ADR 0013 §4a) is deferred: v1 only displays it.
+- **Both halves are shown.** Any one-step "X reimburses Y" action creates a claim on AR/AP in the paying entity and a mirrored half in the other entity; the journal preview shows both halves.
 
 ## History
 
