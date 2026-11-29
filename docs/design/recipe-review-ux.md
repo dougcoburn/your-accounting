@@ -1,22 +1,22 @@
 # Recipe review UX: from imported Observations to committed ledger transactions, no AI agent in the loop
 
 Status: Proposal (PM), 2026-11-28. Nothing here changes a settled decision; where the input brief meets one, [section 3](#3-where-the-brief-meets-settled-decisions) says which way it is reconciled.
-Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0012, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
+Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0013, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
 
 ## Ready for review (r8)
 
 **Decided (Doug, 2026-11-28 unless noted):**
 - Settlement group header label is **Source-document date**; event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date (confirmed through the Architect round).
 - The November test imports **all accounts from statements** (statement extractor unpaused, one parser per institution format, validated on October); no hand-entered statement endings. The import-source seam stays so other feeds can plug in later.
-- **Net settlement (R-06):** v1 ships the display-only net-owed preview only (both Divisions' AR/AP halves per claim); the commit and its ADR 0001 amendment are deferred. NS-1 to NS-5 are the acceptance criteria for the post-v1 commit.
-- **Claim aging and Forgive (write-off):** claims older than the aging threshold (3 months, Doug's number) are flagged and Forgive (write-off) is surfaced on them; it is the ADR 0001 write-off path, not a new settlement type (4.4, FG-1 to FG-10).
+- **Net settlement (R-06):** v1 ships the display-only net-owed preview only (both Divisions' AR/AP halves per claim); the commit is deferred, and its target model is ADR 0013 §4a (settlement kind `offset` decided, deferred with it). NS-1 to NS-5 are the acceptance criteria for the post-v1 commit; NS-3 and NS-4 are INV-022 and INV-023 (ADR 0013 §4).
+- **Open instances and the 3-month review prompt (ADR 0013 §3, §4; #88):** the Open items panel lists **Open recipe instances**, which are the unreimbursed list; an instance can be marked **Completed** only when its AR/AP nets to zero in each Division (INV-022). After 3 months (Doug's number) an Open instance shows a review prompt whose default action is **Reimburse**; **Forgive** is a rare manual option, booked by direction (ADR 0013 §3 table) and blocked above basis (INV-024). Nothing posts automatically (4.4, FG-1 to FG-10).
 - **Navigation and views (U43, U44), provisional:** the five-step month-close spine with a `Ctrl+K` command palette, and A = Register, B = Triage, C = Journal over one worklist; revisit if it feels clunky (2.3).
 - **S-5 and S-6 targets as guideposts, not hard pass/fail**, provisional over the first two months of real use, then revisited (11.2).
 
 **Still open:**
 1. **Void without Restore (Pending Doug):** ship Void with the Restore control disabled until U42, as the default, or pull U42 earlier (4.9).
-2. **Architect open item:** the treatment on the debtor's half of a forgiven cross-entity claim, and how that half displays when the viewer cannot see the other Division (4.4, 9). The UI shows the creditor's half and leaves the debtor's treatment blank until decided.
-3. **MAP out-of-scope line for the statement extractor** needs a separate edit to match the November decision; it is outside this file.
+
+**Resolved since r8:** the debtor's-half treatment of a forgiven claim and the one-Division view of it are decided in ADR 0013 §3 (#88); the MAP out-of-scope line for the statement extractor is updated (#88, #89: the statement feed is U45 and in scope).
 
 **How to read this document:** section 2 is the challenge to the brief and the navigation and view decisions; sections 4 to 6 are the screens, flows, states and edge cases; section 7 maps every requirement to a screen and behavior; section 8 gives defaults for the ten open questions; section 11 is the November test. Anything labeled **PM interpretation** is not Doug's wording.
 
@@ -28,6 +28,7 @@ Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-
 - r5: Doug's decisions of 2026-11-28 applied: (1) the November test imports **all accounts from statements** and hand-entered statement endings are removed from the plan; (2) the Source-document date rule is confirmed through the Architect round; (3) net settlement (R-06) acceptance criteria and states are added, with build scope still open.
 - r6: Doug's decisions of 2026-11-28 applied: (1) net-settlement build scope decided, v1 ships the display-only net-owed preview only and the commit plus its ADR 0001 amendment are deferred; NS-1 to NS-5 are kept as the acceptance criteria for the post-v1 commit; (2) new Forgive (write-off) flow and claim aging in the Open reimbursement claims panel (4.4, FG-1 to FG-10).
 - r7: Doug's answer to the navigation and interface-map question (2026-11-28) applied: the A/B/C map (U44) and the five-step month-close spine with a Ctrl+K command palette (U43) are decided, provisional; design note added that layout and navigation must stay easy to revise (2.3).
+- r9 (2026-11-28): aligned with #88 (ADR 0013): Open instances panel and Mark Completed (INV-022), forgiveness by direction with Reimburse as the default and INV-024, NS-3/NS-4 cross-referenced to INV-022/INV-023, `offset` kind deferred, stale MAP and Architect items closed.
 - r8 (final, for Doug's review): S-5 and S-6 targets decided as guideposts (not hard pass/fail), provisional over the first two months of real use; the designer's layouts re-checked (no newer version than the one folded in at r3); stale Pending Doug markers removed except Void without Restore; a Ready for review summary added at the top; the Architect open item is listed in the summary and in 9.
 
 ## 1. Goals and non-goals
@@ -46,7 +47,7 @@ Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-
 - Polished visual design, reports, live bank feeds (MAP: out of scope). Tag report preview (R-23) is reduced to a filter with a total.
 - Any auto-accept, auto-settle or auto-commit, even per rule.
 - Re-deciding MAP/ADR items: no open-reason enum, occurred date decides the period, valuation snapshots are display-only, no committed clearing for missing counterparts, mode-switch wizard and party-to-entity conversion deferred.
-- Committing a net settlement and its ADR 0001 amendment (**Decided by Doug 2026-11-28**: deferred; v1 ships the display-only net-owed preview only, with both Divisions' AR/AP halves per claim).
+- Committing a net settlement (**Decided by Doug 2026-11-28**: deferred; target model ADR 0013 §4a, settlement kind `offset` deferred with it; v1 ships the display-only net-owed preview only, with both Divisions' AR/AP halves per claim).
 - A sixth spine step: Commit is an action inside Review and Open items, not a stage (designer input, agreed).
 - The contributor-side recipe flow for Household contributions (post-v1). v1 has only a **read-only Related recipes link** to the contributor's own single-entity recipe, shown **only when the viewer has access to the contributor's Division**; nothing is written from it and its absence is never a missing counterpart.
 - Building the statement parsers themselves (separate units, one parser per institution format). The UI needs only the **import-source seam** (feed id, external id, account) so statements are the November source and other feeds can plug in later; see [section 9](#9-dependencies-on-other-units-not-ux-decisions).
@@ -109,7 +110,7 @@ Because the spine, the palette and the A/B/C map are provisional, the build must
 | W-4 states Accepted, Specified, Corrected | Review state (glossary), ADR 0006: "Open is a worklist, not an end state" | States stay Review state; brief states become flags/actions (H2). Commit moves Interpreted to Reconciled |
 | W-5 accepted groups go back to "Specified" after a rule change | ADR 0002 append-only: nothing changes without a Commit | A committed group **stays Reconciled and unchanged** and gets a **Rule changed** flag with a before/after diff; only the user's re-Commit appends reversal plus replacement |
 | S-2 "or explicitly open with a visible reason" | MAP: no open-with-a-reason end state, no open-reason enum | Open stays a to-do. The Close step may be **finished with open items listed** (MAP: paycheck tax and benefit lines may stay open in month 1) and each may carry a free-text **note** (S-3 allows notes). The note is not a state and is not an enum |
-| R-06 net settlement with "clearing entries" | ADR 0001: a Reimbursement claim is settled only by a linked reimbursement or closed by a Write-off; ADR 0006: no committed clearing | **Not in v1.** v1 has lump Apply a payment (R-06) and a display-only "net owed" per Division pair. **Decided by Doug 2026-11-28:** v1 ships the display-only preview only; the commit and its ADR 0001 amendment are deferred (post-v1). The preview shows both Divisions' AR/AP halves per claim ([4.4](#44-step-3-open-items)); see answer to open question 7 |
+| R-06 net settlement with "clearing entries" | ADR 0001 as amended by ADR 0013: a claim is settled by a payment or a forgiveness (settlement kinds `payment`, `forgiveness`; `offset` decided and deferred); ADR 0006: no committed clearing | **Not in v1.** v1 has lump Apply a payment (R-06) and a display-only "net owed" per Division pair. **Decided by Doug 2026-11-28:** v1 ships the display-only preview only; the commit and its ADR 0001 amendment are deferred (post-v1). The preview shows both Divisions' AR/AP halves per claim ([4.4](#44-step-3-open-items)); see answer to open question 7 |
 | R-17 in-transit asset | MAP statement cutoff: occurred date decides period; in-flight items are the only allowed gap | **Not in v1** (default off in the brief). Two legs on occurred dates; in-flight items show on the Balance check in both directions (U32) |
 | R-23 tag report preview | MAP: reports out of scope; ADR 0011: tags are application context | Tag chip on a group and a Journal filter with a count and total that never multiplies events (INV-016); no report preview in v1 |
 | R-03 "registry" for recipe types and category labels | Glossary **Registry** = the map of entity ids to database files (ADR 0004) | The UI never says "registry" for names. Call the screens **Recipe types** and **Categories** (grouped under "Names") to avoid a second meaning of a settled term |
@@ -122,7 +123,7 @@ Because the spine, the palette and the A/B/C map are provisional, the build must
 | R-10 "no contributing-entity side" | Glossary **Household contributions**: one debit/credit pair per deposit; the contributing entity's side is not shown in the Household recipe | The Household group shows exactly that pair, using the glossary term and leaf name (Household contributions — <party>) verbatim. The UI does **not** lock the absence of a contributor side: the contributor's own single-entity recipe, in the contributor's books, is allowed and appears only as a read-only **Related recipes** link, shown only when the viewer has access to the contributor's Division; the contributor-side recipe flow is post-v1. Owner contributions (owner equity in a business Division) are a different term and never offered for a Household deposit |
 | R-16 source-document date as the date of the group | MAP: Occurred date decides the period; Posted date is evidence only | Matching, window, Offset and period use **Occurred date**; Posted date is evidence only. The header shows a **Source-document date** field (label decided, Doug, 2026-11-28); the group's event date is the Source-document date if present, else the Occurred date |
 | W-4 Open/Blocked as states | ADR 0006: unreviewed, interpreted (draft), reconciled | Sub-states of Interpreted (Draft, Needs answer, Blocked, Ready); Blocked belongs to the single settlement group missing its counterpart ([section 5](#5-states-as-the-user-sees-them)) |
-| Nov test imports "November statements for all accounts" | MAP out of scope: statement extractor as a feed; month 1 used manual offline extraction for accounts Monarch lacks | **Decided by Doug 2026-11-28:** the statement extractor is unpaused (one parser per institution format, validated on October) and **November imports all accounts from statements**. The earlier default (Monarch CSV plus manually entered statement endings) is withdrawn; no screen asks the user to type a statement opening or closing balance. The UI keeps the import-source seam (ADR 0012 identity: feed id, external id, account) so other feeds can plug in later. This supersedes the MAP out-of-scope line for November; the MAP edit is outside this file |
+| Nov test imports "November statements for all accounts" | MAP out of scope: statement extractor as a feed; month 1 used manual offline extraction for accounts Monarch lacks | **Decided by Doug 2026-11-28:** the statement extractor is unpaused (one parser per institution format, validated on October) and **November imports all accounts from statements**. The earlier default (Monarch CSV plus manually entered statement endings) is withdrawn; no screen asks the user to type a statement opening or closing balance. The UI keeps the import-source seam (ADR 0012 identity: feed id, external id, account) so other feeds can plug in later. MAP now records this (#88, #89: the statement feed is U45 and in scope; only statements saved as Evidence stay out of scope) |
 
 ## 4. Screens and flows
 
@@ -132,7 +133,7 @@ Because the spine, the palette and the A/B/C map are provisional, the build must
 ┌ Division: [All ▾]   Month: [2026-11 ▾]   As of: import #3 · rules v12        [?] Decisions & glossary  [⌘ Go to…] ┐
 │ Observations 128 = Unassigned 4 · Suggested 31 · Interpreted 9 · Reconciled 80 · Voided 4                           │
 │ Interpreted 9 = Draft 3 · Needs answer 2 · Blocked 3 · Ready 1   (sub-states; they always sum to Interpreted)       │
-│ Flags (overlay, not summed): Rule changed 0 · Open claims 2 · Expected movements 1                                  │
+│ Flags (overlay, not summed): Rule changed 0 · Open instances 2 · Expected movements 1                                  │
 │ Settlement groups 61 = Suggested 22 · Interpreted 9 · Reconciled 30      Statement-matched 3 of 5 accounts          │
 ├ 1 Import ✓ ─ 2 Review (44 left) ─ 3 Open items (3) ─ 4 Balance check (2 accounts) ─ 5 Close         [ Next: Review ▶ ] ┤
 ```
@@ -284,95 +285,104 @@ Category (Household): [ Dining ▾ ]  [Clear category]
 One screen, two lists, both reachable from the strip.
 
 ```
-Open reimbursement claims   Filter: [All open] [Aging > 3 mo (1)] [Reimbursed] [Forgiven (write-off)]      Net owed per pair (display only)
-  Claim  Direction             Occurred  Amount  Paid  Open  Age   Linked purchases  State                 Blocks commit?
-  #1     Doug → Household      day 2     100     60    40    26d   2                 Open (partly paid)    no
-  #2     Household → Doug      day 5      40      0    40    23d   1                 Open                  no
-  #3     Doug → Household      day -70    30      0    30    98d   1                 ⚑ Aging > 3 mo        no     [ Forgive (write-off) ▸ ]
-  [ Apply a payment ▸ ]  (the term "allocation" is retired)
+Open instances (the unreimbursed list)   Filter: [All Open] [Review > 3 mo (1)] [Completed]      Net owed per pair (display only)
+  Instance  Direction          Occurred  Amount  Paid  Open  Age   Linked purchases  State                Blocks commit?
+  R1        Doug → Household   day 2     100     60    40    26d   2                 Open (partly paid)   no
+  R2        Household → Doug   day 5      40      0    40    23d   1                 Open                 no
+  R3        Doug → Household   day -70    30      0    30    98d   1                 ⚑ Review > 3 mo      no     [ Reimburse ▸ ]  [ Keep open ]  More ▾ (Forgive…)
+  [ Apply a payment ▸ ]  (the term "allocation" is retired)   [ Mark Completed ] (enabled only on an instance at 0.00 in each Division)
 Expected movements (in their own uncommitted groups)
   HSA receipt for paycheck line, day 7 · Expected · [Create account] [Request statement] [Change recipe]
 ```
 
-- **Claim age (PM interpretation):** age is measured from the claim's **Occurred date**, which for a claim linked to several purchases is the earliest linked purchase's Occurred date (never Posted date). Age is computed from state and shown on every claim.
-- **Aging flag:** an open or partly paid claim whose age exceeds the aging threshold is flagged **Aging > 3 mo**. The 3-month number is Doug's (Decided, Doug, 2026-11-28); that it is a **setting with default 3 months** is a PM interpretation. The flag is information only: it never blocks a Commit, never auto-closes a claim, and adds a count chip and a filter on this panel and a line on Close.
+- **Open instances (ADR 0013 §4).** Each recipe half commits immediately. A cross-entity claim instance (`recipe_instance_id`) stays **Open**, with no time limit, until the AR/AP attributed to it nets to exactly zero in each Division; there is no separate claims list. The claims inside an instance are Reimbursement claims linked at event level (ADR 0001, INV-021). An Open instance is not a missing half and never gets the 7-day orphan warning (ADR 0004).
+- **Mark Completed** is enabled only when the instance is at 0.00 in each Division, per currency (INV-022); otherwise it is disabled with the open amount as the reason. It is a user action, never automatic, and writes an append-only Completed mark. An AR/AP balance outside any Open instance is a `doctor` finding (INV-023), shown on Close.
+- **Instance age (PM interpretation):** age is measured from the instance's **Occurred date**, which for an instance linked to several purchases is the earliest linked purchase's Occurred date (never Posted date). Age is computed from state and shown on every Open instance.
+- **3-month review prompt:** an Open instance older than the review threshold is flagged **Review > 3 mo**. The 3-month number is Doug's (Decided, Doug, 2026-11-28); that it is a **setting with default 3 months** is a PM interpretation. The prompt's default suggested action is **Reimburse** (Apply a payment, or note to chase it), with **Keep open** beside it; **Forgive** is behind More, a rare manual option. The flag never blocks a Commit, never posts anything and never completes an instance; it adds a count chip and a filter on this panel and a line on Close.
 
-**Claim states (as the user sees them)**
+**Instance states (as the user sees them)**
 
 | State | Meaning |
 |---|---|
-| Open | Reimbursement claim with an open amount, age at or under the threshold; a partly paid claim shows Paid and Open amounts |
-| Aging > 3 mo (flag on Open) | Open amount remains and age exceeds the threshold; **Forgive (write-off)** is surfaced on the row |
-| Reimbursed | Fully settled by linked reimbursement(s) (Apply a payment) |
-| Forgiven (written off) | Closed by a Write-off settlement; shows the user's chosen treatment and date; not Income, not Contra-expense, not a reimbursement |
+| Open | Claim instance with AR/AP not yet at zero in each Division; a partly paid instance shows Paid and Open amounts |
+| Review > 3 mo (flag on Open) | Still Open and older than the threshold; the prompt suggests **Reimburse** first |
+| Completed | AR/AP for the instance is 0.00 in each Division (by payments and/or forgiveness) and the user marked it Completed (INV-022) |
 
-**Forgive (write-off).** Doug will likely forgive (gift) claims not reimbursed within 3 months, so the action is surfaced on flagged claims and also allowed on any open claim (`f` on the selected claim, or the row button). It is **not a new settlement type**: it is the ADR 0001 write-off path (claims settle only by a linked reimbursement or a write-off). UI copy says **Forgive (write-off)** wherever clarity needs it.
+**Forgive (rare, manual; ADR 0013 §3).** Reimbursement is the expected path. Forgive is allowed on any Open instance (`f` on the selected instance, or More ▾), but it is never suggested as the outcome and never automatic. It uses the existing `forgiveness` settlement kind (ADR 0001), as a new cross-entity event the user commits. The category is **pre-filled by direction** from the ADR 0013 §3 table:
+
+| Direction (forgiver → owing side) | Pre-filled treatment |
+|---|---|
+| Doug or Household → Dragonfly | Owner contribution |
+| Dragonfly → Doug or Household | Owner distribution: (a) alone, or (b) plus matching distributions to the other owner(s) per ownership share |
+| Doug → Household | Household contribution |
+| Household → Doug | Household gift (Doug's half: Gift received — Household) |
 
 ```
-Forgive (write-off) claim #3 — Doug → Household
+Forgive R3 — Doug owes Household; Household forgives (Household → Doug)    (default action on this prompt is Reimburse)
   Open amount 30.00     Forgive [ 30.00 ]  (default: the whole open amount; at most the open amount)
-  Treatment (you choose; nothing is preselected):   ( ) Gift   ( ) Capital contribution   ( ) Other category ▾
-  Preview — both Divisions' halves, joined by recipe_instance_id (ADR 0001, ADR 0004):
-    Household (creditor):  Dr <chosen treatment> 30.00   Cr Receivable from Doug (claim #3) 30.00
-    Doug (debtor):         Dr Payable to Household (claim #3) 30.00   Cr <treatment on Doug's books: Architect open item>
-  After: claim #3 open amount 0.00 → Forgiven (written off).  Not a reimbursement, not Income, not Contra-expense.
-  Confirm: [ ] I am closing this claim without payment            [Cancel]  [Forgive (write-off)]
+  Treatment (pre-filled by direction, ADR 0013 §3):   Household gift
+  Preview — both Divisions' halves, joined by recipe_instance_id (ADR 0004):
+    Household (forgiver): Dr Household gift (non-deductible) 30.00   Cr Receivable from Doug (R3) 30.00
+    Doug (owing):         Dr Payable to Household (R3) 30.00   Cr Gift received — Household (non-taxable) 30.00
+  After: R3 at 0.00 in both Divisions → [ Mark Completed ] becomes available.  Not a reimbursement, not Contra-expense.
+  Confirm: [ ] I am closing this without payment            [Cancel]  [Forgive]
 ```
 
-- **Cross-entity effect.** ADR 0001 already requires a forgiveness to be mirrored on the counterpart side as its own cross-entity recipe: two halves, one per Division's database, linked by `recipe_instance_id`, with retry and health-check behavior as in ADR 0004. The creditor's half is shown above. **Architect open item (not decided here):** the treatment on the debtor's half (the counterpart matching record) and how it reads when the viewer cannot see the other Division, in which case that half is a Party with "Books not visible to you" and the health check reports counterpart not visible as information.
-- **Acceptance criteria for Forgive (write-off):**
-  - **FG-1** The Aging flag is computed from state only: open amount above 0 and age above the threshold; Reimbursed and Forgiven claims are never flagged.
-  - **FG-2** Forgive is offered on every open claim and surfaced (row button, count chip, filter) on flagged claims.
-  - **FG-3** Forgive uses the ADR 0001 write-off settlement path only; no new settlement type, no new ledger kind.
-  - **FG-4** A confirmation step is required: it shows the claim, open amount, forgiven amount, a required treatment choice (nothing preselected, per ADR 0001), the both-halves preview and the "closing without payment" acknowledgement. Without a treatment the action is disabled with the reason.
-  - **FG-5** The validator's rejections are shown as one typed line: forgiving an already-settled claim, a voided claim, or an amount above the open amount. Nothing is written on rejection.
-  - **FG-6** Commit writes both halves with one `recipe_instance_id`; a failed half leaves the claim Open with Retry, and a missing half is reported by the health check (ADR 0004).
-  - **FG-7** The claim leaves the open list and appears under Forgiven (written off) with treatment and date; Open claims totals and the Close line drop it.
-  - **FG-8** Each Forgive is a Commit with a verdict log entry (who, when, previous state). Undo after Commit is "Undo (appends a reversal)", a Correct, and the claim returns to Open (and to Aging if it still qualifies).
-  - **FG-9** Nothing forgives automatically; the flag only informs, and an Aging claim never blocks a Commit.
-  - **FG-10** The aging threshold is a setting (default 3 months, PM interpretation that it is configurable) in Setup; changing it shows an impact preview ("N claims would be flagged, M would clear") and is logged.
-- Claims are Reimbursement claims linked to specific purchases; partial settlement is allowed and shown as Paid/Open (ADR 0001). **Write-off** is reached as **Forgive (write-off)** (above): the user chooses the treatment (gift, capital contribution, and so on) and Commits it as a new event, not a rewrite (R-09, ADR 0001). The validator rejects over-settlement, forgiving a settled claim, settling a voided claim; the UI shows the rejection reason.
+- **Cross-entity effect.** A forgiveness is its own cross-entity recipe: two halves, one per Division's database, with retry and health-check behavior as in ADR 0004. A viewer who sees only one Division sees only that half, with the other Division as a Party ("Books not visible to you"); the health check reports counterpart not visible as information (ADR 0013 §3).
+- **INV-024 basis block.** A forgiveness or distribution that would take the receiver's Investment in Dragonfly below zero is **blocked**, not warned: the confirm step shows the receiver's basis, the requested amount and the shortfall, and nothing is written (proposed code `DistributionExceedsBasis`). Option (b) asks for the matching amounts until the ownership-share source is decided (ADR 0013, open item).
+- **Acceptance criteria for the review prompt and Forgive:**
+  - **FG-1** The Review > 3 mo flag is computed from state only: instance Open and age above the threshold; Completed instances are never flagged.
+  - **FG-2** The prompt's default suggested action is Reimburse, with Keep open beside it; Forgive is offered on every Open instance only as a secondary manual option.
+  - **FG-3** Forgive uses the existing `forgiveness` settlement kind; no new settlement kind, no new ledger kind.
+  - **FG-4** A confirmation step is required: it shows the instance, open amount, forgiven amount, the treatment pre-filled by direction (ADR 0013 §3; changeable, for parties without books chosen by the user per ADR 0001), the both-halves preview and the "closing without payment" acknowledgement.
+  - **FG-5** The validator's rejections are shown as one typed line: forgiving an already-zero instance, a voided claim, an amount above the open amount, or a distribution above basis (INV-024). Nothing is written on rejection.
+  - **FG-6** Commit writes both halves with one `recipe_instance_id`; a failed half leaves the instance Open with Retry, and a missing half is reported by the health check (ADR 0004).
+  - **FG-7** Forgiving the whole open amount brings the instance to 0.00; it stays listed until the user marks it Completed (INV-022), then moves to Completed with treatment and date.
+  - **FG-8** Each Forgive is a Commit with a verdict log entry (who, when, previous state). Undo after Commit is "Undo (appends a reversal)", a Correct, and the instance is Open again (and flagged again if it still qualifies).
+  - **FG-9** Nothing forgives, reimburses or completes automatically; the prompt only informs, and an Open instance never blocks a Commit.
+  - **FG-10** The review threshold is a setting (default 3 months, PM interpretation that it is configurable) in Setup; changing it shows an impact preview ("N instances would be flagged, M would clear") and is logged.
+- Partial settlement is allowed and shown as Paid/Open per instance (ADR 0001). The validator rejects over-settlement, forgiving a settled claim and settling a voided claim; the UI shows the rejection reason.
 - **Apply a payment** lists candidate deposits across **all accounts of the owed Division** (R-05), ranked by party, amount, window and date fit, deterministic; nothing is preselected. The user confirms the deposit and splits it across claims with a live residual (fixture 3):
 
 ```
 Apply 60.00 (Doug → Household, occurred day 18)
-  Claim #1 Doug owes Household, open 100.00     apply [ 60.00 ]    residual 40.00
-  Claim #2 Household owes Doug, open  40.00     (opposite direction; not eligible for this payment)
+  R1 Doug owes Household, open 100.00     apply [ 60.00 ]    residual 40.00 (R1 stays Open)
+  R2 Household owes Doug, open  40.00     (opposite direction; not eligible for this payment)
   Payment 60.00 − applied 60.00 = 0.00  OK
   Journal preview — both Divisions' halves (same rule as R-07), joined by recipe_instance_id (ADR 0004):
-    Household:  Dr Household's account 60.00   Cr Receivable from Doug (claim #1) 60.00
-    Doug:       Dr Payable to Household (claim #1) 60.00   Cr Doug's paying account 60.00
+    Household:  Dr Household's account 60.00   Cr Receivable from Doug (R1) 60.00
+    Doug:       Dr Payable to Household (R1) 60.00   Cr Doug's paying account 60.00
                                                                               [Cancel]  [Commit]
 ```
 
   Amounts are exact decimal text parsed to minor units; `Alt+R` fills the claim's remaining open amount. Commit is blocked if the applied total differs from the payment (a remainder goes to another recipe, never an unlabelled plug), if an amount exceeds the claim's open amount, or if the claim is voided or already settled (ADR 0001).
-- **Net settlement preview (brief R-06): v1 ships this display-only preview only; the commit and its ADR 0001 amendment are deferred (Decided by Doug 2026-11-28).** Doug will not use the commit until the books catch up to December 2026. For a Division pair the panel shows what an offset *would* post on **both** Divisions' books, so the reviewer can see both halves. (This is the Architect's both-halves item; the v1 reimbursement previews above are R-07 and Apply a payment.) Example with claims #1 (Doug owes Household, open 40 after a payment of 60) and #2 (Household owes Doug, 40): offset 40.
+- **Net settlement preview (brief R-06): v1 ships this display-only preview only; the commit is deferred (Decided by Doug 2026-11-28; target model ADR 0013 §4a, settlement kind `offset` decided and deferred with it).** Doug will not use the commit until the books catch up to December 2026. For a Division pair the panel shows what an offset *would* post on **both** Divisions' books, so the reviewer can see both halves. (This is the Architect's both-halves item; the v1 reimbursement previews above are R-07 and Apply a payment.) Example with instances R1 (Doug owes Household, open 40 after a payment of 60) and R2 (Household owes Doug, 40): offset 40.
 
 ```
 Net settlement preview — display only; commit deferred post-v1 (Decided by Doug 2026-11-28)   halves joined by recipe_instance_id (ADR 0004)
-  Doug's books:       Dr Payable to Household (claim #1)  40    Cr Receivable from Household (claim #2)  40
-  Household's books:  Dr Payable to Doug (claim #2)       40    Cr Receivable from Doug (claim #1)       40
+  Doug's books:       Dr Payable to Household (R1)  40    Cr Receivable from Household (R2)  40
+  Household's books:  Dr Payable to Doug (R2)       40    Cr Receivable from Doug (R1)       40
   Net after offset: 0 on both sides; no cash, no clearing account
 ```
 
-  Both halves are AR/AP lines against known claims, so neither is a missing counterpart (ADR 0006). Committing an offset would need the ADR 0001 amendment described in [section 8](#8-recommended-defaults-for-the-10-open-questions), question 7; both are deferred, so the preview is the whole v1 feature. In v1 the preview still shows **both Divisions' AR/AP halves, one pair of rows per claim**, each row naming its claim.
+  Both halves are AR/AP lines against known claims, so neither is a missing counterpart (ADR 0006). Committing it is the ADR 0013 §4a target model (one event completing several Open instances, with cash and/or `offset` rows); that commit is deferred, so the preview is the whole v1 feature (see [section 8](#8-recommended-defaults-for-the-10-open-questions), question 7). In v1 the preview still shows **both Divisions' AR/AP halves, one pair of rows per claim**, each row naming its claim.
 
   **Net settlement acceptance criteria — for the post-v1 commit (constraints settled, Doug via Captain, 2026-11-28; the v1 preview must already satisfy NS-1, NS-2 and NS-5 in what it displays):**
   - **NS-1** Each Division's books carry its own AR/AP halves; **no clearing account** on either side.
   - **NS-2** Every AR/AP row links to its **specific claim** and its amount equals the amount applied to that claim; a row with no claim link, or a mismatched amount, is rejected (shown as a typed one-line reason).
-  - **NS-3** A completing net settlement must **zero each Division's AR/AP against the counterparty**: after it, each Division's open balance against that counterparty is 0.00 for the claims it covers, in each currency.
-  - **NS-4** **No orphan residual may carry over**: a partial offset that leaves a residual on one side only is not a completing net settlement and is not offered as one; the residual stays on its own claim as an open Reimbursement claim.
+  - **NS-3** is **INV-022** (completion only at zero, ADR 0013 §4), applied to each instance the net settlement completes.
+  - **NS-4** is **INV-023** (no orphan residual, ADR 0013 §4): an offset that would leave AR/AP outside an Open instance is not a completing net settlement and is not offered as one.
   - **NS-5** The two halves are one cross-entity recipe joined by `recipe_instance_id` (ADR 0004); a missing half is reported by the health check, not hidden.
 
   | Net settlement state (as the user sees it) | Meaning |
   |---|---|
   | Preview only | Display-only net owed and the both-halves preview; nothing writable (**v1, decided**) |
-  | Complete offset (post-v1) | NS-1 to NS-5 all met: both Divisions' AR/AP vs the counterparty end at 0.00 |
-  | Not completing | The offset would leave an orphan residual (NS-4) or a row without a claim link (NS-2); the preview says which and the action is unavailable |
+  | Complete offset (post-v1) | NS-1 to NS-5 all met: each covered instance is at 0.00 in both Divisions (INV-022) |
+  | Not completing | The offset would leave an orphan residual (NS-4, INV-023) or a row without a claim link (NS-2); the preview says which and the action is unavailable |
 
-  Build scope is **Decided by Doug 2026-11-28**: display-only net-owed preview in v1; the commit and the ADR 0001 amendment come later.
+  Build scope is **Decided by Doug 2026-11-28**: display-only net-owed preview in v1; the commit (ADR 0013 §4a, `offset` kind) comes later.
 - Blocked and Expected items from Review also list here so one screen answers "what is still open".
-- Keys: `g o` opens Open items; `j/k` move claims; `Enter` expands linked purchases. **Write-off** is never Income, never Contra-expense, never called a refund.
+- Keys: `g o` opens Open items; `j/k` move instances; `Enter` expands linked purchases. **Forgive** is never Contra-expense and never called a refund or a reimbursement.
 
 ### 4.5 Blocked resolution (R-13)
 
@@ -436,7 +446,7 @@ Rule #4  scope: account pair (Checking A ↔ Card B)   when: opposite amounts wi
 - **Scope** is chosen when the rule is made, narrowest first: this account, this account pair, this recipe type, global. The default is the narrowest scope that explains the verdict; widening is one chip and re-runs the impact preview.
 - Disable, edit and delete are all rule changes and go through the same impact preview. Every rule change is logged with who, when and which verdict it came from.
 - A rule only changes what is **proposed**. It never commits.
-- **Settings:** the claim aging threshold (default 3 months, PM interpretation that it is configurable; the number is Doug's) lives here and changes only through an impact preview.
+- **Settings:** the Open-instance review threshold (default 3 months, PM interpretation that it is configurable; the number is Doug's) lives here and changes only through an impact preview.
 - Typed forms (A-07, P-6) all offer explicit options and **Don't know yet**, which leaves the group open and does not block its siblings: same account? (R-15); Division default for this account (R-22); type for this pattern; ratio ok? (hint only, R-11); expected counterpart? (leads to [4.5](#45-blocked-resolution-r-13)); loan tracked or not (R-20); confirm fringe (R-19); reimbursement direction (R-07). Impact preview wording: "changes N, M already Reconciled (they keep their Commit and get Rule changed)"; under about 25 groups (or at most 3 distinct effects) list them inline, above that open a batch view grouped by (recipe type, Division, effect) with "Commit replacement for this group" and a summary.
 
 ### 4.9 Commit, Correct, Undo and errors
@@ -457,7 +467,7 @@ Rule #4  scope: account pair (Checking A ↔ Card B)   when: opposite amounts wi
 ```
 Close November 2026
   Observations 54 = Unassigned 0 · Suggested 0 · Interpreted 2 (notes on 2 paycheck tax lines) · Reconciled 50 · Voided 2   ✓ sum
-  Unassigned 0 ✓    Balance check: 0 unexplained ✓    Open claims: 2 (1 aging > 3 mo; do not block)    Expected movements: 0
+  Unassigned 0 ✓    Balance check: 0 unexplained ✓    Open instances: 2 (1 review > 3 mo; do not block)    Expected movements: 0
   Owner contributions self-check: no funding moved from Household into a business Division this month  (R-12)
   Open items with notes:  Tax withheld, paycheck day 7 — "paystub line, waiting on statement"  (a note, not a state)
   [ Finish month ]     disabled while Unassigned > 0 or any Balance check difference is neither explained nor listed as unexplained
@@ -515,7 +525,7 @@ Mapping of the brief's case states: Open = Unreviewed; Specified = Interpreted (
 
 **Group (settlement group)**: shown as Suggested (computed, nothing stored), Interpreted or Reconciled. A multi-line recipe such as a paycheck shows one **Recipe** header over its groups, e.g. "Paycheck: 3 of 5 groups Reconciled"; each group has its own state.
 **Settlement group** states: Draft (residual shown, with its Expected movement) → Ready (complete, Commit enabled) → Committed. A group never commits incomplete, and clearing is never committed for a missing counterpart.
-**Reimbursement claim**: Open → Partly paid (Open amount shown) → Reimbursed, or Forgiven (written off) by a separate Commit whose treatment is the user's choice; an Open or Partly paid claim older than the aging threshold carries the Aging > 3 mo flag ([4.4](#44-step-3-open-items)).
+**Claim instance** (Open recipe instance, ADR 0013 §4): Open (Paid/Open amounts shown) → Completed, which the user marks only when its AR/AP is 0.00 in each Division (INV-022), whether reached by payments or by a Forgive Commit pre-filled by direction; an Open instance older than the review threshold carries the Review > 3 mo flag ([4.4](#44-step-3-open-items)).
 
 ## 6. Empty, error and edge states
 
@@ -552,10 +562,10 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | R-03 | Setup (Names) | Recipe types and Categories lists feed every label; rename with impact preview; lint view of off-list labels. Screens are not called "registry" (glossary) | v1 |
 | R-04 | Detail (`card_payoff`) | Out-legs and in-legs as slots, several payments in one group, compare to statement balance (equal, partial, over); no reimbursement slot exists in this type | v1; the statement comparison appears only when a statement balance is known |
 | R-05 | Open, Detail (`reimbursement`) | Candidate deposits across all accounts of the owed Division, ranked by (payer party, payee Division, amount, window), deterministic; partial and N-to-1 allowed; user confirms | v1 |
-| R-06 | Open | Open reimbursement claims panel (direction, from → to, opened, amount, age, linked purchases, "blocks commit? no"); lump **Apply a payment** with live residual (the term "allocation" is retired). Net settlement preview shows **both Divisions' AR/AP halves**, display only, with acceptance criteria NS-1 to NS-5 ([4.4](#44-step-3-open-items)) | Allocation and panel v1. Net settlement commit **deferred post-v1 (Decided by Doug 2026-11-28)**; v1 ships the display-only preview with both AR/AP halves per claim; NS-1 to NS-5 are the acceptance criteria for the post-v1 commit. ADR 0001 settles claims only by linked reimbursement or Write-off, so an offset needs an amendment. Claim age and the Aging > 3 mo flag appear in this panel (FG-1) |
+| R-06 | Open | **Open instances panel**: the Open recipe instances are the unreimbursed list (direction, from → to, opened, amount, age, linked purchases, "blocks commit? no"); **Mark Completed** only at 0.00 in each Division (INV-022); lump **Apply a payment** with live residual (the term "allocation" is retired). Net settlement preview shows **both Divisions' AR/AP halves**, display only, with acceptance criteria NS-1 to NS-5 ([4.4](#44-step-3-open-items)) | Panel and Apply a payment v1. Net settlement commit **deferred post-v1 (Decided by Doug 2026-11-28)**; v1 ships the display-only preview with both AR/AP halves per claim; the target model is ADR 0013 §4a and settlement kind `offset` is decided and deferred with it. Instance age and the Review > 3 mo prompt appear in this panel (FG-1) |
 | R-07 | Detail | One-step "X reimburses Y" buttons in both directions, named from the group's Divisions, create the claim halves without changing the recipe so it commits now. The journal preview shows **both Divisions' AR/AP halves** (joined by `recipe_instance_id`), as does Apply a payment. Net settlement is R-06, not R-07 | v1 |
 | R-08 | Picker | Classification chosen explicitly with definitions inline; a deposit matching more than one type shows all, none preselected, with the "Why" line | v1 |
-| R-09 | Open, Setup (Rules) | **Forgive (write-off)** (ADR 0001 write-off path, no new settlement type): confirmation step, user picks treatment, both halves, commits as a new event; surfaced on claims older than the aging threshold (default 3 months, setting); acceptance criteria FG-1 to FG-10 in 4.4; recurring patterns have Active/Ended with an end note; Ended patterns stop proposing and stop the "pattern missing" hint | v1 |
+| R-09 | Open, Setup (Rules) | **Forgive** (rare, manual; existing `forgiveness` settlement kind): Reimburse is the default on the 3-month review prompt, which never auto-posts; Forgive has a confirmation step with the treatment pre-filled by direction (ADR 0013 §3), both halves, commits as a new event, blocked above basis (INV-024); acceptance criteria FG-1 to FG-10 in 4.4; recurring patterns have Active/Ended with an end note; Ended patterns stop proposing and stop the "pattern missing" hint | v1 |
 | R-10 | Picker, Detail (`household_contribution`) | Fixed two-row preview Dr receiving account / Cr Household contributions — <party> (one pair per deposit, glossary verbatim); the contributor's own single-entity recipe is not excluded: v1 shows only a **read-only Related in <Division> link, only when the viewer has access to the contributor's Division**; the contributor-side recipe flow is **post-v1**; category tree parent "Household contributions" (non-taxable) with one leaf per party; chip "reports together with paycheck deposits and top-ups" | v1 |
 | R-11 | Detail | Ratio line (Household contributions — <party> leaves) as a hint only ("found at different ratio"), checkbox **Different ratio, intended**; other side shown as a Party when not visible, not as a missing half | v1 |
 | R-12 | Picker, Close | Transfer into a business Division asks "Owner contributions (equity) or loan, reimbursement, other?" and shows the consequence; Close has the monthly "Did any funding move from Household into a business Division?" check (found / none found) | v1 |
@@ -624,7 +634,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 | 4 | Bulk accept stays suggestion-only | The user **selects** (filter then "Select all N matching"), the app shows a summary (count by recipe type and Division, total amount, flags excluded) and the user clicks **Commit N**. Only T1 or T2, no open question, no flag, and a simple recipe type are selectable. Each group gets its own verdict log entry. Nothing commits without that click |
 | 5 | Reopening after a rule change | Show the **Rule changed** flag per group; under about 25 groups list them inline with before/after. Above that, or more than 3 distinct effects, use a **batch view** grouped by (recipe type, Division, effect) with one representative diff per group and "Re-Commit group" with a summary. Committed groups stay Reconciled and unchanged until the user acts |
 | 6 | Viewer-relative visibility | Render a Division the viewer cannot open as a **Party** with an "Books not visible to you" info chip. It never counts as Missing half (ADR 0004: counterpart not visible is information). Ratio hints say "other side not visible", not "not found". Month 1 is one user with one grant, so v1 builds the rendering rule and tests it on a fixture; the multi-user UI stays deferred (MAP) |
-| 7 | Net settlement and clearing (brief R-06) | **Decided by Doug 2026-11-28: v1 ships the display-only net-owed preview only; the commit and its ADR 0001 amendment are deferred.** The preview already shows both Divisions' AR/AP halves (display only), and the settled constraints are the acceptance criteria NS-1 to NS-5 in 4.4 for the post-v1 commit: no clearing account, each AR/AP row linked to its claim with a matching amount, a completing net settlement zeroes each Division's AR/AP against the counterparty, and no orphan residual carries over. When it is built, represent it as a two-half offset recipe that posts Dr payable / Cr receivable to the counterpart on each Division's books against two known claims (a complete group, zero residual, no clearing account, no missing counterpart). That conflicts with ADR 0001 as written, so it needs an ADR amendment first. Until then the net owed is display-only (decided) |
+| 7 | Net settlement and clearing (brief R-06) | **Decided by Doug 2026-11-28: v1 ships the display-only net-owed preview only; the commit is deferred (target model ADR 0013 §4a).** The preview already shows both Divisions' AR/AP halves (display only), and the settled constraints are the acceptance criteria NS-1 to NS-5 in 4.4 for the post-v1 commit: no clearing account, each AR/AP row linked to its claim with a matching amount, a completing net settlement zeroes each Division's AR/AP against the counterparty, and no orphan residual carries over. When it is built, one net-settlement event (two halves) completes one or more Open instances, posting Dr payable / Cr receivable to the counterpart on each Division's books for the offset part and an ordinary payment line for any cash (no clearing account, no missing counterpart). ADR 0013 §4a now records this as the target model (settlement kind `offset`, decided and deferred); NS-3 and NS-4 are INV-022 and INV-023. Until it is built the net owed is display-only (decided) |
 | 8 | Decision log home | **Project decisions** (GLOSSARY, ADRs, MAP) stay in the repo and the app ships a read-only index built from them. **Review answers** (alias confirmed, different ratio intended) are stored in the app as rule or decision rows. Minimum record for a settled term: term, definition, status (settled / proposed), decided by, decision date, source link, supersedes. The app never edits repo files; "Change the decision" writes a draft decision record file for the user to commit |
 | 9 | What a correction commit looks like for "fix a label" | One screen: the group preview with the **Committed** postings struck through and the **Replacement**, "dated to the Observation's Occurred date, recorded-at = now", one confirm. The reversal pair is **Superseded** (hidden) and visible with the audit toggle. A display rename of a Category is a Names action with no Commit at all (confirm with the Architect that a ledger account name is not part of immutable history) |
 | 10 | Telemetry for November | Local only, no network, **counts and timings, no row content**: per verdict (group id, verdict, from → to, timestamp, active seconds capped by idle), reversals (Undo after Commit and Correct), bulk run sizes, free-text field counts (S-3), rule hit and accepted-as-proposed counts (S-6). Exported as aggregate counts only to the private data directory, never the repo (privacy guards) |
@@ -634,7 +644,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 - **U22/U23 import-source seam and statement parsers**: ADR 0012 identity is feed id, external id and account. **Decided by Doug 2026-11-28:** the statement extractor is unpaused, one parser per institution format validated on October, and November imports all accounts from statements. The Monarch CSV adapter (U23) is no longer the November source; the UI treats any source identically and the seam stays so other feeds can plug in later.
 - **U25/U30 recipe contract**: recipe types must declare slots (expected roles), Match hints, window and definition text so the picker, slots and Why line are generated, not hand-written.
 - **U26 settlement exclusivity**: the "Used in" disabled state reads the kernel rule.
-- **Forgive counterpart (Architect open item)**: the treatment on the debtor's half of a forgiven cross-entity claim (ADR 0001 mirrors forgiveness, ADR 0004 links the halves) is not specified; the UI shows the creditor's half and leaves the debtor's treatment blank until the Architect decides.
+- **Forgive counterpart**: decided in ADR 0013 §3 (#88): both halves are booked by direction, and a one-Division viewer sees only its own half with the other Division as a Party.
 - **U25/U28 paystub staging**: how a Blocked deferral group's lines are staged relative to the paystub's committed lines is the recipe contract; the UI relies only on per-settlement-group Commit.
 - **U32**: Balance check needs occurred-date reconciliation and in-flight explanation in both directions.
 - **U34 read model**: Register, Triage and Journal views, derived flags, the strip sums, and the "as of" stamp come from one read model.
@@ -654,7 +664,7 @@ Used in the UI only after a decision record exists; until then wording falls bac
 | Recipe (header) | The recipe applied, shown over several groups when it has several lines such as a paycheck | "case" |
 | Recipe instance | Existing term, kept for a cross-entity recipe whose halves, one per entity database, share a `recipe_instance_id` (ADR 0004) | using it for single-entity groups |
 | Interpreted sub-states (Draft, Needs answer, Blocked, Ready) | Per settlement group refinement of Interpreted; Blocked only on the group missing its counterpart | new Review states, "Open" as an end state |
-| Aging claim (flag), Forgive (write-off) | **Aging**: an open or partly paid Reimbursement claim older than the aging threshold, measured from its Occurred date (PM interpretation). **Forgive (write-off)** is UI copy for the existing Write-off; not a new settlement type | "expire", "auto-close", "bad debt" |
+| Open instance, Review > 3 mo, Forgive, Mark Completed | **Open instance**: a cross-entity claim instance whose AR/AP is not yet 0.00 in each Division; the Open instances are the unreimbursed list (ADR 0013 §4). **Review > 3 mo**: an Open instance older than the review threshold, measured from its Occurred date (PM interpretation); the default action is Reimburse. **Forgive**: rare manual use of the existing `forgiveness` settlement kind, booked by direction (ADR 0013 §3). **Mark Completed**: allowed only at 0.00 in each Division (INV-022) | "write-off", "expire", "auto-close", "bad debt", "claims panel" |
 | Source-document date | Date printed on the supporting document (paystub pay date). **Decided (Doug, 2026-11-28; confirmed through the Architect round):** it is the settlement group header label, and the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date | calling it Occurred date or Posted date |
 | Suggestion | A computed, unsaved group from a recipe's Match hints; becomes Interpreted when the user uses it | "proposal that commits" |
 | Tier (T1-T4) | Deterministic evidence level of a suggestion from declared hints and rules | "confidence" |
@@ -675,7 +685,7 @@ Run the whole month on the synthetic fixtures before any real data, as a script 
 |---|---|---|
 | 1 Card payoff, two payments, one case | Detail slots, `card_payoff`, statement comparison | One group, two payments, "equal" shown, no reimbursement leg |
 | 2 Paycheck with employer-paid benefits | Per-line groups, employer-paid group, fringe stamp; pay date day 7 as Source-document date (the event date, Doug, 2026-11-28), Checking A Posted date day 6 shown as evidence only | Net pay matches bank row; employer-paid lines stay out of net pay; month may finish with tax lines open |
-| 3 Lump reimbursement across Divisions | Open items, Apply a payment (60 to claim 1), residual 40, both Divisions' halves previewed, display-only net owed | Residual shown live; both claims remain open; no clearing posted |
+| 3 Lump reimbursement across Divisions | Open items, Apply a payment (60 to R1), residual 40, both Divisions' halves previewed, display-only net owed | Residual shown live; both instances remain Open (Mark Completed disabled); no clearing posted |
 | 4 Household contributions | Picker, fixed two-row preview, ratio hint, "Different ratio, intended" | One pair per deposit; hint never blocks |
 | 5 Blocked transfer | Blocked, three resolutions, preview diffs | Each resolution yields the expected diff; Blocked clears only through one |
 | 6 Split charge | Split editor, entity default beats a "personal" guess | Remainder 0; no claim prompt |
@@ -709,7 +719,7 @@ For a fresh reviewer using only on-screen definitions. Rehearse on the synthetic
 1. **Import** (`g i`). Choose the feed. Read the result line (new / unchanged / revised / skipped voids). Answer the fixture-8 collision form once. Land on Review. Spot-check that the strip sums and that no toast carries row content.
 2. **Review, Register** (`g w`). Filter T1 plus simple types, "Select all matching", read the Commit-run summary, **Commit N**. Then `]` through flagged rows. Paycheck (fixture 2): confirm fringe, Commit the Ready groups, use resolutions only on the Blocked deferral group; sibling groups must stay committable. Card payoff (fixture 1): two payments, "equal" to the statement, no reimbursement leg, no Acme Corp on that recipe. Retirement (fixture 7): contribution, conversion and dividends are three recipes, no cross-display.
 3. **Triage** (`t`) through Blocked, Needs answer and Unassigned; `s` skip changes nothing. Household contributions (fixture 4): the picker uses the PR #86 terms, a two-row Household preview, the ratio hint does not block, "Different ratio, intended"; the Related in <Division> link is read-only. Split (fixture 6): the default Household wins, no claim prompt, remainder 0. Leftover (fixture 9): Unassigned lane, new recipe from the row; later mark Ended.
-4. **Open items** (`g o`). Apply 60.00 to claim 1 (fixture 3): residual 40, both Divisions' halves shown, no clearing posted. Blocked transfer (fixture 5): three resolutions with `1` `2` `3`, (c) carries no contra-expense wording; pick one and check the preview diff.
+4. **Open items** (`g o`). Apply 60.00 to R1 (fixture 3): residual 40, R1 stays Open, both Divisions' halves shown, no clearing posted. Blocked transfer (fixture 5): three resolutions with `1` `2` `3`, (c) carries no contra-expense wording; pick one and check the preview diff.
 5. **Balance check** (`g b`). Per account, Occurred-date activity, In-flight items explain gaps, the Valuation snapshot residual is display-only, voided candidates listed (`g v`).
 6. **Close** (`g c`). Finish stays disabled while Unassigned is above 0. Open paycheck lines, if any, are listed with notes. Vocabulary spot check (S-4): Household contributions, Owner contributions, Reimbursement claim, Contra-expense, card payoff each match their info-chip definition.
 7. **Re-import** the same files (C-7): new 0. Telemetry (Q10) stays local aggregates.
@@ -721,6 +731,6 @@ Keyboard-only pass (S-5 baseline): complete steps 2 to 6 without a mouse using t
 1. U34 read model with the strip sums, flags and as-of stamp.
 2. Detail panel with slots, journal preview and Commit (U07 plus U08 acceptance: clear recipe, clear category, inline add category, sibling gaps).
 3. Register view with Unassigned lane, tiers and Commit run; frame with the spine (U43 answer N3, decided provisional).
-4. Open items (claims, Apply a payment, Blocked, Expected movement) and the Balance check.
+4. Open items (Open instances, Apply a payment, Blocked, Expected movement) and the Balance check.
 5. Rules and Names with impact preview; Triage and Journal views over the same panel (U44 map, decided provisional).
 6. Test export and local telemetry; synthetic month rehearsal.
