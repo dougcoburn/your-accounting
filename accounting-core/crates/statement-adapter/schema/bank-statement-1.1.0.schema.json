@@ -1,0 +1,320 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bankstmt.local/schema/bank-statement-1.1.0.schema.json",
+  "title": "bank-statement/1.1.0",
+  "description": "Canonical bankstmt output (docs/spec.md section 5). Unknown fields are allowed so additions stay a minor bump; tests validate our output against a strict derived variant.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "parser_version",
+    "bank",
+    "layout",
+    "source",
+    "statement_period",
+    "accounts",
+    "ignored_sections"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.1.0"
+    },
+    "parser_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "bank": {
+      "type": "string",
+      "minLength": 1
+    },
+    "layout": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+\\.[a-z0-9_]+$"
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "sha256",
+        "pages"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "pages": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "statement_period": {
+      "$ref": "#/$defs/period"
+    },
+    "accounts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/account"
+      }
+    },
+    "ignored_sections": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "unparsed_sections": {
+      "type": "array"
+    }
+  },
+  "$defs": {
+    "date": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "format": "date"
+    },
+    "amount": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d{2}$"
+    },
+    "balance": {
+      "type": "string",
+      "pattern": "^(?!-0+\\.00$)-?\\d+\\.\\d{2}$",
+      "description": "Signed balance; never -0.00."
+    },
+    "period": {
+      "type": "object",
+      "required": [
+        "start",
+        "end"
+      ],
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/date"
+        },
+        "end": {
+          "$ref": "#/$defs/date"
+        }
+      }
+    },
+    "account": {
+      "type": "object",
+      "required": [
+        "account",
+        "period",
+        "summary",
+        "transactions"
+      ],
+      "properties": {
+        "account": {
+          "type": "object",
+          "required": [
+            "product",
+            "kind",
+            "account_key"
+          ],
+          "properties": {
+            "product": {
+              "type": "string",
+              "minLength": 1
+            },
+            "kind": {
+              "enum": [
+                "deposit",
+                "loan",
+                "card"
+              ]
+            },
+            "account_key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "number_last4": {
+              "type": "string",
+              "pattern": "^\\d{4}$"
+            }
+          }
+        },
+        "period": {
+          "$ref": "#/$defs/period"
+        },
+        "summary": {
+          "type": "object",
+          "description": "Keys from the layout's closed snake_case vocabulary (chase.business: CHASE_BUSINESS_SUMMARY_KEYS; AFCU: AFCU_DEPOSIT/CARD/LOAN_SUMMARY_KEYS, card names provisional until the parser lands). Names ending in _balance are signed balances; every other name is an unsigned activity total. The vocabulary itself is enforced only by the strict test schema, so new layouts are a minor bump.",
+          "propertyNames": {
+            "$ref": "#/$defs/name"
+          },
+          "properties": {
+            "beginning_balance": {
+              "$ref": "#/$defs/balance"
+            },
+            "ending_balance": {
+              "$ref": "#/$defs/balance"
+            },
+            "lowest_daily_balance": {
+              "$ref": "#/$defs/balance"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "count"
+                ],
+                "properties": {
+                  "name": {
+                    "$ref": "#/$defs/name"
+                  },
+                  "printed_total": {
+                    "$ref": "#/$defs/amount"
+                  },
+                  "count": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "description": "printed_total is absent when no Total line is printed. No field is ever null."
+              }
+            },
+            "new_balance": {
+              "$ref": "#/$defs/balance"
+            },
+            "dividends_period": {
+              "$ref": "#/$defs/amount"
+            },
+            "dividends_ytd": {
+              "$ref": "#/$defs/amount"
+            },
+            "interest_charge": {
+              "$ref": "#/$defs/amount"
+            },
+            "principal_paid": {
+              "$ref": "#/$defs/amount"
+            }
+          },
+          "patternProperties": {
+            "_balance$": {
+              "$ref": "#/$defs/balance"
+            },
+            "^(?!sections$)(?!.*_balance$)[a-z][a-z0-9_]*$": {
+              "$ref": "#/$defs/amount"
+            }
+          }
+        },
+        "transactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/transaction"
+          }
+        },
+        "daily_balances": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "date",
+              "balance"
+            ],
+            "properties": {
+              "date": {
+                "$ref": "#/$defs/date"
+              },
+              "balance": {
+                "$ref": "#/$defs/balance"
+              }
+            }
+          }
+        },
+        "fee_waiver": {
+          "type": "object",
+          "description": "Fields only when printed; the lowest daily balance is summary.lowest_daily_balance.",
+          "properties": {
+            "waived": {
+              "type": "boolean"
+            },
+            "fee_amount": {
+              "$ref": "#/$defs/amount"
+            }
+          }
+        },
+        "terms": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "card/loan terms as printed (minimum payment, credit limit, due date, rates): flat string map"
+        }
+      }
+    },
+    "transaction": {
+      "type": "object",
+      "required": [
+        "index",
+        "transaction_id",
+        "section",
+        "date",
+        "description",
+        "description_lines",
+        "amount",
+        "direction"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "transaction_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "section": {
+          "$ref": "#/$defs/name"
+        },
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "description_date": {
+          "$ref": "#/$defs/date"
+        },
+        "effective_date": {
+          "$ref": "#/$defs/date"
+        },
+        "transaction_date": {
+          "$ref": "#/$defs/date",
+          "description": "1.1.0: printed purchase/transaction date when it differs from date (AFCU Visa; Chase cards M4). Not a transaction_id input."
+        },
+        "check_number": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string",
+          "pattern": "^(\\S+( \\S+)*)?$"
+        },
+        "description_lines": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "amount": {
+          "$ref": "#/$defs/amount"
+        },
+        "direction": {
+          "enum": [
+            "credit",
+            "debit"
+          ]
+        },
+        "running_balance": {
+          "$ref": "#/$defs/balance"
+        }
+      }
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    }
+  }
+}

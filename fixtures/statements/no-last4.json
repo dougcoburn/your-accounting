@@ -1,0 +1,47 @@
+{
+  "_synthetic": true,
+  "schema_version": "1.0.0",
+  "parser_version": "0.2.0",
+  "bank": "example",
+  "layout": "example.share",
+  "source": {
+    "sha256": "5e3a17069bf1ae9d2b1d78a8831496c07e08f6281d116def9f691be70b4737ab",
+    "pages": 1
+  },
+  "statement_period": {
+    "start": "2026-09-01",
+    "end": "2026-09-30"
+  },
+  "accounts": [
+    {
+      "account": {
+        "product": "Example Share",
+        "kind": "deposit",
+        "account_key": "share"
+      },
+      "period": {
+        "start": "2026-09-01",
+        "end": "2026-09-30"
+      },
+      "summary": {
+        "beginning_balance": "0.00",
+        "ending_balance": "3.00"
+      },
+      "transactions": [
+        {
+          "index": 0,
+          "transaction_id": "0dc28207bbde6b1a2bbe3e363f95bf40",
+          "section": "deposits",
+          "date": "2026-09-09",
+          "description": "Acme Corp inflow",
+          "description_lines": [
+            "Acme Corp inflow"
+          ],
+          "amount": "3.00",
+          "direction": "credit"
+        }
+      ]
+    }
+  ],
+  "ignored_sections": []
+}

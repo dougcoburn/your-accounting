@@ -6,8 +6,10 @@ Planted-violation tests: scripts/test-privacy.sh (``test`` subcommand).
 
 Guards:
   data-files        csv, qfx, ofx, pdf, db, and sqlite outside a fixtures/ dir;
-                    json only when it is under fixtures/ or carries a synthetic marker
+                    json only when it is under fixtures/ or carries a synthetic marker;
+                    extractor JSON (schema_version 1.0.0 or 1.1.0) outside fixtures/ always fails
   private           private/ is gitignored and nothing under it is tracked
+  local-data        local-data/ is gitignored and nothing under it is tracked
   denylist          placeholder, local, env, and hashed identifying terms
   account-numbers   account-number-like digit runs in tracked text data, docs, and prototypes/
   logs              redacting logger drops payee, description, and memo;
@@ -29,7 +31,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
-GUARDS = ("data-files", "private", "denylist", "account-numbers", "logs")
+GUARDS = ("data-files", "private", "local-data", "denylist", "account-numbers", "logs")
 
 # Placement guard. JSON is handled separately: it counts only under a fixtures
 # directory, or when the file itself carries a synthetic-data marker.
@@ -234,6 +236,9 @@ def check_data_files(root: Path) -> Report:
         except OSError as err:
             return Report("data-files", config_error=f"could not read {rel}.synthetic: {err}")
         if suffix == ".json":
+            if not is_fixture_rel(rel) and is_extractor_document(data):
+                errors.append(f"{rel} is extractor JSON outside fixtures/")
+                continue
             marked = json_synthetic_marker(data) or side
             if not is_fixture_rel(rel) and not marked:
                 continue
@@ -251,6 +256,42 @@ def check_data_files(root: Path) -> Report:
         if not marker_in(data) and not side:
             errors.append(f"{rel} is missing a synthetic marker")
     return Report("data-files", errors)
+
+
+def is_extractor_document(data: bytes) -> bool:
+    """Canonical bank-statement JSON, not a schema file or a package manifest."""
+    try:
+        parsed = json.loads(data)
+    except (json.JSONDecodeError, UnicodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    version = parsed.get("schema_version")
+    return version in ("1.0.0", "1.1.0") and isinstance(parsed.get("accounts"), list)
+
+
+def check_local_data(root: Path) -> Report:
+    probe = "local-data/inbox/statement.pdf"
+    proc = subprocess.run(
+        ["git", "check-ignore", "-q", "--no-index", probe],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        detail = proc.stderr.decode("utf-8", "replace").strip() or "git check-ignore failed"
+        return Report("local-data", config_error=detail)
+    errors: list[str] = []
+    if proc.returncode != 0:
+        errors.append(f"{probe} is not ignored by .gitignore")
+    try:
+        files = git_files(root)
+    except GitError as err:
+        return Report("local-data", config_error=str(err))
+    for rel in files:
+        if rel == "local-data" or rel.startswith("local-data/"):
+            errors.append(f"tracked file under local-data/: {rel}")
+    return Report("local-data", errors)
 
 
 def check_private(root: Path) -> Report:
@@ -524,6 +565,7 @@ def check_logs(root: Path, cargo_bin: str | None | object = _CARGO_LOOKUP) -> Re
 CHECKERS = {
     "data-files": check_data_files,
     "private": check_private,
+    "local-data": check_local_data,
     "denylist": check_denylist,
     "account-numbers": check_account_numbers,
     "logs": check_logs,
@@ -749,8 +791,47 @@ def test_data_files(root: Path) -> None:
         report = check_data_files(repo.path)
         expect(report.code() == 0, "tsv and xlsx are not data files for this guard", report)
 
+    with TempRepo() as repo:
+        repo.write(
+            "exports/statement.json",
+            '{"schema_version":"1.0.0","accounts":[]}\n',
+        )
+        repo.add_force("exports/statement.json")
+        report = check_data_files(repo.path)
+        expect(report.code() == 1, "extractor JSON outside fixtures/ must fail", report)
+        expect(
+            any("extractor JSON" in err for err in report.errors),
+            "extractor JSON must be named",
+            report,
+        )
+
     report = check_data_files(root)
     expect(report.code() == 0, "clean tree must pass data-files", report)
+
+
+def test_local_data(root: Path) -> None:
+    with TempRepo() as repo:
+        repo.write("local-data/inbox/statement.pdf", "%PDF-1.4\n% synthetic\n")
+        repo.add_force("local-data/inbox/statement.pdf")
+        report = check_local_data(repo.path)
+        expect(report.code() == 1, "local-data/ without a gitignore rule must fail", report)
+
+    with TempRepo() as repo:
+        repo.write(".gitignore", "local-data/\n")
+        repo.write("local-data/inbox/statement.pdf", "%PDF-1.4\n% synthetic\n")
+        repo.add_all()
+        report = check_local_data(repo.path)
+        expect(report.code() == 0, "an ignored local-data file must pass", report)
+        repo.write(
+            "local-data/extracted/statement.json",
+            '{"schema_version":"1.0.0","accounts":[]}\n',
+        )
+        repo.add_force("local-data/extracted/statement.json")
+        report = check_local_data(repo.path)
+        expect(report.code() == 1, "a tracked file under local-data/ must fail", report)
+
+    report = check_local_data(root)
+    expect(report.code() == 0, "clean tree must ignore local-data/", report)
 
 
 def test_private(root: Path) -> None:
@@ -1070,6 +1151,7 @@ def test_logs(root: Path) -> None:
 TESTS = {
     "data-files": test_data_files,
     "private": test_private,
+    "local-data": test_local_data,
     "denylist": test_denylist,
     "account-numbers": test_account_numbers,
     "logs": test_logs,

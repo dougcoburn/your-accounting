@@ -125,6 +125,12 @@ U42 acceptance:
 
 Categories are hints on `payload_json` only. No income or expense ledger accounts are created from Monarch names. `Reviewed` is the status word `Reviewed` (hint true) or blank (hint false). `true` and `false` stay accepted aliases. `reviewed_authoritative` stays false. U23 does not post the provisional event (U41), does not restore a void (U42), and does not post a payroll cross-check row.
 
+### Statement feed (U45)
+
+Bank-statement JSON uses the same identity rule as an OFX FITID: `(feed_id, transaction_id, financial_account_id)`. The feed kind is `bankstmt_json`. A repeated transaction id on a later statement is a no-op when the row hash matches, and a revision when it does not. Statement import does not void. A statement that omits an id leaves the earlier observation.
+
+The ending balance is written to the existing `statements` and `balance_assertions` tables (`source = statement`, cutoff = period end). A changed closing appends an assertion with `supersedes_id`. No schema column was added. The opening is checked, not stored: it must equal the latest stored closing whose period ends before this period starts. Importing an earlier statement after a later one does not recheck the later opening until that later file is imported again. U32 is the reconciliation that uses these assertions. U45 does not post journal events.
+
 ## Alternatives
 
 - **Update `observations` in place and keep history in a side table.** Rejected for this proposal. ADR 0002's append-only trigger would have to allow attribute updates. The first snapshot would no longer be the row itself.

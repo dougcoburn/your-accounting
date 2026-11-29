@@ -1,0 +1,15 @@
+# Synthetic account map. Copy to local-data/accounts.toml and replace the ids
+# with financial accounts that already exist. key is the last 4, or account_key
+# when the statement prints no last 4. kind is deposit, loan, or card.
+# BANKSTMT_CMD overrides bankstmt_cmd. bankstmt_debug passes the global --debug flag.
+
+feed_id = "01ARZ3NDEKTSV4RRFFQ69GFEED"
+feed_name = "Bank statements"
+# bankstmt_cmd = "bankstmt"
+# bankstmt_debug = false
+
+[[account]]
+bank = "example"
+kind = "deposit"
+key = "1234"
+financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GACCT"
