@@ -46,3 +46,6 @@ private-data/
 *.sqlite-wal
 *.sqlite-shm
 *.db
+
+# MacOS
+.DS_Store
