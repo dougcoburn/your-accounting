@@ -41,7 +41,7 @@ That scope is the same one §8.2 and ADR 0007 (amended 2026-11-25, clarified 202
 
 **Atomicity.** Durability happens only at `commit`. Any error inside the write transaction rolls it back. Nothing from that attempt remains (AT-013). The kernel does not commit a subset of the staged rows.
 
-**Money and dates.** Magnitudes are positive integers in minor units plus an ISO 4217 code. `balance_minor` and `value_minor` are the signed columns; a card credit balance is negative (delta §2.3). `effective_date` is the occurred date and is the only date that assigns an event to a period, including reconciliation. `posted_date` lives on observations only and explains in-flight items (delta §3.4).
+**Money and dates.** Magnitudes are positive integers in minor units plus an ISO 4217 code. `balance_minor` and `value_minor` are the signed columns; a card credit balance is negative (delta §2.3). `effective_date` is the source-document date when the recipe has one (for example the paystub pay date), otherwise the occurred date (Doug 2026-11-28, amending the 2026-11-22 decision). It is the only date that assigns an event to a period, including reconciliation. The kernel does not check which rule the caller used. `occurred_date` and `posted_date` live on observations only; the posted date explains in-flight items, and the occurred date minus the effective date is the date offset (delta §3.4).
 
 ## 2. Revision protocol
 
@@ -245,6 +245,8 @@ A claim is always against a party (ADR 0003), in a receivable or payable ledger 
 | Invariants | ADR 0001. INV-012. INV-013 when a correction touches the claim. |
 | Typed error | `ClaimAccountMismatch`, `ClaimSettlementExceedsOpen`, `UnknownTarget`, `AppendOnlyViolation`, `CommitSealed`. |
 | Enforced by | Storage: `obligations_account_valid`, `obligation_settlements_cap`, append-only triggers. U19 for INV-013 (`TransitiveInvalid`) when a correction would leave the claim inconsistent. |
+
+**Decided, not yet enforced (ADR 0013, Doug 2026-11-28).** INV-021: every posting on a receivable or payable ledger account carries the amount it opens, settles, offsets or writes off on one specific claim and links to that claim, including a payment out of AP. INV-022: a completed net settlement leaves each entity's AR/AP with that counterparty at zero per currency. INV-023: per counterparty and currency, the AR/AP balance equals the sum of the open claims' remaining amounts. A net settlement offset is Dr AP, Cr AR with no clearing account. Today `obligation_settlements` links a claim to an event and has kinds `payment` and `forgiveness` only; the posting-level link and an `offset` kind are a follow-up schema change (ADR 0013, open questions). Until then this section's table is unchanged.
 
 ### 3.9 Recipe-idempotent event writes (one half of a cross-entity recipe, ADR 0004)
 

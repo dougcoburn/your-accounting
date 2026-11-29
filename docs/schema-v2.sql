@@ -26,9 +26,10 @@
 --                         observations row is never updated.
 --   ADR 0008              typed ledger accounts; categories are income/expense
 --                         ledger accounts; no categories/allocations tables
---   2026-11-22 decision   the occurred date decides the period for everything,
---                         including reconciliation; the posted date is kept on
---                         observations only to explain in-flight items
+--   2026-11-22 decision   the effective date decides the period for everything,
+--   (amended 2026-11-28)  including reconciliation: the source-document date
+--                         when present, else the occurred date; the posted date
+--                         is kept on observations only to explain in-flight items
 --
 -- Conventions
 --   * Requires SQLite >= 3.37 (STRICT tables) and PRAGMA foreign_keys=ON on
@@ -223,9 +224,10 @@ CREATE INDEX ledger_accounts_financial ON ledger_accounts(financial_account_id) 
 -- -----------------------------------------------------------------------------
 -- 4. Append-only journal (ADR 0002 + amendment, ADR 0008)
 -- -----------------------------------------------------------------------------
--- effective_date is the occurred date (2026-11-22): it alone assigns the event
--- to a period, including for reconciliation. Corrections and voids are
--- effective-dated to the underlying observation's date (ADR 0002), so a
+-- effective_date is the source-document date when the recipe has one, else the
+-- occurred date (2026-11-22, amended 2026-11-28): it alone assigns the event
+-- to a period, including for reconciliation. A correction keeps the effective
+-- date of the event it corrects (ADR 0002, amended 2026-11-28), so a
 -- reversal carries its target's effective_date (trigger below).
 -- v0.2's posting_date / effective_date_override pair is gone.
 -- superseded_by is the ONLY column ever written after insert: NULL -> id of the
@@ -563,8 +565,9 @@ CREATE TABLE statements (
 ) STRICT;
 -- balance_minor is signed in the account's normal direction: positive = asset
 -- held or liability owed; a card credit balance is negative.
--- cutoff is compared against occurred dates (2026-11-22); the statement's
--- ending balance is explained by in-flight items via observation posted dates (U32).
+-- cutoff is compared against effective dates (2026-11-22, amended 2026-11-28);
+-- the statement's ending balance is explained by in-flight items via observation
+-- posted dates and by date offsets (occurred vs effective date) (U32).
 -- INV-011: never changed; a revision is a new row with supersedes_id (approved correction).
 CREATE TABLE balance_assertions (
     id                   TEXT PRIMARY KEY CHECK (length(id) = 26 AND id NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*'),

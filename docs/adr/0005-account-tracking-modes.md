@@ -1,6 +1,6 @@
 # ADR 0005: Accounts have a tracking mode; non-cash asset accounts use valuation snapshots
 
-Status: Proposed (revised 2026-11-20)
+Status: Proposed (revised 2026-11-20; amended 2026-11-28)
 
 ## Context
 Some destinations (HSA, 401k, brokerage) can be tracked in full or treated as a sink.
@@ -14,3 +14,9 @@ Some destinations (HSA, 401k, brokerage) can be tracked in full or treated as a 
 
 ## Consequences
 Removes the risk of a plug absorbing unresolved expected items. Pre-tax vs Roth sub-accounts, holdings detail and taxable brokerage dividends are deferred.
+
+## Amendment (2026-11-28, Doug): transfers, transfer-in and transfer-out; dividends
+- **Transfer** = a movement between two transparent accounts within one entity. **Transfer-in / Transfer-out** = a movement into or out of an opaque (black-box) account within the entity, for example cash (GLOSSARY).
+- A **black-box inflow** (money coming back out of a black-box account, UX brief R-13 resolution (c)) is a transfer-out of the black-box account's tracking asset: Dr receiving account, Cr the black-box account. It is not income and not contra-expense.
+- **Open (for Doug):** the Decision above books money sent into a black box "expense-like". A transfer-out credits the black-box account's tracking asset, which implies a transfer-in debits that same asset rather than an expense. Until Doug confirms, recipes keep the expense-like booking for outflows that are expensed on purpose (for example UX brief R-20, an untracked loan), and the mode-switch wizard stays deferred.
+- **Taxable brokerage dividends stay deferred** (Consequences above, unchanged). Month-1 dividends and interest in tax-advantaged accounts post Dr account (book basis) / Cr investment income on the event's effective date.
