@@ -9,8 +9,9 @@ Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-
 - r4: Source-document date decided (Doug, 2026-11-28).
 - r5: Doug's decisions of 2026-11-28 applied: (1) the November test imports **all accounts from statements** and hand-entered statement endings are removed from the plan; (2) the Source-document date rule is confirmed through the Architect round; (3) net settlement (R-06) acceptance criteria and states are added, with build scope still open.
 - r6: Doug's decisions of 2026-11-28 applied: (1) net-settlement build scope decided, v1 ships the display-only net-owed preview only and the commit plus its ADR 0001 amendment are deferred; NS-1 to NS-5 are kept as the acceptance criteria for the post-v1 commit; (2) new Forgive (write-off) flow and claim aging in the Open reimbursement claims panel (4.4, FG-1 to FG-10).
+- r7: Doug's answer to the navigation and interface-map question (2026-11-28) applied: the A/B/C map (U44) and the five-step month-close spine with a Ctrl+K command palette (U43) are decided, provisional; design note added that layout and navigation must stay easy to revise (2.3).
 
-**Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date (confirmed through the Architect round). The November test imports all accounts from statements. **Net settlement (R-06): v1 ships the display-only net-owed preview only; the commit and its ADR 0001 amendment are deferred** (Doug will not use it until the books catch up to December 2026). Doug will likely forgive (gift) Reimbursement claims not reimbursed within 3 months, and the Open reimbursement claims panel supports that ([4.4](#44-step-3-open-items)). One item is still marked **Pending Doug**: Void without Restore. Anything labeled **PM interpretation** is not Doug's wording.
+**Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date (confirmed through the Architect round). The November test imports all accounts from statements. **Net settlement (R-06): v1 ships the display-only net-owed preview only; the commit and its ADR 0001 amendment are deferred** (Doug will not use it until the books catch up to December 2026). Doug will likely forgive (gift) Reimbursement claims not reimbursed within 3 months, and the Open reimbursement claims panel supports that ([4.4](#44-step-3-open-items)). The interface-to-workflow map (U44) and the five-step month-close spine with a `Ctrl+K` command palette (U43) are decided as provisional (revisit if it feels clunky). One item is still marked **Pending Doug**: Void without Restore. Anything labeled **PM interpretation** is not Doug's wording.
 
 ## 1. Goals and non-goals
 
@@ -19,7 +20,7 @@ Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-
 2. Every count, total and balance check is computed from state and always sums (P-5, P-7, W-4).
 3. The UI teaches and enforces glossary vocabulary; settled terms are one click away and are never re-argued (P-2, P-3).
 4. Matching only ever suggests (ADR 0006). Every Commit is a user action; saved rules only pre-fill (brief section 4 principle).
-5. Primary workflows are easy to reach (PA-01, U43) and each interface serves the workflow it fits (PA-05, U44).
+5. Primary workflows are easy to reach (PA-01, U43) and each interface serves the workflow it fits (PA-05, U44). Both choices are **Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)**; see the revisability note in [2.3](#23-design-note-layout-and-navigation-stay-easy-to-revise).
    - Keyboard-first on the spine: any step is at most two keystrokes away, verdicts act only on the selected row (P-1), and focus is always visible (designer input).
    - Accessibility is in scope for v1 of this UI (focus order, grid semantics, live announcements), even though visual polish is not (designer input; details in 4.1).
 6. Buildable on the planned units: observation store (U22), recipes (U27/U28/U29/U31), match suggestions (U30), read model (U34), correct/void (U35), then the UI (U37).
@@ -55,15 +56,15 @@ Happy path measured: import a month, reach the review queue, commit a run of sim
 |---|---|---|---|---|---|
 | N1 | Top tabs for each screen (Import, Review, Unassigned, Reimbursements, Rules, Accounts, Balance, Journal) | 2 | 3 | 1 | Eight peers, no order; the user must know what is left |
 | N2 | Left sidebar, same eight items | 2 | 3 | 1 | Same, plus width cost on the register |
-| **N3** | **Month close spine of five steps, each with its remaining count, a "Next: ..." button that always names the next unfinished step, plus palette (`g` then type) and inline links to Setup** | **2 (choose month, Import; it lands on Review)** | **3** | **1 ("Next")** | **Recommended: same minimums as tabs, but the order is the workflow and the remaining work is visible** |
+| **N3** (**Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)**) | **Month close spine of five steps, each with its remaining count, a "Next: ..." button that always names the next unfinished step, plus palette (`g` then type) and inline links to Setup** | **2 (choose month, Import; it lands on Review)** | **3** | **1 ("Next")** | **Decided by Doug 2026-11-28 (provisional): same minimums as tabs, but the order is the workflow and the remaining work is visible** |
 
 Rule: any screen is at most two keystrokes from any other (palette), and a step's remaining count is its badge, so "what is left" is never a thing the user must remember. Setup screens are never primary; they open as a side drawer from the thing that needs them (an alias question opens Accounts focused on that account).
 
 **Palette and step keys (designer).** `g` then type, or `Ctrl+K`, opens the palette. Direct jumps: `g i` Import, `g w` Review (Register), `g t` Triage, `g j` Journal, `g o` Open items, `g b` Balance check, `g c` Close, `g d` Decisions & glossary, `g a` Accounts, `g n` Names, `g r` Rules. **Next: <step>** always names the next unfinished step: Review while Unassigned is above 0; Open items while there are open claims, Expected movements or Blocked groups to look at; then Balance check; then Close.
 
-### 2.2 Interface-to-workflow map (U44, provisional)
+### 2.2 Interface-to-workflow map (U44; **Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)**)
 
-Prototypes A, B and C are three **views over the same Worklist and the same detail panel**, not a pick-one. Selection and filter carry across views. This is a proposal for Doug's confirmation once B and C feedback is in (PA-06).
+Prototypes A, B and C are three **views over the same Worklist and the same detail panel**, not a pick-one. Selection and filter carry across views. Doug answered yes for now on 2026-11-28 (PA-06): A = Register, B = Triage, C = Journal over one worklist. It is provisional and is revisited if it feels clunky.
 
 | View | Prototype | Workflow it serves | Where used |
 |---|---|---|---|
@@ -74,6 +75,15 @@ Prototypes A, B and C are three **views over the same Worklist and the same deta
 All three read one derived read model (U34); none holds state of its own.
 
 Designer notes per view: the Register is a dense `role="grid"` with multi-select and `/` search (default Review view); Triage uses the same detail panel full width with `n/p` or `]/[`, and `s` skips without changing state; the Journal is entered from Close or from "View in Journal" on a Reconciled row.
+
+### 2.3 Design note: layout and navigation stay easy to revise
+
+Because the spine, the palette and the A/B/C map are provisional, the build must keep them cheap to change:
+- **Views are thin layers over one worklist.** Register, Triage and Journal read the same derived read model (U34) and the same group detail panel; none owns state, filters or selection. Adding, merging or dropping a view must not change a flow, a count or a verdict.
+- **Navigation is configuration, not flow logic.** The step list, step order, badge sources, the **Next** rule, the palette entries and the `g` keys are one declarative nav config. Screens and flows refer to a destination by id (for example `review`, `open-items`), never by tab position or URL shape, so replacing the spine with tabs or a sidebar (N1, N2) is a config and shell change.
+- **Verdicts, counts and the strip do not depend on layout.** They come from state, so a re-layout cannot change what is counted or committed.
+- **Keyboard map is data too.** Shortcuts are registered per view from one table (listed under `?`), so a clunky key is changed in one place.
+- **Revisit trigger:** if the November rehearsal shows the spine or the view split feels clunky (extra clicks, views rarely used), revise the config and the map; the telemetry in Q10 gives the counts.
 
 ## 3. Where the brief meets settled decisions
 
@@ -569,6 +579,8 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 
 | ID | Screen | Behavior |
 |---|---|---|
+| PA-01 (U43) | Frame, Palette | Month-close spine of five steps with remaining-count badges, **Next: <step>**, `Ctrl+K` palette and `g` keys; any screen at most two keystrokes away. **Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)**; nav is one declarative config (2.3) |
+| PA-05, PA-06 (U44) | Register, Triage, Journal | A = Register, B = Triage, C = Journal as thin views over one worklist and one detail panel (2.2). **Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)** |
 | W-1 | Register, Detail | Group title, type, Division, tier, member Observations, Why line, open questions, missing slots |
 | W-2 | Detail | Balanced journal preview before every Commit |
 | W-3 | Detail | **Commit** (the brief's Accept), **Correct**, **Make a rule** (the brief's Specify), plus the two one-click reimbursement buttons (R-07); Commit is enabled per settlement group |
@@ -589,7 +601,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 
 | # | Question | Recommended default and rationale |
 |---|---|---|
-| 1 | Navigation (U43) | **N3 month close spine** ([2.1](#21-navigation-options-u43-and-click-counts)): same click minimums as tabs (2 to review, 3 to commit a run, 1 to balance check) but the order is the workflow and the remaining work is a visible badge; palette for anything else; Setup opens as a drawer in context |
+| 1 | Navigation (U43) | **Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)**: **N3 month close spine** ([2.1](#21-navigation-options-u43-and-click-counts)): same click minimums as tabs (2 to review, 3 to commit a run, 1 to balance check) but the order is the workflow and the remaining work is a visible badge; palette for anything else; Setup opens as a drawer in context |
 | 2 | Granularity of a case | **Count Observations; group by group.** The Worklist is defined over Observations, one group can be partly reconciled (per-line groups), and an Observation-level sum is the only one that cannot hide a leftover. Show group counts as the second line |
 | 3 | Rule scope and visibility | Scope per rule: account, account pair, recipe type, global; default the narrowest that explains the verdict. A **Rules** list shows scope, condition, effect, source verdict, hit count, last used, on/off, version. Edit, disable and delete all run the impact preview and are logged |
 | 4 | Bulk accept stays suggestion-only | The user **selects** (filter then "Select all N matching"), the app shows a summary (count by recipe type and Division, total amount, flags excluded) and the user clicks **Commit N**. Only T1 or T2, no open question, no flag, and a simple recipe type are selectable. Each group gets its own verdict log entry. Nothing commits without that click |
@@ -613,7 +625,7 @@ Screens: **Strip** = frame ([4.1](#41-frame-all-screens)); **Detail** = group de
 - **U41/U42**: pending Observations and explicit Restore are specified, not built; the UI shows a disabled Restore until U42.
 - **Rule storage**: saved rules, alias rules, recurring patterns and telemetry are application-context tables (ADR 0010/0011). Which database holds each is an Architect call; the UI does not depend on the answer.
 - **Names**: ledger account rename semantics (Q9) is for the Architect.
-- **U43/U44**: this document proposes N3 and the provisional interface map; both are confirmed or changed by the owner.
+- **U43/U44**: N3 with the `Ctrl+K` palette and the A/B/C interface map are **Decided by Doug 2026-11-28 (provisional; revisit if it feels clunky)**; layout and navigation stay revisable per [2.3](#23-design-note-layout-and-navigation-stay-easy-to-revise).
 
 ## 10. Proposed glossary additions
 
@@ -691,7 +703,7 @@ Keyboard-only pass (S-5 baseline): complete steps 2 to 6 without a mouse using t
 
 1. U34 read model with the strip sums, flags and as-of stamp.
 2. Detail panel with slots, journal preview and Commit (U07 plus U08 acceptance: clear recipe, clear category, inline add category, sibling gaps).
-3. Register view with Unassigned lane, tiers and Commit run; frame with the spine (U43 answer N3).
+3. Register view with Unassigned lane, tiers and Commit run; frame with the spine (U43 answer N3, decided provisional).
 4. Open items (claims, Apply a payment, Blocked, Expected movement) and the Balance check.
-5. Rules and Names with impact preview; Triage and Journal views over the same panel (U44 map).
+5. Rules and Names with impact preview; Triage and Journal views over the same panel (U44 map, decided provisional).
 6. Test export and local telemetry; synthetic month rehearsal.
