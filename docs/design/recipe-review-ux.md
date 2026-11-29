@@ -2,6 +2,23 @@
 
 Status: Proposal (PM), 2026-11-28. Nothing here changes a settled decision; where the input brief meets one, [section 3](#3-where-the-brief-meets-settled-decisions) says which way it is reconciled.
 Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-xx, S/C/E-xx, quoted by ID below), GLOSSARY.md (including Household contributions and Owner contributions), [MAP](MAP.md), ADRs 0001-0012, the month-1 implementation plan (U07, U08, U34, U37, U43, U44).
+## Ready for review (r8)
+
+**Decided (Doug, 2026-11-28 unless noted):**
+- Settlement group header label is **Source-document date**; event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date (confirmed through the Architect round).
+- The November test imports **all accounts from statements** (statement extractor unpaused, one parser per institution format, validated on October); no hand-entered statement endings. The import-source seam stays so other feeds can plug in later.
+- **Net settlement (R-06):** v1 ships the display-only net-owed preview only (both Divisions' AR/AP halves per claim); the commit and its ADR 0001 amendment are deferred. NS-1 to NS-5 are the acceptance criteria for the post-v1 commit.
+- **Claim aging and Forgive (write-off):** claims older than the aging threshold (3 months, Doug's number) are flagged and Forgive (write-off) is surfaced on them; it is the ADR 0001 write-off path, not a new settlement type (4.4, FG-1 to FG-10).
+- **Navigation and views (U43, U44), provisional:** the five-step month-close spine with a `Ctrl+K` command palette, and A = Register, B = Triage, C = Journal over one worklist; revisit if it feels clunky (2.3).
+- **S-5 and S-6 targets as guideposts, not hard pass/fail**, provisional over the first two months of real use, then revisited (11.2).
+
+**Still open:**
+1. **Void without Restore (Pending Doug):** ship Void with the Restore control disabled until U42, as the default, or pull U42 earlier (4.9).
+2. **Architect open item:** the treatment on the debtor's half of a forgiven cross-entity claim, and how that half displays when the viewer cannot see the other Division (4.4, 9). The UI shows the creditor's half and leaves the debtor's treatment blank until decided.
+3. **MAP out-of-scope line for the statement extractor** needs a separate edit to match the November decision; it is outside this file.
+
+**How to read this document:** section 2 is the challenge to the brief and the navigation and view decisions; sections 4 to 6 are the screens, flows, states and edge cases; section 7 maps every requirement to a screen and behavior; section 8 gives defaults for the ten open questions; section 11 is the November test. Anything labeled **PM interpretation** is not Doug's wording.
+
 **Revision log**
 - r1 (2026-11-28): PM proposal.
 - r2: Architect review applied (contributor side not locked, Occurred date wording, sub-states of Interpreted, Black-box button label, both-halves previews, glossary terms from PR #86).
@@ -10,8 +27,7 @@ Inputs: the sanitized month-1 review brief (requirement IDs R-xx, A-xx, W-xx, P-
 - r5: Doug's decisions of 2026-11-28 applied: (1) the November test imports **all accounts from statements** and hand-entered statement endings are removed from the plan; (2) the Source-document date rule is confirmed through the Architect round; (3) net settlement (R-06) acceptance criteria and states are added, with build scope still open.
 - r6: Doug's decisions of 2026-11-28 applied: (1) net-settlement build scope decided, v1 ships the display-only net-owed preview only and the commit plus its ADR 0001 amendment are deferred; NS-1 to NS-5 are kept as the acceptance criteria for the post-v1 commit; (2) new Forgive (write-off) flow and claim aging in the Open reimbursement claims panel (4.4, FG-1 to FG-10).
 - r7: Doug's answer to the navigation and interface-map question (2026-11-28) applied: the A/B/C map (U44) and the five-step month-close spine with a Ctrl+K command palette (U43) are decided, provisional; design note added that layout and navigation must stay easy to revise (2.3).
-
-**Decided (Doug, 2026-11-28):** the settlement group header label is **Source-document date**; the event date is the Source-document date if present, else the Occurred date; offsets are measured against Occurred date (confirmed through the Architect round). The November test imports all accounts from statements. **Net settlement (R-06): v1 ships the display-only net-owed preview only; the commit and its ADR 0001 amendment are deferred** (Doug will not use it until the books catch up to December 2026). Doug will likely forgive (gift) Reimbursement claims not reimbursed within 3 months, and the Open reimbursement claims panel supports that ([4.4](#44-step-3-open-items)). The interface-to-workflow map (U44) and the five-step month-close spine with a `Ctrl+K` command palette (U43) are decided as provisional (revisit if it feels clunky). One item is still marked **Pending Doug**: Void without Restore. Anything labeled **PM interpretation** is not Doug's wording.
+- r8 (final, for Doug's review): S-5 and S-6 targets decided as guideposts (not hard pass/fail), provisional over the first two months of real use; the designer's layouts re-checked (no newer version than the one folded in at r3); stale Pending Doug markers removed except Void without Restore; a Ready for review summary added at the top; the Architect open item is listed in the summary and in 9.
 
 ## 1. Goals and non-goals
 
@@ -674,8 +690,8 @@ Run the whole month on the synthetic fixtures before any real data, as a script 
 | S-2 every Observation Reconciled, Voided or open; counts sum | Strip invariant; Unassigned gate at Close; open items listed with notes | Strip sum check at every verdict (telemetry asserts it) |
 | S-3 free text limited | Only Category names, void reasons, notes are text fields; everything else is a choice | Free-text field counter |
 | S-4 vocabulary | Picker definitions, info chips, Decisions & glossary drawer | Spot check by a fresh reviewer on contributions, reimbursements, contra-expense, card payoff |
-| S-5 time and effort | Commit run for T1/T2, Triage for flags | Active seconds per group, reversals, share committed via runs; **proposed targets** to review after rehearsal: at least 60 percent of Observations committed via runs or one-click, reversal rate at most 10 percent; record baselines either way |
-| S-6 saved rules reuse | Prior-month rules loaded as the starting set | Share of recurring-pattern groups committed with no Correct or Make a rule; proposed target at least 80 percent, reported with the number |
+| S-5 time and effort | Commit run for T1/T2, Triage for flags | Active seconds per group, reversals, share committed via runs. **Decided by Doug 2026-11-28 as guideposts, not hard pass/fail:** about 60 percent or more of Observations committed via runs or one click, and reversals about 10 percent or fewer. Falling short is information, and a result such as 65 percent can be called a success while leaving room to improve. Provisional over the first two months of real use, then revisited |
+| S-6 saved rules reuse | Prior-month rules loaded as the starting set | Share of recurring-pattern groups committed with no Correct or Make a rule, always reported with the number. **Decided by Doug 2026-11-28 as a guidepost, not hard pass/fail:** about 80 percent or more; provisional over the first two months of real use, then revisited |
 | C-1 row coverage | Test export lists each Observation with state and group | Exceptions classified |
 | C-2 per-account net | Test export net by account by occurred date | In-flight items and pass-through wallets named |
 | C-3 per-entity totals | Test export totals by Division and class, with the category mapping table kept outside the repo data | Differences in the five expected classes explained |
