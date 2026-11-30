@@ -6,6 +6,7 @@ Run your-accounting on a Mac from this checkout. Real statement PDFs stay in `lo
 
 - Rust toolchain (`cargo`, edition 2021)
 - Python 3.12 via [uv](https://docs.astral.sh/uv/)
+- `pdftotext` from poppler-utils (`brew install poppler` on a Mac), used to recognise paystub PDFs by their text layer. Without it every PDF is treated as a bank statement. Override the command with `YA_PDFTOTEXT`.
 - The bank-statement extractor, package `bankstmt` (`requires-python` 3.12). It is vendored in this checkout under `tools/bankstmt/`. Its libraries are pdfplumber==0.11.10, jsonschema==4.25.1, and pdfminer.six at the 2026-01-07 release, locked in `tools/bankstmt/uv.lock`. The console script is `bankstmt`.
 
 ## Install the extractor

@@ -45,17 +45,24 @@ checkout and `/ABS/Statements` with the folder you keep statements in.
   harness's working directory, so set it explicitly). A scan doesn't change
   your books: it writes no entity database and no `accounts.toml`. It does
   copy PDFs into `<data>/inbox/` and cache their extraction in
-  `<data>/extracted/`, as an import does.
+  `<data>/extracted/`, as an import does. Paystub evidence lives in
+  `<data>/paystubs.sqlite` (created by the first paystub import, never by a
+  scan) and the owner's paystub label map in
+  `<data>/local/paystub-labels.toml`.
 - **Output.** Stdout carries JSON-RPC only. Stderr gets one startup line;
   requests are not logged. Tool results carry bank, product, statement kind,
   period, transaction counts, account names and ids, and the last 4 digits of
   numbers; never a transaction description or amount, or a full number. The
   exceptions are statement balances in the chain review (a balance mismatch,
-  a coverage gap's balances and net movement), so you can act on them; those amounts go only to your agent, never to stderr or a
-  log. `ya import` prints issue and gap counts only. File paths are returned as given, so they are the handle
+  a coverage gap's balances and net movement), so you can act on them, and
+  paystubs, whose lines and checks carry amounts; those amounts go only to
+  your agent, never to stderr or a log (`ya import` prints issue and gap
+  counts only). File paths are returned as given, so they are the handle
   the agent passes back.
-- **No network.** `ya mcp` opens no sockets; the only subprocess is the
-  extractor (`bankstmt`) on PDFs.
+- **No network.** `ya mcp` opens no sockets; the only subprocesses are the
+  extractor (`bankstmt`) on PDFs and `pdftotext` (poppler-utils), which
+  reads each PDF's text layer to recognise paystubs. Its output stays in
+  memory and its stderr is discarded.
 - **Extractor map.** A scan never writes `<data>/local/accounts.toml`. To
   read past an unmapped heading it re-runs the extractor from a private
   work directory (`<data>/tmp/extract-*`, mode 700, removed after the run)
@@ -110,14 +117,16 @@ To add a second root, repeat `--root <dir>` in the args, or set
 | `list_entities` | Entities (separate sets of books) in the data directory, with account counts. Starts empty. |
 | `create_entity(name)` | Create an entity and its database. Only with a name you gave. |
 | `list_accounts(entity?)` | Financial accounts with kind, tracking mode, institution, last 4, ledger accounts, the statement mappings that point at each, its `open_issues` (balance mismatches between adjacent statements, with `issue_id`), its `coverage_gaps` (information) and its `opening_balance` (`as_of` and `opening_source` of the derived opening; the amount is on `ya serve`'s Accounts page). |
-| `scan_statements(path \| paths, recursive?)` | Doesn't change your books. Each file (PDF, bank-statement JSON; QFX/OFX/QBO/CSV listed as unsupported) and each account section: bank, product, statement kind, last 4, period, transaction count, `suggested_kind`, `suggested_institution`, `pass_through`, the mapped entity and account, and a status: `unmapped`, `pass_through`, `ready` (with new/revised/unchanged counts and any `chain` breaks importing would record), `already_imported`, `would_fail`, `ambiguous_mapping`, `mapping_broken`. Mapped sections list the account's `open_issues`; files list unmapped-heading `warnings` and an `ignored_headings` count. |
+| `scan_statements(path \| paths, recursive?)` | Doesn't change your books. Paystub PDFs come back as `document_kind: paystub` files with one entry per stub (see [Paystubs](#paystubs)); every other file is `document_kind: statement`. Each statement file (PDF, bank-statement JSON; QFX/OFX/QBO/CSV listed as unsupported) and each account section: bank, product, statement kind, last 4, period, transaction count, `suggested_kind`, `suggested_institution`, `pass_through`, the mapped entity and account, and a status: `unmapped`, `pass_through`, `ready` (with new/revised/unchanged counts and any `chain` breaks importing would record), `already_imported`, `would_fail`, `ambiguous_mapping`, `mapping_broken`. Mapped sections list the account's `open_issues`; files list unmapped-heading `warnings` and an `ignored_headings` count. |
 | `create_account(entity, name, kind, tracking_mode?, institution?, last4?, section?)` | Create a financial account; a transparent one also gets its backing ledger account. With `section` (from the scan) it also maps that statement account to it, and institution and last 4 default from the section. A section that is already mapped, or a pass-through section, is refused before anything is created. |
 | `map_account(entity, financial_account_id, section)` | Map a statement section to an existing account. |
-| `import_statements(path \| paths, recursive?, dry_run?)` | Import; each section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (`skipped_already_imported`). `dry_run` returns the scan instead. Statements can come in any order; each imported section reports its account's `issues` (`opened`, `cleared`, `open`), `coverage_gaps`, `gaps_filled` and `account_opening`. |
+| `import_statements(path \| paths, recursive?, dry_run?)` | Import; each section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (`skipped_already_imported`). `dry_run` returns the scan instead. Statements can come in any order; each imported section reports its account's `issues` (`opened`, `cleared`, `open`), `coverage_gaps`, `gaps_filled` and `account_opening`. Paystub stubs are stored as evidence (`imported`, `already_imported`, or `revised` for a reprint with different content); nothing is posted. |
 | `move_account(entity, financial_account_id, target_entity)` | Move an account created under the wrong entity, with its imported statements, transactions and mappings, using the same move as `ya serve`. Refused with every reason, and nothing written, when its data is tied to anything else. Its account issues move with it. |
 | `resolve_account_issue(entity, issue_id, note)` | Mark an open account issue (a balance mismatch) resolved with your note (1–500 characters). Only on your word. Coverage gaps are never resolved. |
 | `map_heading(heading_ref, key, last4?)` | Add an unmapped heading to the extractor's map (`<data>/local/accounts.toml`), as `ya serve`'s Extractor map page does, and stop ignoring it. Scan again to create or map its account. |
 | `ignore_heading(heading_ref, ignore?)` | Stop flagging a heading you don't use, for this data directory (`registry.sqlite`). `ignore: false` un-ignores it. |
+| `list_paystubs(limit?)` | Stored paystubs, newest pay date first, re-checked against the current label map, with `recipe_input` when ready. Read-only. |
+| `map_paystub_label(section, label, role)` | Give a paystub line label its `paycheck_gross_to_net` role in the owner's local label map (`<data>/local/paystub-labels.toml`). Stored stubs pick it up at once. |
 
 A `section` is `{"file": "<path>", "index": n}` exactly as the scan returned
 it. The server re-reads the section from the file, so statement keys never
@@ -126,6 +135,93 @@ travel through the agent.
 The server also publishes the workflow below as its `instructions`, as the
 prompt `import_statements_workflow`, and as the resource
 `ya://docs/statement-workflow`.
+
+## Paystubs
+
+The owner chose to parse paystub PDFs. ya reads payroll **earnings statements**
+(the ADP Workforce Now "Earnings Statement" template: one stub per page,
+newest first, with a text layer) as a second document kind beside bank
+statements. Design record: [ADR 0015](adr/0015-paystub-evidence.md).
+
+- **Detection.** Each PDF in a scan or import is first run through
+  `pdftotext -layout` (override with `YA_PDFTOTEXT`; the value is split on
+  spaces). A PDF whose text has the title "Earnings Statement", the
+  Pay Date / Period Start / Period End labels, and the W/H Taxes and Net Pay
+  sections is a paystub; anything else, or any PDF when `pdftotext` is not
+  installed, goes to the statement extractor as before.
+- **No mapping.** A paystub needs no financial account and no
+  `accounts.toml` row. `ya serve` uploads take paystubs too and show them in
+  a Paystubs table on the results page.
+- **Label map.** Line labels are configured by each employer, so they are
+  not hard-coded: `<data>/local/paystub-labels.toml` (never committed) maps
+  label -> role per section, in front of the committed generic default
+  `accounting-core/crates/paystub-adapter/paystub-labels.example.toml`.
+  Matching ignores case, extra spaces, the employer-paid `*` and a
+  filing-status suffix such as `(M)`; a `*` in a key matches any text
+  (`"* State W/H"`). The Roth 401k (`Roth 401k %`) and employee HSA
+  (`HSA Family`) labels in the default are hypothesized, not observed:
+  remap them with `map_paystub_label` when a real stub words them
+  differently. A label that matches nothing is an `unmapped_label` warning,
+  never dropped: the line stays in the stub and in the checks, only its role
+  is unknown.
+- **Roles** (the `paycheck_gross_to_net` slots): earnings
+  (`earnings_regular`, `earnings_bonus`, `earnings_overtime`,
+  `earnings_other`), taxes (`tax_federal`, `tax_medicare`,
+  `tax_social_security`, `tax_state`, `tax_local`, `tax_other`), deductions
+  (`pre_tax_401k`, `roth_401k`, `hsa_employee`, `benefit_expense`,
+  `other_deduction`), employer-paid memo lines (`hsa_employer`,
+  `employer_401k`, `employer_paid`). Deposit legs are
+  `net_pay_distribution` and Flex PTO hours are `accrual_hours` (not money).
+- **Checks** (current and year to date), reported as `issues` with
+  `expected`, `printed` and `difference`:
+  - `earnings_do_not_sum_to_gross`
+  - `net_pay_mismatch`: Gross Pay - W/H taxes - deductions != Net Pay.
+    Employer memo lines (including the employer HSA) are not subtracted.
+  - `deposits_do_not_sum_to_net`: the Net Pay Distribution legs != Net Pay.
+  - `amount_unreadable`: a line had no readable current amount.
+
+  Warnings: `unmapped_label`, `unclassified_benefit_row` (a non-memo money
+  row in the benefits section, kept out of the check), `deposit_without_last4`,
+  `no_deposit_legs`, `unreadable_rows`, and per file `ytd_gap` (an earlier
+  stub's year to date plus the later stub's current is not the later year to
+  date: a paycheck between them may be missing).
+- **Per stub** the result has `pay_date` (the effective date), `period`,
+  `voucher`, `gross`, `net_pay`, `status`, `recipe_ready`, `issues`,
+  `warnings`, `deposits` and, when the stub adds up and every label has a
+  role, `recipe_input`; otherwise `lines` with each line's role (`null` when
+  unmapped). `0.00` lines stay (a maxed-out Social Security line matters to
+  the payroll cross-check).
+- **Deposit legs** link by last 4 to a deposit account (checking, savings,
+  HSA, cash, brokerage) in any entity: `link: one` with the account,
+  `none`, or `ambiguous` with the candidates. A leg into an account the
+  books do not hold is a household contribution under ADR 0013.
+- **Evidence, not postings.** Importing stores each stub in
+  `<data>/paystubs.sqlite`, append-only (no update, no delete), keyed by a
+  hash of the employer code, employee number, pay date and voucher. The
+  same stub again is `already_imported`; the same paycheck with different
+  printed content is `revised` (a new revision, the old one kept). Stored
+  content is the printed lines and amounts only: no employer name or
+  address, no employee name, number or department. Roles are not stored;
+  they come from the label map whenever a stub is read, so remapping needs
+  no re-import.
+- **What is missing for posting.** `paycheck_gross_to_net` exists only as a
+  design (U28; `accounting-recipes` has no such compiler and still targets
+  the v1 store). Posting needs: the recipe compiler on the v2 kernel; the
+  earner's entity for each employer; ledger accounts for payroll clearing,
+  wages, each tax, benefit expenses, employer-paid fringe and the 401k, Roth
+  and HSA destinations; per-line settlement groups with the employer HSA as
+  its own draft group (AT-019/020); matching each deposit leg to its bank
+  observation; and the Monarch payroll cross-check comparison. `recipe_input`
+  is the shape that compiler will take.
+
+`recipe_input` fields: `recipe`, `effective_date`, `period_start`,
+`period_end`, `currency`, `gross_minor`, `earnings[]`, `taxes[]` (each with
+`role`, `filing_status`, `amount_minor`, `ytd_minor`), `pre_tax_401k_minor`,
+`roth_401k_minor`, `hsa_employee_minor`, `hsa_employer_minor`,
+`benefit_deductions[]`, `employer_paid[]` (memo items other than the
+employer HSA), `net_pay_minor`, `deposits[]` (`account_last4`,
+`amount_minor`) and `ytd` (gross, taxes, deductions, net and the four
+retirement/HSA slots).
 
 ## Problems and what to do
 

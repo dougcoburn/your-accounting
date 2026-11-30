@@ -1,0 +1,52 @@
+# Paystub label map: printed line label -> paycheck_gross_to_net role.
+#
+# Line labels on an earnings statement are configured by each employer, so
+# they are mapped here instead of being hard-coded. This committed file is a
+# generic example and is also the built-in default. Your own map lives at
+# <data>/local/paystub-labels.toml (never committed); its entries are tried
+# first, then these. Edit it by hand or with the ya mcp tool map_paystub_label.
+#
+# Matching: case-insensitive, runs of spaces collapsed, after removing the
+# employer-paid marker (a trailing "*") and a trailing filing-status suffix
+# such as "(M)" or "(S/0)". A "*" in a key matches any text, so
+# "* State W/H" matches every state's withholding line. Exact keys win over
+# patterns; otherwise the first match in file order wins.
+#
+# A label that matches nothing is reported as an unmapped_label warning. It
+# still counts in the gross-to-net check; only its recipe role is unknown.
+
+[earnings]
+# roles: earnings_regular, earnings_bonus, earnings_overtime, earnings_other
+"Regular" = "earnings_regular"
+"Bonus" = "earnings_bonus"
+"Overtime" = "earnings_overtime"
+"On Call Weekend Pay" = "earnings_other"
+
+[taxes]
+# roles: tax_federal, tax_medicare, tax_social_security, tax_state,
+#        tax_local, tax_other
+"Federal W/H" = "tax_federal"
+"Medicare" = "tax_medicare"
+"Social Security" = "tax_social_security"
+"* State W/H" = "tax_state"
+
+[deductions]
+# roles: pre_tax_401k, roth_401k, hsa_employee, benefit_expense,
+#        other_deduction
+"401k %" = "pre_tax_401k"
+# Hypothesized labels, not yet seen on a real stub: remap them once a stub
+# with a Roth or employee HSA election shows the employer's wording.
+"Roth 401k %" = "roth_401k"
+"HSA Family" = "hsa_employee"
+"Accident High EE" = "benefit_expense"
+"Vision" = "benefit_expense"
+"Voluntary Life" = "benefit_expense"
+"Dental" = "benefit_expense"
+"Medical" = "benefit_expense"
+
+[employer_paid]
+# Memo-only lines (label ends in "*", row says "*Memo Only"). They are not
+# subtracted from net pay. roles: hsa_employer, employer_401k, employer_paid
+"ER HSA *" = "hsa_employer"
+"ER 401k *" = "employer_401k"
+"ER *" = "employer_paid"

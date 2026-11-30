@@ -74,6 +74,10 @@ impl Mcp {
             .env("YA_DATA_DIR", data)
             .env_remove("YA_IMPORT_ROOTS")
             .env("BANKSTMT_CMD", fixtures().join("fake-bankstmt"))
+            .env(
+                "YA_PDFTOTEXT",
+                fixtures().join("../paystubs/fake-pdftotext"),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -253,6 +257,8 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "resolve_account_issue",
             "map_heading",
             "ignore_heading",
+            "list_paystubs",
+            "map_paystub_label",
         ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
@@ -1219,4 +1225,196 @@ fn an_unmapped_heading_is_warned_then_ignored_or_mapped() {
     for amount in ["25.00", "300.00", "280.00"] {
         assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
     }
+}
+
+fn paystub_fixture() -> PathBuf {
+    fixtures().join("../paystubs/synthetic-paystub.pdf")
+}
+
+fn file_entry<'a>(result: &'a Value, suffix: &str) -> &'a Value {
+    result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"].as_str().unwrap().ends_with(suffix))
+        .unwrap_or_else(|| panic!("no file {suffix}: {result}"))
+}
+
+#[test]
+fn paystubs_scan_import_dedupe_and_link_deposits() {
+    let tmp = Tmp::new("paystub");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("pay");
+    fs::create_dir_all(&root).unwrap();
+    fs::copy(paystub_fixture(), root.join("june-paystub.pdf")).unwrap();
+    copy_fixture("september.json", &root.join("september.json"));
+
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    // A deposit account whose last 4 matches one leg.
+    mcp.call(
+        "create_account",
+        json!({ "entity": "example-household", "name": "Example Savings", "kind": "savings", "last4": "2222" }),
+    );
+    let path = json!({ "path": root.to_str().unwrap() });
+
+    let scan = mcp.call("scan_statements", path.clone());
+    assert_eq!(
+        file_entry(&scan, "september.json")["document_kind"],
+        "statement"
+    );
+    let paystub = file_entry(&scan, "june-paystub.pdf");
+    assert_eq!(paystub["document_kind"], "paystub");
+    assert_eq!(paystub["needs_account_mapping"], false);
+    let stubs = paystub["stubs"].as_array().unwrap();
+    assert_eq!(stubs.len(), 2);
+    let later = &stubs[0];
+    assert_eq!(later["status"], "ready");
+    assert_eq!(later["pay_date"], "2024-06-28");
+    assert_eq!(
+        later["period"],
+        json!({ "start": "2024-06-16", "end": "2024-06-30" })
+    );
+    assert_eq!(later["net_pay"], "5555.00");
+    assert_eq!(later["recipe_ready"], true);
+    assert_eq!(later["issues"], json!([]));
+    let recipe = &later["recipe_input"];
+    assert_eq!(recipe["recipe"], "paycheck_gross_to_net");
+    assert_eq!(recipe["effective_date"], "2024-06-28");
+    assert_eq!(recipe["hsa_employer_minor"], 350_00);
+    assert_eq!(recipe["hsa_employee_minor"], 100_00);
+    assert_eq!(recipe["roth_401k_minor"], 200_00);
+    assert_eq!(recipe["pre_tax_401k_minor"], 800_00);
+    let legs = later["deposits"].as_array().unwrap();
+    assert_eq!(legs.len(), 3);
+    assert_eq!(legs[0]["link"], "none");
+    assert_eq!(legs[1]["link"], "one");
+    assert_eq!(legs[1]["account"]["name"], "Example Savings");
+    assert_eq!(legs[1]["account"]["entity"], "example-household");
+    assert_eq!(stubs[1]["pay_date"], "2024-06-14");
+    assert_eq!(scan["summary"]["paystub_ready"], 2);
+    // A scan stores nothing.
+    assert!(!data.join("paystubs.sqlite").exists());
+
+    let imported = mcp.call("import_statements", path.clone());
+    let statuses: Vec<&str> = file_entry(&imported, "june-paystub.pdf")["stubs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["imported", "imported"]);
+    assert_eq!(imported["summary"]["paystub_imported"], 2);
+    // The statement in the same folder is still a statement (unmapped).
+    assert_eq!(
+        file_entry(&imported, "september.json")["sections"][0]["status"],
+        "unmapped"
+    );
+
+    let again = mcp.call("import_statements", path.clone());
+    assert_eq!(again["summary"]["paystub_already_imported"], 2);
+    let listed = mcp.call("list_paystubs", json!({}));
+    assert_eq!(listed["summary"]["stored"], 2);
+    assert_eq!(listed["summary"]["recipe_ready"], 2);
+    assert_eq!(listed["posting"], "evidence_only");
+    assert_eq!(listed["paystubs"][0]["pay_date"], "2024-06-28");
+    assert_eq!(listed["paystubs"][0]["revision"], 1);
+
+    // The same paychecks printed differently: flagged, and a revision.
+    fs::copy(paystub_fixture(), root.join("june-paystub-broken.pdf")).unwrap();
+    let only = json!({ "path": root.join("june-paystub-broken.pdf").to_str().unwrap() });
+    let scan = mcp.call("scan_statements", only.clone());
+    let broken = &file_entry(&scan, "june-paystub-broken.pdf")["stubs"][0];
+    assert_eq!(broken["status"], "would_revise");
+    assert_eq!(broken["recipe_ready"], false);
+    assert_eq!(broken["issues"][0]["code"], "net_pay_mismatch");
+    assert_eq!(broken["issues"][0]["expected"], "5555.00");
+    assert_eq!(broken["issues"][0]["printed"], "5550.00");
+    assert_eq!(broken["issues"][1]["code"], "deposits_do_not_sum_to_net");
+    let imported = mcp.call("import_statements", only);
+    assert_eq!(
+        file_entry(&imported, "june-paystub-broken.pdf")["stubs"][0]["status"],
+        "revised"
+    );
+    let listed = mcp.call("list_paystubs", json!({}));
+    assert_eq!(listed["summary"]["stored"], 2);
+    assert_eq!(listed["paystubs"][0]["revision"], 2);
+    assert_eq!(listed["summary"]["recipe_ready"], 1);
+
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    for amount in ["5555.00", "5550.00", "8400.00", "350.00", "1355.00"] {
+        assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
+    }
+    assert!(!stderr.contains("Roth"), "no labels on stderr: {stderr}");
+}
+
+#[test]
+fn an_unknown_paystub_label_is_warned_then_mapped() {
+    let tmp = Tmp::new("paylabel");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("pay");
+    fs::create_dir_all(&root).unwrap();
+    fs::copy(paystub_fixture(), root.join("july-paystub.pdf")).unwrap();
+    // The employer's real Roth label is not the hypothesized one.
+    let text = fs::read_to_string(fixtures().join("../paystubs/synthetic-paystub.txt"))
+        .unwrap()
+        .replace("Roth 401k %", "401k Roth Pct");
+    let text_path = tmp.path().join("relabelled.txt");
+    fs::write(&text_path, text).unwrap();
+
+    let mut mcp = Mcp::spawn(&data, &[&root], &[("PAYSTUB_TEXT", &text_path)]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let path = json!({ "path": root.to_str().unwrap() });
+    let imported = mcp.call("import_statements", path.clone());
+    let stub = &file_entry(&imported, "july-paystub.pdf")["stubs"][0];
+    assert_eq!(stub["status"], "imported");
+    assert_eq!(stub["recipe_ready"], false);
+    assert!(stub["recipe_input"].is_null());
+    let warning = &stub["warnings"][0];
+    assert_eq!(warning["code"], "unmapped_label");
+    assert_eq!(warning["section"], "deductions");
+    assert_eq!(warning["label"], "401k Roth Pct");
+    assert!(warning["next_step"]
+        .as_str()
+        .unwrap()
+        .contains("map_paystub_label"));
+    // Not dropped: the line is there, with no role.
+    let roth = stub["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["label"] == "401k Roth Pct")
+        .unwrap();
+    assert!(roth["role"].is_null());
+    assert_eq!(roth["current_minor"], 200_00);
+
+    assert_eq!(
+        mcp.call_err(
+            "map_paystub_label",
+            json!({ "section": "deductions", "label": "401k Roth Pct", "role": "tax_federal" })
+        ),
+        "paystub_map"
+    );
+    mcp.call(
+        "map_paystub_label",
+        json!({ "section": "deductions", "label": "401k Roth Pct", "role": "roth_401k" }),
+    );
+    let map = fs::read_to_string(data.join("local/paystub-labels.toml")).unwrap();
+    assert!(map.contains("\"401k Roth Pct\" = \"roth_401k\""), "{map}");
+    // Stored stubs are re-checked against the map: no re-import needed.
+    let listed = mcp.call("list_paystubs", json!({}));
+    assert_eq!(listed["summary"]["recipe_ready"], 2);
+    assert_eq!(
+        listed["paystubs"][0]["recipe_input"]["roth_401k_minor"],
+        200_00
+    );
+    let again = mcp.call("import_statements", path);
+    assert_eq!(again["summary"]["paystub_already_imported"], 2);
+
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    assert!(!stderr.contains("401k"), "no labels on stderr: {stderr}");
+    assert!(!stderr.contains("200.00"), "no amounts on stderr: {stderr}");
 }

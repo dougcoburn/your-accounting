@@ -1,0 +1,88 @@
+# synthetic: pdftotext -layout rendering of synthetic-paystub.pdf (fake employer, employee and accounts)
+Earnings Statement                                                                      EMPLOYEE, EXAMPLE
+  Pay Date:          06/28/2024          Company: Z9Y88 - ACME CORP                                           Emp #: E100
+  Period Start:      06/16/2024          100 MAIN STREET                                        Dept: ENG - Engineering
+  Period End:        06/30/2024          EXAMPLESVILLE XX 00000
+                                                                                                         Pay Basis: Salary
+
+                                                 Rate Hours/Units Current Period Year To Date
+Earnings
+  Regular                                                                 8000.00    88000.00
+  Bonus                                                                      0.00     5000.00
+  On Call Weekend Pay                                                      400.00     1400.00
+
+                          Gross Pay                                       8400.00    94400.00
+W/H Taxes
+ Federal W/H(M)                                                           1200.00    13200.00
+ Medicare                                                                  120.00     1380.00
+ Social Security                                                             0.00    10000.00
+ Example State W/H(S/0)                                                    400.00     4400.00
+
+Deductions
+  401k %                                                                   800.00     8800.00
+  Roth 401k %                                                              200.00     1800.00
+  HSA Family                                                               100.00     1100.00
+  Accident High EE                                                           0.00       20.00
+  Vision                                                                    10.00      110.00
+  Voluntary Life                                                            15.00      180.00
+
+                               Net Pay                                    5555.00    53410.00 Voucher No. 1002DD
+Net Pay Distribution
+  Direct Deposit Net Check                                                1355.00     7210.00 A/C:1111
+  Direct Dep. Distribution 1                                              2400.00    26400.00 A/C:2222
+  Direct Dep. Distribution 2                                              1800.00    19800.00 A/C:3333
+
+Employee Benefits, Allowances, and Other                          Current Period Year To Date YTD Taken Available
+ ER AD&D Life Memo *                                                        1.00        13.00 *Memo Only
+ ER Dental Memo *                                                          50.00       550.00 *Memo Only
+ ER HSA Family *                                                          350.00      3850.00 *Memo Only
+ ER Long Term Disability *                                                  8.00        88.00 *Memo Only
+ ER Medical Memo *                                                        600.00      6600.00 *Memo Only
+ ER Short Term Disability *                                                10.00       110.00 *Memo Only
+ Flex PTO ** (Hours)                                                                   -40.00        0.00  -40.00
+
+  **Accruals balances are accurate as of processing 06/26/2024 08:00 am
+Earnings Statement                                                                      EMPLOYEE, EXAMPLE
+  Pay Date:          06/14/2024          Company: Z9Y88 - ACME CORP                                           Emp #: E100
+  Period Start:      06/01/2024          100 MAIN STREET                                        Dept: ENG - Engineering
+  Period End:        06/15/2024          EXAMPLESVILLE XX 00000
+                                                                                                         Pay Basis: Salary
+
+                                                 Rate Hours/Units Current Period Year To Date
+Earnings
+  Regular                                                                8000.00     80000.00
+  Bonus                                                                     0.00      5000.00
+  On Call Weekend Pay                                                     200.00      1000.00
+
+                          Gross Pay                                      8200.00     86000.00
+W/H Taxes
+ Federal W/H(M)                                                          1200.00     12000.00
+ Medicare                                                                 120.00      1260.00
+ Social Security                                                          500.00     10000.00
+ Example State W/H(S/0)                                                   400.00      4000.00
+
+Deductions
+  401k %                                                                  800.00      8000.00
+  Roth 401k %                                                             200.00      1600.00
+  HSA Family                                                              100.00      1000.00
+  Accident High EE                                                          0.00        20.00
+  Vision                                                                   10.00       100.00
+  Voluntary Life                                                           15.00       165.00
+
+                               Net Pay                                   4855.00     47855.00 Voucher No. 1001DD
+Net Pay Distribution
+  Direct Deposit Net Check                                                655.00      5855.00 A/C:1111
+  Direct Dep. Distribution 1                                             2400.00     24000.00 A/C:2222
+  Direct Dep. Distribution 2                                             1800.00     18000.00 A/C:3333
+
+Employee Benefits, Allowances, and Other                          Current Period Year To Date YTD Taken Available
+ ER AD&D Life Memo *                                                        1.00        12.00 *Memo Only
+ ER Dental Memo *                                                          50.00       500.00 *Memo Only
+ ER HSA Family *                                                          350.00      3500.00 *Memo Only
+ ER Long Term Disability *                                                  8.00        80.00 *Memo Only
+ ER Medical Memo *                                                        600.00      6000.00 *Memo Only
+ ER Short Term Disability *                                                10.00       100.00 *Memo Only
+ Flex PTO ** (Hours)                                                                   -40.00        0.00  -40.00
+
+  **Accruals balances are accurate as of processing 6/12/2024 08:00 am
+

@@ -58,6 +58,12 @@ fn app(dir: &Path) -> App {
             .to_string_lossy()
             .into_owned(),
     );
+    app.pdftotext_cmd = Some(
+        fixtures()
+            .join("../paystubs/fake-pdftotext")
+            .to_string_lossy()
+            .into_owned(),
+    );
     app
 }
 
@@ -1957,4 +1963,28 @@ fn no_entity_can_take_the_older_ledger_file_name() {
     let slug = create_entity(&app, "Ledger Books");
     assert_eq!(slug, "ledger-books");
     assert_eq!(entity_count(tmp.path()), 2);
+}
+
+#[test]
+fn an_uploaded_paystub_is_stored_without_an_account_mapping() {
+    let tmp = Tmp::new("paystub");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let pdf = fs::read(fixtures().join("../paystubs/synthetic-paystub.pdf")).unwrap();
+    let html = upload(&app, &slug, &[("june-paystub.pdf", &pdf)]).body_text();
+    assert!(html.contains("<h2>Paystubs</h2>"), "{html}");
+    assert!(html.contains("2024-06-28"), "{html}");
+    assert!(html.contains("2024-06-14"), "{html}");
+    assert!(html.contains(">imported<"), "{html}");
+    assert!(html.contains("recipe-ready"), "{html}");
+    assert!(html.contains("5555.00"), "{html}");
+    assert!(
+        !html.contains("Account sections"),
+        "no statement table: {html}"
+    );
+    assert!(!html.contains("column=account"), "no mapping asked: {html}");
+    assert!(tmp.path().join("paystubs.sqlite").is_file());
+    // Uploading it again stores nothing new.
+    let again = upload(&app, &slug, &[("june-paystub.pdf", &pdf)]).body_text();
+    assert!(again.contains(">already_imported<"), "{again}");
 }

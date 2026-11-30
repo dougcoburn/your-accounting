@@ -8,6 +8,7 @@ members = [
     "crates/monarch-synth",
     "crates/monarch-adapter",
     "crates/statement-adapter",
+    "crates/paystub-adapter",
     "crates/ya-app",
 ]
 
