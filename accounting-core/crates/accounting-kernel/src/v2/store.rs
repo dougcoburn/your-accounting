@@ -2824,7 +2824,7 @@ fn ensure_schema(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> 
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(fault)?;
     match version {
-        SCHEMA_VERSION => Ok(()),
+        SCHEMA_VERSION => repair_prerelease_3(conn),
         1 => {
             migrate_to_2(conn, clock)?;
             migrate_to_3(conn, clock)
@@ -2893,6 +2893,38 @@ fn migrate_to_3(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> {
             [clock.now_utc()],
         )
         .map_err(fault)?;
+        conn.execute_batch("COMMIT").map_err(fault)
+    })();
+    if body.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    body
+}
+
+/// A database a pre-release build of migration 3 upgraded still has that
+/// build's `statement_openings` table. Its two side tables hold derived
+/// review state only (plus resolution notes typed with that build), never
+/// event-log rows: drop them and create the released ones (ADR 0014).
+fn repair_prerelease_3(conn: &Connection) -> Result<(), Error> {
+    let fault = |_| Error::new(Code::StorageFault, &["migration 3"], vec![]);
+    let stale: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'statement_openings'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(fault)?;
+    if stale == 0 {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(fault)?;
+    let body = (|| -> Result<(), Error> {
+        conn.execute_batch(
+            "DROP TABLE account_issues;
+             DROP TABLE statement_openings;",
+        )
+        .map_err(fault)?;
+        conn.execute_batch(MIGRATION_3_SQL).map_err(fault)?;
         conn.execute_batch("COMMIT").map_err(fault)
     })();
     if body.is_err() {

@@ -6,7 +6,7 @@
 //! what a commit would do, without opening a write transaction. Neither
 //! returns a description or an amount.
 
-use accounting_kernel::v2::{date_gap, Kernel};
+use accounting_kernel::v2::Kernel;
 
 use crate::error::{ChainDetail, ChainSide, ImportError};
 use crate::parse::parse_document;
@@ -58,9 +58,10 @@ pub struct ImportPreview {
     /// Sections whose closing for this period is already stored, same value.
     pub closings_recorded: u32,
     pub sections: u32,
-    /// Chain breaks importing would record as account issues (ADR 0014):
-    /// before this statement, and after it when a later statement is
-    /// already stored. A break does not stop the import.
+    /// Pairs importing would leave as balance mismatches (account issues) or
+    /// coverage gaps (information), ADR 0014: before this statement, and
+    /// after it when a later statement is already stored. Neither stops the
+    /// import.
     pub chain: Vec<ChainDetail>,
 }
 
@@ -73,7 +74,7 @@ impl ImportPreview {
 
 /// `import_statement_sections` without the write: the same validation, and
 /// a per-row comparison with what is stored. Errors are the ones an import
-/// would return (for example `column=account`), and the chain breaks it
+/// would return (for example `column=account`), and the chain pairs it
 /// would record.
 pub fn preview_statement_sections(
     kernel: &Kernel,
@@ -125,19 +126,15 @@ pub fn preview_statement_sections(
             .next_statement(&account.financial_account_id, &account.period_end)
             .map_err(ImportError::kernel)?;
         if let Some(next) = next {
-            match next.opening_minor {
-                Some(opening) if opening != account.closing_minor => {
-                    preview.chain.push(ChainDetail {
-                        side: ChainSide::After,
-                        prior_period_end: account.period_end.clone(),
-                        prior_closing_minor: account.closing_minor,
-                        gap: date_gap(&account.period_end, &next.period_start),
-                        period_start: next.period_start,
-                        opening_minor: opening,
-                        opening_computed: next.opening_computed,
-                    });
-                }
-                _ => {}
+            if let Some(detail) = ChainDetail::classify(
+                ChainSide::After,
+                &account.period_end,
+                account.closing_minor,
+                &next.period_start,
+                next.opening_minor,
+                &next.opening_source,
+            ) {
+                preview.chain.push(detail);
             }
         }
     }

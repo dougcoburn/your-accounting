@@ -15,8 +15,8 @@
 //! so it gets no backing ledger account here.
 
 use accounting_kernel::v2::{
-    AccountIssue, AccountType, FinancialAccountRow, FinancialKind, Kernel, LedgerAccountRow,
-    LedgerKind, NewFinancialAccount, NewLedgerAccount, TrackingMode,
+    AccountIssue, AccountType, CoverageGap, DerivedOpening, FinancialAccountRow, FinancialKind,
+    Kernel, LedgerAccountRow, LedgerKind, NewFinancialAccount, NewLedgerAccount, TrackingMode,
 };
 
 use crate::error::AppError;
@@ -187,8 +187,12 @@ pub fn create_account(kernel: &mut Kernel, form: &AccountForm) -> Result<Created
 pub struct AccountListing {
     pub account: FinancialAccountRow,
     pub ledger: Vec<LedgerAccountRow>,
-    /// Open statement chain issues (ADR 0014), newest first.
+    /// Open balance mismatches between adjacent statements (ADR 0014), newest first.
     pub open_issues: Vec<AccountIssue>,
+    /// Coverage gaps (information, computed on the fly), oldest first.
+    pub coverage_gaps: Vec<CoverageGap>,
+    /// Opening balance derived from the earliest imported statement.
+    pub opening: Option<DerivedOpening>,
 }
 
 pub fn list_accounts(kernel: &Kernel) -> Result<Vec<AccountListing>, AppError> {
@@ -196,10 +200,13 @@ pub fn list_accounts(kernel: &Kernel) -> Result<Vec<AccountListing>, AppError> {
     for account in kernel.list_financial_accounts()? {
         let ledger = kernel.ledger_accounts_for_financial_account(&account.id)?;
         let open_issues = kernel.account_issues(Some(&account.id), true)?;
+        let chain = kernel.account_chain(&account.id)?;
         out.push(AccountListing {
             account,
             ledger,
             open_issues,
+            coverage_gaps: chain.gaps,
+            opening: chain.opening,
         });
     }
     Ok(out)

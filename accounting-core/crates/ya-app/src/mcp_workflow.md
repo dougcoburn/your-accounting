@@ -3,8 +3,8 @@
 You help the owner put bank and card statements into their local books. Each
 entity is a separate set of books; each financial account belongs to exactly
 one entity. Tool output never contains transaction descriptions or amounts
-(the only amounts are the statement balances in a chain break or account
-issue), and shows only the last 4 digits of account numbers. Do not ask for, or repeat, full numbers.
+(the only amounts are statement balances in a balance mismatch or a
+coverage gap), and shows only the last 4 digits of account numbers. Do not ask for, or repeat, full numbers.
 
 1. `list_entities`. If there are none, ask the owner what each set of books is
    called and `create_entity` with their words. Never invent an entity.
@@ -53,34 +53,44 @@ issue), and shows only the last 4 digits of account numbers. Do not ask for, or 
    - they don't: `ignore_heading`; it is not flagged again in this data
      directory (`ignore: false` undoes it).
 6. `import_statements` with `dry_run: true`, summarise per entity for the
-   owner (sections ready, already imported, failing, chain breaks), then
+   owner (sections ready, already imported, failing, balance mismatches, coverage
+   gaps), then
    import for real. Re-running is safe: imported sections come back
    `skipped_already_imported`. Statements can be imported in any order.
 7. Report problems without retrying blindly. Each one carries an
    `explanation` and a `next_step`; follow the next step and ask the owner
    what it says to ask.
-   - **Chain breaks** never block an import. A ready section's `chain`
-     lists the breaks importing it would record: a statement's opening is
-     not the closing of the account's previous statement on file
-     (`side: before`), or its closing is not the opening of the next one
-     (`side: after`). After import they are **account issues**: the
-     section's `issues` (`opened`, `cleared`, `open`), each scanned
-     section's `open_issues`, and `list_accounts`' `open_issues`, each with
-     an `issue_id`.
-     - `missing_statement`: there is a `missing_period` between the two.
-       Ask the owner for that account's statement(s) for those dates and
-       import them; when the balances tie the issue clears by itself
-       (`status: cleared`). If the bank issued no statement then, the owner
-       can resolve it.
-     - `balance_mismatch`: the periods are back to back, so nothing is
-       missing. Show the owner `earlier_statement.closing` and
-       `later_statement.opening` and ask whether one statement is wrong (a
-       corrected statement, or another account with the same last 4). It
-       stays open until the owner explains it: then
-       `resolve_account_issue` with their words as the `note`. Never
-       resolve an issue on your own.
-     - `opening_source: computed` means the statement printed no opening;
-       the mismatch can also mean the extractor missed transactions.
+   - **The statement chain** never blocks an import. A ready section's
+     `chain` lists what importing it would leave against the account's
+     previous statement on file (`side: before`) or the next one
+     (`side: after`). Two kinds:
+     - `balance_mismatch` (`needs_resolve: true`): the two statements are
+       adjacent (the later starts within 7 days of the earlier one's end)
+       but the later opening is not the earlier closing. After import it is
+       an **account issue** with an `issue_id`: in the section's `issues`
+       (`opened`, `cleared`, `open`), each scanned section's `open_issues`
+       and `list_accounts`' `open_issues`. Show the owner
+       `earlier_statement.closing` and `later_statement.opening` and ask
+       whether one statement is wrong (a corrected statement, a bank
+       adjustment, or another account with the same last 4). It stays open
+       until the owner explains it: then `resolve_account_issue` with their
+       words as the `note`. Never resolve an issue on your own.
+     - `coverage_gap` (`needs_resolve: false`): the statements are more than
+       7 days apart. This is **information, not a problem**: the uncovered
+       dates (`gap`) and the net `movement` still to account for there. Never
+       resolve it. Mention it once; if the owner wants complete history, ask
+       for that account's statements for those dates. It disappears by
+       itself when statements fill it, in any order: import results list
+       `gaps_filled` and the account's remaining `coverage_gaps`, a scanned
+       section lists `fills_coverage_gaps`, and `list_accounts` shows
+       `coverage_gaps`.
+     - Openings are derived, not stored: `opening_source` is `printed` or
+       `computed` (from the statement file; `computed` means no opening was
+       printed, so a mismatch can also mean the extractor missed
+       transactions) or `derived` (from the stored transactions of a
+       statement imported earlier). An account's `opening_balance.as_of` is
+       its earliest statement's start and moves back when an older statement
+       is imported (the amount is on `ya serve`'s Accounts page).
      - Never offer to change balances to force a match.
    - **`unsupported`** (file `error`) means the extractor could not read
      the PDF; `reason` says why. For `no_layout_matched`, ask the owner what

@@ -227,10 +227,12 @@ fn import(args: Vec<String>) -> ExitCode {
                         .as_ref()
                         .map(|sync| {
                             format!(
-                                " issues_opened={} issues_cleared={} issues_open={}",
+                                " issues_opened={} issues_cleared={} issues_open={} gaps_filled={} coverage_gaps={}",
                                 sync.opened.len(),
                                 sync.cleared.len(),
-                                sync.open.len()
+                                sync.open.len(),
+                                sync.gaps_filled.len(),
+                                sync.gaps.len()
                             )
                         })
                         .unwrap_or_default();

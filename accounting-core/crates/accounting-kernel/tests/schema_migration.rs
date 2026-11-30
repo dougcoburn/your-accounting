@@ -12,6 +12,9 @@ use rusqlite::Connection;
 
 const MIGRATION_1: &str = include_str!("fixtures/schema-v2-at-migration-1.sql");
 const MIGRATION_2: &str = include_str!("fixtures/schema-v2-at-migration-2.sql");
+/// The pre-release migration 3 (stored openings, missing_statement issues),
+/// which a branch build may have applied before the owner's corrections.
+const PRERELEASE_3: &str = include_str!("fixtures/schema-v2-migration-3-prerelease.sql");
 const T: &str = "2026-01-02T03:04:05Z";
 const P: &str = "01J0000000000000000000";
 
@@ -324,6 +327,52 @@ fn migration_3_matches_the_fresh_schema_and_keeps_rows() {
         .query_row("SELECT count(*) FROM account_issues", [], |row| row.get(0))
         .expect("table");
     assert_eq!(issues, 0);
+    for path in [fresh, path] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn a_prerelease_migration_3_database_is_repaired_on_open() {
+    let fresh = temp("fresh3r");
+    drop(open(&fresh).expect("fresh"));
+    let path = temp("prerelease3");
+    {
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(MIGRATION_2).expect("schema m2");
+        conn.execute_batch(PRERELEASE_3).expect("pre-release m3");
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON;
+             BEGIN;
+             INSERT INTO schema_migrations(version, applied_at) VALUES (3, '{T}');
+             INSERT INTO entity(id,party_id,name,created_at) VALUES('{P}ENT1','{P}PTY1','Example Household','{T}');
+             INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('{P}FCK1','Example Checking','checking','USD','transparent','{T}');
+             INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('{P}S001','{P}FCK1','2026-09-01','2026-09-30','{P}C001','{T}');
+             INSERT INTO commits(id,expected_revision,seq,kind,actor,recorded_at) VALUES('{P}C001',0,1,'setup','test','{T}');
+             INSERT INTO statement_openings(statement_id,opening_minor,opening_source,recorded_at) VALUES('{P}S001',100,'printed','{T}');
+             COMMIT;"
+        ))
+        .expect("rows");
+        assert_eq!(user_version(&conn), 3);
+    }
+    drop(open(&path).expect("repair"));
+    assert_eq!(schema_text(&path), schema_text(&fresh));
+    let conn = Connection::open(&path).expect("open");
+    assert_eq!(user_version(&conn), SCHEMA_VERSION);
+    let statements: i64 = conn
+        .query_row("SELECT count(*) FROM statements", [], |row| row.get(0))
+        .expect("kept");
+    assert_eq!(statements, 1, "event-log rows are kept");
+    let cached: i64 = conn
+        .query_row("SELECT count(*) FROM statement_movements", [], |row| {
+            row.get(0)
+        })
+        .expect("table");
+    assert_eq!(cached, 0);
+    // Opening again is a no-op.
+    drop(conn);
+    drop(open(&path).expect("reopen"));
+    assert_eq!(schema_text(&path), schema_text(&fresh));
     for path in [fresh, path] {
         let _ = std::fs::remove_file(path);
     }

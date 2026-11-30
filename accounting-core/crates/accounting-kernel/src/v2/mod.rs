@@ -19,7 +19,10 @@ mod sqlmap;
 mod store;
 mod types;
 
-pub use chain::{date_gap, AccountIssue, IssueSync, NextStatement, StatementOpening};
+pub use chain::{
+    date_gap, days_apart, is_adjacent, AccountChain, AccountIssue, ChainStatement, CoverageGap,
+    DerivedOpening, IssueSync, NextStatement, StatementMovement, ADJACENT_DAYS,
+};
 pub use contexts::{
     observation_links, EvidenceRecord, EvidenceTarget, ImportBatch, ImportOutcome, NewEvidence,
     NewFeed, ObservationImport, ObservationInput, ObservationLink, CHECK_DOUBLE_CONSUMED,

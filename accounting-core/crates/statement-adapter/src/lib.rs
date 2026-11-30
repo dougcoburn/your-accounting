@@ -16,12 +16,14 @@
 //! `balance_assertions` tables (`source = statement`). No schema column was
 //! added. A deposit closing is `opening + credits − debits`. A card or loan
 //! closing is the amount owed: `opening − credits + debits`. That owed-positive
-//! figure is what the kernel stores for a liability. A chain break (this
-//! opening is not the latest stored closing whose period ends before this
-//! period starts) does not stop the import: after the commit the statement's
-//! opening is recorded and the account's issues are re-synced
-//! (`Kernel::sync_account_issues`, ADR 0014), which rechecks the neighbours
-//! on both sides, so statements can arrive in any order.
+//! figure is what the kernel stores for a liability. The chain never stops
+//! an import (ADR 0014). After the commit the file's net movement (closing
+//! minus opening) is cached and the account's issues are re-synced
+//! (`Kernel::sync_account_issues`): openings are derived from the current
+//! closing and that movement, adjacent statements (at most 7 days apart)
+//! whose balances differ are a balance mismatch, and statements further apart
+//! leave a coverage gap (information). Both neighbours are rechecked, so
+//! statements can arrive in any order.
 //!
 //! `date` is the posted date. When schema 1.1.0 includes `transaction_date`,
 //! that is the occurred date; otherwise both dates are `date`. The row hash
@@ -41,8 +43,8 @@ mod unsupported;
 use std::collections::BTreeSet;
 
 use accounting_kernel::v2::{
-    date_gap, ImportBatch, ImportOutcome, IssueSync, Kernel, NewFeed, ObservationInput,
-    StatementClosing, StatementOpening,
+    ImportBatch, ImportOutcome, IssueSync, Kernel, NewFeed, ObservationInput, StatementClosing,
+    StatementMovement,
 };
 use sha2::{Digest, Sha256};
 
@@ -52,7 +54,7 @@ pub use crate::preview::{
     preview_statement_sections, statement_sections, ImportPreview, StatementSection,
 };
 
-pub use crate::error::{AccountFault, ChainDetail, ChainSide, ImportError};
+pub use crate::error::{AccountFault, ChainDetail, ChainKind, ChainSide, ImportError};
 pub use crate::headings::{is_placeholder_key, UnmappedHeading};
 pub use crate::local::{
     append_config_account, error_column, extract_statement_files, import_statement_files,
@@ -109,7 +111,8 @@ pub(crate) struct ReadyAccount {
     pub(crate) closing_minor: i64,
     pub(crate) rows: Vec<ObservationInput>,
     pub(crate) kind: BalanceKind,
-    /// The break before this statement, if any (recorded, not refused).
+    /// The mismatch or coverage gap before this statement, if any (recorded
+    /// or reported, never refused).
     pub(crate) chain_before: Option<ChainDetail>,
 }
 
@@ -156,6 +159,15 @@ pub fn import_statement_sections(
     }
     let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
 
+    // Coverage gaps before the import, to report which ones it filled.
+    let gaps_before: Vec<_> = ready
+        .iter()
+        .map(|account| {
+            kernel
+                .coverage_gaps(&account.financial_account_id)
+                .unwrap_or_default()
+        })
+        .collect();
     let mut tx = kernel
         .begin_transaction(Some(request.expected_revision))
         .map_err(ImportError::kernel)?;
@@ -195,18 +207,30 @@ pub fn import_statement_sections(
     );
     // Side tables (ADR 0014), after the commit: a failure here leaves the
     // import committed and is reported as an unchecked chain.
-    for account in &ready {
-        let opening = StatementOpening {
+    for (account, before) in ready.iter().zip(gaps_before) {
+        let movement = StatementMovement {
             financial_account_id: account.financial_account_id.clone(),
             period_start: account.period_start.clone(),
             period_end: account.period_end.clone(),
-            opening_minor: account.opening_minor,
+            movement_minor: account.closing_minor - account.opening_minor,
             opening_computed: account.kind == BalanceKind::Computed,
         };
         let synced = kernel
-            .record_statement_opening(&opening)
+            .record_statement_movement(&movement)
             .and_then(|_| kernel.sync_account_issues(&account.financial_account_id))
-            .ok();
+            .ok()
+            .map(|mut sync| {
+                sync.gaps_filled = before
+                    .into_iter()
+                    .filter(|gap| {
+                        !sync.gaps.iter().any(|now| {
+                            now.prior_statement_id == gap.prior_statement_id
+                                && now.statement_id == gap.statement_id
+                        })
+                    })
+                    .collect();
+                sync
+            });
         report.issues.push(synced);
     }
     Ok(report)
@@ -256,18 +280,23 @@ fn prepare_account(
             "transaction_id",
         ));
     }
+    let opening_source = if rolled.kind == BalanceKind::Computed {
+        "computed"
+    } else {
+        "printed"
+    };
     let chain_before = kernel
         .prior_statement_closing(&financial_account_id, &account.period_start)
         .map_err(ImportError::kernel)?
-        .filter(|prior| prior.closing_minor != rolled.opening_minor)
-        .map(|prior| ChainDetail {
-            side: ChainSide::Before,
-            gap: date_gap(&prior.period_end, &account.period_start),
-            prior_period_end: prior.period_end,
-            prior_closing_minor: prior.closing_minor,
-            period_start: account.period_start.clone(),
-            opening_minor: rolled.opening_minor,
-            opening_computed: rolled.kind == BalanceKind::Computed,
+        .and_then(|prior| {
+            ChainDetail::classify(
+                ChainSide::Before,
+                &prior.period_end,
+                prior.closing_minor,
+                &account.period_start,
+                rolled.opening_minor,
+                opening_source,
+            )
         });
     let rows = account
         .transactions

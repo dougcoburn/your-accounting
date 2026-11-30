@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use accounting_kernel::v2::{AccountIssue, Kernel};
+use accounting_kernel::v2::{AccountIssue, CoverageGap, Kernel};
 use statement_adapter::{
     error_column, extract_statement_files, is_placeholder_key, preview_statement_sections,
     statement_sections, AccountBinding, ImportConfig, ImportPreview, ImportRequest,
@@ -316,6 +316,9 @@ pub struct ScannedSection {
     pub state: ImportState,
     /// Open account issues on the mapped account (ADR 0014).
     pub open_issues: Vec<AccountIssue>,
+    /// The mapped account's coverage gaps this section's period overlaps:
+    /// importing it fills or narrows them.
+    pub fills_gaps: Vec<CoverageGap>,
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +477,7 @@ pub fn scan(
                 target: SectionTarget::Unmapped,
                 state: ImportState::NotChecked,
                 open_issues: Vec::new(),
+                fills_gaps: Vec::new(),
             };
             let row = match mapping {
                 Mapping::Unmapped => {
@@ -531,6 +535,15 @@ pub fn scan(
             result.open_issues = kernel
                 .account_issues(Some(&account.id), true)
                 .unwrap_or_default();
+            result.fills_gaps = kernel
+                .coverage_gaps(&account.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|gap| {
+                    result.section.period_start <= gap.gap_end
+                        && result.section.period_end >= gap.gap_start
+                })
+                .collect();
             let binding = [AccountBinding {
                 bank: &row.bank,
                 kind: &row.kind,

@@ -1,17 +1,28 @@
-//! Statement chain review (ADR 0014): each statement's opening balance and
-//! the account issues between consecutive statements, in two mutable side
-//! tables (`statement_openings`, `account_issues`, migration 3).
+//! Statement chain review (ADR 0014).
+//!
+//! Openings are derived, never stored. A statement's opening is its current
+//! closing (`balance_assertions`) minus the net movement its file showed
+//! (`statement_movements`, a cache rewritten on re-import), or, for a
+//! statement without a cached movement (imported before migration 3), minus
+//! the net of the stored statement transactions dated inside its period. The account's opening
+//! balance is the derived opening of its earliest statement, so it moves back
+//! by itself when an older statement is imported.
 //!
 //! A statement's previous statement is the latest stored statement of the
-//! same account whose period ends before it starts (the import chain rule).
-//! When the previous closing is not this opening, the pair has an issue:
-//! `missing_statement` when days between the two are uncovered, otherwise
-//! `balance_mismatch`. `sync_account_issues` recomputes every pair of one
-//! account, so a statement imported out of order rechecks its neighbours on
-//! both sides: a pair that ties again is `cleared`, a new break is `open`.
-//! The owner `resolve`s a break with a note; a resolved pair with the same
-//! balances is not reopened. Issues are never deleted. These writes are not
-//! commits: they change no revision and no journal row.
+//! same account whose period ends before it starts. A pair is adjacent when
+//! the later period starts at most [`ADJACENT_DAYS`] days after the earlier
+//! one ends. Only an adjacent pair is validated: a derived opening that is
+//! not the earlier closing is a `balance_mismatch` account issue the owner
+//! resolves. A pair further apart is a [`CoverageGap`]: information (the
+//! uncovered dates and the net movement still to account for), computed on
+//! the fly, never stored, gone once statements fill it.
+//!
+//! `sync_account_issues` recomputes every pair of one account, so a statement
+//! imported out of order rechecks its neighbours on both sides: a pair that
+//! ties again (or is no longer adjacent) is `cleared`, a new mismatch is
+//! `open`. The owner `resolve`s a mismatch with a note; a resolved pair with
+//! the same balances is not reopened. Issues are never deleted. These writes
+//! are not commits: they change no revision and no journal row.
 
 use std::collections::HashMap;
 
@@ -21,33 +32,95 @@ use crate::v2::error::{Code, Error};
 use crate::v2::sqlmap::{map_sql, SqlSite};
 use crate::v2::store::Kernel;
 
-/// The opening balance one imported statement printed or implied.
+/// The most days a later statement may start after the earlier one ends and
+/// still be checked against it (a balance mismatch). Further apart is a
+/// coverage gap.
+pub const ADJACENT_DAYS: i64 = 7;
+
+/// The net movement one imported statement file showed: closing minus
+/// opening, in the closing's stored sign (deposit: held; card and loan: owed).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatementOpening {
+pub struct StatementMovement {
     pub financial_account_id: String,
     pub period_start: String,
     pub period_end: String,
-    pub opening_minor: i64,
-    /// Computed from the closing and the transactions (none printed).
+    pub movement_minor: i64,
+    /// The file printed no opening; it was computed from the closing and the
+    /// transactions.
     pub opening_computed: bool,
 }
 
-/// One break in an account's statement chain.
+/// One stored statement with its current closing and derived opening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainStatement {
+    pub id: String,
+    pub period_start: String,
+    pub period_end: String,
+    pub closing_minor: i64,
+    pub opening_minor: i64,
+    /// `printed` or `computed` (from the statement file), or `derived` (from
+    /// the stored transactions dated in its period; no cached movement).
+    pub opening_source: String,
+    pub currency: String,
+}
+
+/// Days between two adjacent-enough statements the chain does not cover, and
+/// the net movement still to account for there. Information, not an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageGap {
+    pub financial_account_id: String,
+    pub prior_statement_id: String,
+    pub statement_id: String,
+    pub prior_period_end: String,
+    pub prior_closing_minor: i64,
+    pub period_start: String,
+    pub opening_minor: i64,
+    pub opening_source: String,
+    /// Uncovered days, inclusive.
+    pub gap_start: String,
+    pub gap_end: String,
+    /// Days from the earlier period end to the later period start (more than
+    /// [`ADJACENT_DAYS`]).
+    pub days_apart: i64,
+    /// Later opening minus earlier closing, in the stored sign.
+    pub movement_minor: i64,
+    pub currency: String,
+}
+
+/// The account's opening balance: the derived opening of its earliest statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedOpening {
+    pub statement_id: String,
+    pub period_start: String,
+    pub opening_minor: i64,
+    pub opening_source: String,
+    pub currency: String,
+}
+
+/// An account's stored statements in chain order, with what is derived from them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountChain {
+    pub statements: Vec<ChainStatement>,
+    pub opening: Option<DerivedOpening>,
+    /// Oldest first.
+    pub gaps: Vec<CoverageGap>,
+}
+
+/// One balance mismatch between two adjacent statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountIssue {
     pub id: String,
     pub financial_account_id: String,
-    /// `missing_statement` or `balance_mismatch`.
+    /// `balance_mismatch`.
     pub kind: String,
     pub prior_statement_id: String,
     pub statement_id: String,
     pub prior_period_end: String,
     pub period_start: String,
-    /// Uncovered days `(first, last)`, for `missing_statement`.
-    pub gap: Option<(String, String)>,
     pub prior_closing_minor: i64,
     pub opening_minor: i64,
-    pub opening_computed: bool,
+    /// `printed`, `computed` or `derived` (see [`ChainStatement`]).
+    pub opening_source: String,
     pub currency: String,
     /// `open`, `cleared` or `resolved`.
     pub status: String,
@@ -62,6 +135,14 @@ pub struct IssueSync {
     pub opened: Vec<AccountIssue>,
     pub cleared: Vec<AccountIssue>,
     pub open: Vec<AccountIssue>,
+    /// Coverage gaps now (information, oldest first).
+    pub gaps: Vec<CoverageGap>,
+    /// Gaps that existed before the import and are gone now (filled, or
+    /// narrowed into the ones in `gaps`). Set by the caller that knows the
+    /// gaps before; empty otherwise.
+    pub gaps_filled: Vec<CoverageGap>,
+    /// The account's derived opening balance now.
+    pub opening: Option<DerivedOpening>,
 }
 
 /// The statement after a period, for a preview's next-side check.
@@ -69,9 +150,8 @@ pub struct IssueSync {
 pub struct NextStatement {
     pub period_start: String,
     pub period_end: String,
-    /// `None` when its opening was never recorded (imported before migration 3).
-    pub opening_minor: Option<i64>,
-    pub opening_computed: bool,
+    pub opening_minor: i64,
+    pub opening_source: String,
 }
 
 /// Days since 1970-01-01 (proleptic Gregorian), or `None` if not a date.
@@ -112,32 +192,47 @@ pub fn date_gap(prior_end: &str, start: &str) -> Option<(String, String)> {
     (first <= last).then(|| (from_day_number(first), from_day_number(last)))
 }
 
-/// A stored statement with its current closing and recorded opening.
-struct ChainRow {
-    id: String,
-    period_start: String,
-    period_end: String,
-    closing_minor: i64,
-    currency: String,
-    opening: Option<(i64, bool)>,
+/// Days from `prior_end` to `start` (1 for back-to-back periods).
+pub fn days_apart(prior_end: &str, start: &str) -> Option<i64> {
+    Some(day_number(start)? - day_number(prior_end)?)
 }
 
-/// A break the statements show now.
-struct Candidate {
-    kind: &'static str,
-    prior: usize,
-    statement: usize,
-    gap: Option<(String, String)>,
+/// The later statement starts within [`ADJACENT_DAYS`] of the earlier end,
+/// so its opening is checked against the earlier closing. Dates that do not
+/// parse count as adjacent (checked, never silently skipped).
+pub fn is_adjacent(prior_end: &str, start: &str) -> bool {
+    days_apart(prior_end, start).is_none_or(|days| days <= ADJACENT_DAYS)
+}
+
+/// Credit card, loan and other liability accounts store the amount owed.
+fn owed_kind(kind: &str) -> bool {
+    matches!(kind, "credit_card" | "loan" | "other_liability")
+}
+
+/// A pair of a chain: indexes of the earlier and the later statement.
+fn pairs(rows: &[ChainStatement]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        // Rows are ordered by period end: the prior is the last row that
+        // ends before this one starts.
+        let prior = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.period_end < row.period_start)
+            .map(|(position, _)| position)
+            .next_back();
+        if let Some(prior) = prior {
+            out.push((prior, index));
+        }
+    }
+    out
 }
 
 const ISSUE_COLUMNS: &str = "id, financial_account_id, kind, prior_statement_id, statement_id,
-    prior_period_end, period_start, gap_start, gap_end, prior_closing_minor, opening_minor,
+    prior_period_end, period_start, prior_closing_minor, opening_minor,
     opening_source, currency, status, detected_at, closed_at, resolution_note";
 
 fn issue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountIssue> {
-    let gap_start: Option<String> = row.get(7)?;
-    let gap_end: Option<String> = row.get(8)?;
-    let source: String = row.get(11)?;
     Ok(AccountIssue {
         id: row.get(0)?,
         financial_account_id: row.get(1)?,
@@ -146,15 +241,14 @@ fn issue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountIssue> {
         statement_id: row.get(4)?,
         prior_period_end: row.get(5)?,
         period_start: row.get(6)?,
-        gap: gap_start.zip(gap_end),
-        prior_closing_minor: row.get(9)?,
-        opening_minor: row.get(10)?,
-        opening_computed: source == "computed",
-        currency: row.get(12)?,
-        status: row.get(13)?,
-        detected_at: row.get(14)?,
-        closed_at: row.get(15)?,
-        resolution_note: row.get(16)?,
+        prior_closing_minor: row.get(7)?,
+        opening_minor: row.get(8)?,
+        opening_source: row.get(9)?,
+        currency: row.get(10)?,
+        status: row.get(11)?,
+        detected_at: row.get(12)?,
+        closed_at: row.get(13)?,
+        resolution_note: row.get(14)?,
     })
 }
 
@@ -166,18 +260,14 @@ fn write_err(err: rusqlite::Error) -> Error {
     map_sql(err, SqlSite::Staging)
 }
 
-fn source(computed: bool) -> &'static str {
-    if computed {
-        "computed"
-    } else {
-        "printed"
-    }
-}
-
 impl Kernel {
-    /// Record (or rewrite) a stored statement's opening. Returns false, and
-    /// writes nothing, when no statement for that account and period exists.
-    pub fn record_statement_opening(&mut self, opening: &StatementOpening) -> Result<bool, Error> {
+    /// Record (or rewrite) the net movement a stored statement's file showed.
+    /// Returns false, and writes nothing, when no statement for that account
+    /// and period exists.
+    pub fn record_statement_movement(
+        &mut self,
+        movement: &StatementMovement,
+    ) -> Result<bool, Error> {
         self.begin_side_write()?;
         let result = (|| {
             let statement_id: Option<String> = self
@@ -187,9 +277,9 @@ impl Kernel {
                      WHERE financial_account_id = ?1 AND period_start = ?2 AND period_end = ?3
                      LIMIT 1",
                     params![
-                        opening.financial_account_id,
-                        opening.period_start,
-                        opening.period_end
+                        movement.financial_account_id,
+                        movement.period_start,
+                        movement.period_end
                     ],
                     |row| row.get(0),
                 )
@@ -199,22 +289,22 @@ impl Kernel {
                 return Ok(false);
             };
             let now = self.clock.now_utc();
+            let source = if movement.opening_computed {
+                "computed"
+            } else {
+                "printed"
+            };
             self.conn
                 .execute(
-                    "INSERT INTO statement_openings(statement_id, opening_minor, opening_source, recorded_at)
+                    "INSERT INTO statement_movements(statement_id, movement_minor, opening_source, recorded_at)
                      VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(statement_id) DO UPDATE SET
-                        opening_minor = excluded.opening_minor,
+                        movement_minor = excluded.movement_minor,
                         opening_source = excluded.opening_source,
                         recorded_at = excluded.recorded_at
-                     WHERE opening_minor IS NOT excluded.opening_minor
+                     WHERE movement_minor IS NOT excluded.movement_minor
                         OR opening_source IS NOT excluded.opening_source",
-                    params![
-                        statement_id,
-                        opening.opening_minor,
-                        source(opening.opening_computed),
-                        now
-                    ],
+                    params![statement_id, movement.movement_minor, source, now],
                 )
                 .map_err(write_err)?;
             Ok(true)
@@ -222,15 +312,63 @@ impl Kernel {
         self.end_side_write(result)
     }
 
-    fn chain_rows(&self, account_id: &str) -> Result<Vec<ChainRow>, Error> {
+    /// Net movement of the stored statement transactions dated inside each
+    /// statement's period (posted date, else occurred date; statement feeds
+    /// only, current amounts, voided rows excluded), in the account's stored
+    /// sign. For statements with no cached movement.
+    fn recorded_movements(&self, account_id: &str) -> Result<HashMap<String, i64>, Error> {
+        let kind: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT kind FROM financial_accounts WHERE id = ?1",
+                [account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(read_err)?;
+        let owed = kind.as_deref().is_some_and(owed_kind);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.id,
+                        coalesce(sum(CASE c.direction WHEN 'inflow' THEN c.amount_minor
+                                                      ELSE -c.amount_minor END), 0)
+                 FROM statements s
+                 JOIN observation_current c
+                   ON c.financial_account_id = s.financial_account_id
+                  AND coalesce(c.posted_date, c.occurred_date) BETWEEN s.period_start AND s.period_end
+                 JOIN feeds f ON f.id = c.feed_id AND f.kind = 'bankstmt_json'
+                 WHERE s.financial_account_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM statement_movements m WHERE m.statement_id = s.id)
+                   AND NOT EXISTS (SELECT 1 FROM observation_voids v WHERE v.observation_id = c.id)
+                 GROUP BY s.id",
+            )
+            .map_err(read_err)?;
+        let rows = stmt
+            .query_map([account_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(read_err)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, inflow_net) = row.map_err(read_err)?;
+            out.insert(id, if owed { -inflow_net } else { inflow_net });
+        }
+        Ok(out)
+    }
+
+    /// The account's stored statements (ordered by period end) with derived
+    /// openings, its derived opening balance and its coverage gaps.
+    pub fn account_chain(&self, account_id: &str) -> Result<AccountChain, Error> {
+        let recorded = self.recorded_movements(account_id)?;
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT s.id, s.period_start, s.period_end, b.balance_minor, b.currency,
-                        o.opening_minor, o.opening_source
+                        m.movement_minor, m.opening_source
                  FROM statements s
                  JOIN balance_assertions b ON b.statement_id = s.id AND b.cutoff = s.period_end
-                 LEFT JOIN statement_openings o ON o.statement_id = s.id
+                 LEFT JOIN statement_movements m ON m.statement_id = s.id
                  WHERE s.financial_account_id = ?1
                    AND NOT EXISTS (SELECT 1 FROM balance_assertions n WHERE n.supersedes_id = b.id)
                  ORDER BY s.period_end, s.period_start, s.id",
@@ -238,19 +376,88 @@ impl Kernel {
             .map_err(read_err)?;
         let rows = stmt
             .query_map([account_id], |row| {
-                let opening: Option<i64> = row.get(5)?;
-                let source: Option<String> = row.get(6)?;
-                Ok(ChainRow {
-                    id: row.get(0)?,
-                    period_start: row.get(1)?,
-                    period_end: row.get(2)?,
-                    closing_minor: row.get(3)?,
-                    currency: row.get(4)?,
-                    opening: opening.map(|value| (value, source.as_deref() == Some("computed"))),
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
             })
             .map_err(read_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(read_err)
+        let mut statements = Vec::new();
+        for row in rows {
+            let (id, period_start, period_end, closing, currency, movement, source) =
+                row.map_err(read_err)?;
+            let (movement, source) = match (movement, source) {
+                (Some(movement), Some(source)) => (movement, source),
+                _ => (
+                    recorded.get(&id).copied().unwrap_or(0),
+                    "derived".to_string(),
+                ),
+            };
+            statements.push(ChainStatement {
+                id,
+                period_start,
+                period_end,
+                closing_minor: closing,
+                opening_minor: closing - movement,
+                opening_source: source,
+                currency,
+            });
+        }
+        let opening = statements
+            .iter()
+            .min_by(|a, b| {
+                (a.period_start.as_str(), a.period_end.as_str())
+                    .cmp(&(b.period_start.as_str(), b.period_end.as_str()))
+            })
+            .map(|first| DerivedOpening {
+                statement_id: first.id.clone(),
+                period_start: first.period_start.clone(),
+                opening_minor: first.opening_minor,
+                opening_source: first.opening_source.clone(),
+                currency: first.currency.clone(),
+            });
+        let mut gaps = Vec::new();
+        for (prior, index) in pairs(&statements) {
+            let (earlier, later) = (&statements[prior], &statements[index]);
+            if is_adjacent(&earlier.period_end, &later.period_start) {
+                continue;
+            }
+            let Some((gap_start, gap_end)) = date_gap(&earlier.period_end, &later.period_start)
+            else {
+                continue;
+            };
+            gaps.push(CoverageGap {
+                financial_account_id: account_id.to_string(),
+                prior_statement_id: earlier.id.clone(),
+                statement_id: later.id.clone(),
+                prior_period_end: earlier.period_end.clone(),
+                prior_closing_minor: earlier.closing_minor,
+                period_start: later.period_start.clone(),
+                opening_minor: later.opening_minor,
+                opening_source: later.opening_source.clone(),
+                gap_start,
+                gap_end,
+                days_apart: days_apart(&earlier.period_end, &later.period_start).unwrap_or(0),
+                movement_minor: later.opening_minor - earlier.closing_minor,
+                currency: later.currency.clone(),
+            });
+        }
+        gaps.sort_by(|a, b| a.gap_start.cmp(&b.gap_start));
+        Ok(AccountChain {
+            statements,
+            opening,
+            gaps,
+        })
+    }
+
+    /// Coverage gaps of one account, oldest first (computed on the fly).
+    pub fn coverage_gaps(&self, account_id: &str) -> Result<Vec<CoverageGap>, Error> {
+        Ok(self.account_chain(account_id)?.gaps)
     }
 
     /// Account issues, newest first: one account or all, open only or all.
@@ -283,39 +490,42 @@ impl Kernel {
             .map_err(read_err)
     }
 
-    /// The earliest stored statement of the account that starts after `after_end`.
+    /// The earliest stored statement of the account that starts after
+    /// `after_end`, with its derived opening.
     pub fn next_statement(
         &self,
         account_id: &str,
         after_end: &str,
     ) -> Result<Option<NextStatement>, Error> {
-        self.conn
-            .query_row(
-                "SELECT s.period_start, s.period_end, o.opening_minor, o.opening_source
-                 FROM statements s
-                 LEFT JOIN statement_openings o ON o.statement_id = s.id
-                 WHERE s.financial_account_id = ?1 AND s.period_start > ?2
-                 ORDER BY s.period_start, s.period_end, s.id
-                 LIMIT 1",
-                params![account_id, after_end],
-                |row| {
-                    let source: Option<String> = row.get(3)?;
-                    Ok(NextStatement {
-                        period_start: row.get(0)?,
-                        period_end: row.get(1)?,
-                        opening_minor: row.get(2)?,
-                        opening_computed: source.as_deref() == Some("computed"),
-                    })
-                },
-            )
-            .optional()
-            .map_err(read_err)
+        let chain = self.account_chain(account_id)?;
+        Ok(chain
+            .statements
+            .into_iter()
+            .filter(|row| row.period_start.as_str() > after_end)
+            .min_by(|a, b| {
+                (
+                    a.period_start.as_str(),
+                    a.period_end.as_str(),
+                    a.id.as_str(),
+                )
+                    .cmp(&(
+                        b.period_start.as_str(),
+                        b.period_end.as_str(),
+                        b.id.as_str(),
+                    ))
+            })
+            .map(|row| NextStatement {
+                period_start: row.period_start,
+                period_end: row.period_end,
+                opening_minor: row.opening_minor,
+                opening_source: row.opening_source,
+            }))
     }
 
-    /// Recompute every consecutive pair of the account's statements: open new
-    /// breaks, update open ones whose balances changed, clear the ones that
-    /// tie again (or are no longer consecutive). A statement whose opening
-    /// was never recorded is not checked against its previous one.
+    /// Recompute every pair of the account's statements: open new balance
+    /// mismatches between adjacent statements, update open ones whose
+    /// balances changed, clear the ones that tie again or are no longer an
+    /// adjacent pair. Also returns the coverage gaps and derived opening now.
     pub fn sync_account_issues(&mut self, account_id: &str) -> Result<IssueSync, Error> {
         self.begin_side_write()?;
         let result = self.sync_inner(account_id);
@@ -323,38 +533,16 @@ impl Kernel {
     }
 
     fn sync_inner(&mut self, account_id: &str) -> Result<IssueSync, Error> {
-        let rows = self.chain_rows(account_id)?;
-        let mut candidates = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let Some((opening, _)) = row.opening else {
-                continue;
-            };
-            // Rows are ordered by period end: the prior is the last row
-            // that ends before this one starts.
-            let prior = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, other)| other.period_end < row.period_start)
-                .map(|(position, _)| position)
-                .next_back();
-            let Some(prior) = prior else {
-                continue;
-            };
-            if rows[prior].closing_minor == opening {
-                continue;
-            }
-            let gap = date_gap(&rows[prior].period_end, &row.period_start);
-            candidates.push(Candidate {
-                kind: if gap.is_some() {
-                    "missing_statement"
-                } else {
-                    "balance_mismatch"
-                },
-                prior,
-                statement: index,
-                gap,
-            });
-        }
+        let chain = self.account_chain(account_id)?;
+        let rows = &chain.statements;
+        let candidates: Vec<(usize, usize)> = pairs(rows)
+            .into_iter()
+            .filter(|(prior, index)| {
+                let (earlier, later) = (&rows[*prior], &rows[*index]);
+                is_adjacent(&earlier.period_end, &later.period_start)
+                    && earlier.closing_minor != later.opening_minor
+            })
+            .collect();
         let existing = self.account_issues(Some(account_id), false)?;
         let mut open: HashMap<(String, String), AccountIssue> = HashMap::new();
         let mut resolved: Vec<AccountIssue> = Vec::new();
@@ -372,38 +560,27 @@ impl Kernel {
         }
         let now = self.clock.now_utc();
         let mut sync = IssueSync::default();
-        for candidate in &candidates {
-            let prior = &rows[candidate.prior];
-            let row = &rows[candidate.statement];
-            let (opening, computed) = row.opening.unwrap_or((0, false));
+        for (prior_index, index) in &candidates {
+            let prior = &rows[*prior_index];
+            let row = &rows[*index];
             let key = (prior.id.clone(), row.id.clone());
-            let (gap_start, gap_end) = match &candidate.gap {
-                Some((first, last)) => (Some(first.clone()), Some(last.clone())),
-                None => (None, None),
-            };
             if let Some(current) = open.remove(&key) {
-                let same = current.kind == candidate.kind
-                    && current.gap == candidate.gap
-                    && current.prior_closing_minor == prior.closing_minor
-                    && current.opening_minor == opening
-                    && current.opening_computed == computed;
+                let same = current.prior_closing_minor == prior.closing_minor
+                    && current.opening_minor == row.opening_minor
+                    && current.opening_source == row.opening_source;
                 if !same {
                     self.conn
                         .execute(
-                            "UPDATE account_issues SET kind = ?2, prior_period_end = ?3,
-                                period_start = ?4, gap_start = ?5, gap_end = ?6,
-                                prior_closing_minor = ?7, opening_minor = ?8, opening_source = ?9
+                            "UPDATE account_issues SET prior_period_end = ?2, period_start = ?3,
+                                prior_closing_minor = ?4, opening_minor = ?5, opening_source = ?6
                              WHERE id = ?1",
                             params![
                                 current.id,
-                                candidate.kind,
                                 prior.period_end,
                                 row.period_start,
-                                gap_start,
-                                gap_end,
                                 prior.closing_minor,
-                                opening,
-                                source(computed)
+                                row.opening_minor,
+                                row.opening_source
                             ],
                         )
                         .map_err(write_err)?;
@@ -414,7 +591,7 @@ impl Kernel {
                 issue.prior_statement_id == prior.id
                     && issue.statement_id == row.id
                     && issue.prior_closing_minor == prior.closing_minor
-                    && issue.opening_minor == opening
+                    && issue.opening_minor == row.opening_minor
             });
             if accepted {
                 continue;
@@ -424,23 +601,19 @@ impl Kernel {
                 .execute(
                     "INSERT INTO account_issues(
                         id, financial_account_id, kind, prior_statement_id, statement_id,
-                        prior_period_end, period_start, gap_start, gap_end,
-                        prior_closing_minor, opening_minor, opening_source, currency,
-                        status, detected_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'open', ?14)",
+                        prior_period_end, period_start, prior_closing_minor, opening_minor,
+                        opening_source, currency, status, detected_at
+                     ) VALUES (?1, ?2, 'balance_mismatch', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open', ?11)",
                     params![
                         id,
                         account_id,
-                        candidate.kind,
                         prior.id,
                         row.id,
                         prior.period_end,
                         row.period_start,
-                        gap_start,
-                        gap_end,
                         prior.closing_minor,
-                        opening,
-                        source(computed),
+                        row.opening_minor,
+                        row.opening_source,
                         row.currency,
                         now
                     ],
@@ -464,6 +637,8 @@ impl Kernel {
         sync.cleared
             .sort_by(|a, b| a.period_start.cmp(&b.period_start));
         sync.open = self.account_issues(Some(account_id), true)?;
+        sync.gaps = chain.gaps;
+        sync.opening = chain.opening;
         Ok(sync)
     }
 
@@ -525,5 +700,19 @@ mod tests {
         for date in ["1970-01-01", "2000-03-01", "2026-12-31"] {
             assert_eq!(from_day_number(day_number(date).unwrap()), date);
         }
+    }
+
+    #[test]
+    fn adjacency_boundary_is_seven_days() {
+        assert_eq!(days_apart("2026-09-30", "2026-10-01"), Some(1));
+        assert!(is_adjacent("2026-09-30", "2026-10-01"));
+        // Exactly 7 days: adjacent, checked for a mismatch.
+        assert_eq!(days_apart("2026-09-30", "2026-10-07"), Some(7));
+        assert!(is_adjacent("2026-09-30", "2026-10-07"));
+        // 8 days: a coverage gap.
+        assert_eq!(days_apart("2026-09-30", "2026-10-08"), Some(8));
+        assert!(!is_adjacent("2026-09-30", "2026-10-08"));
+        assert!(!is_adjacent("2026-12-28", "2027-01-05"));
+        assert!(is_adjacent("bad", "2026-10-08"));
     }
 }

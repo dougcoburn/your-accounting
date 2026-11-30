@@ -1,6 +1,6 @@
-# ADR 0014: Statement chain breaks are account issues in a mutable side table; unmapped extractor headings are warnings
+# ADR 0014: Statement chain: derived openings, balance mismatches as account issues, coverage gaps as information; unmapped extractor headings are warnings
 
-Status: Proposed (2026-11-29, pending owner review)
+Status: Proposed (2026-11-29, pending owner review; amended 2026-11-29 with the owner's corrections: derived openings, the 7-day adjacency rule and coverage gaps)
 
 ## Context
 Until now a statement whose opening balance did not equal the closing balance
@@ -16,29 +16,77 @@ not be imported either.
 ## Decision
 
 ### 1. Chain breaks never block
-A section imports whatever its chain looks like. A break is recorded as an
-**account issue** on the financial account:
+A section imports whatever its chain looks like. The chain never refuses a
+statement; it is reviewed after the import (sections 3 to 5).
 
-- `missing_statement`: the earlier statement ends before the day before the
-  later one starts (a gap), and the balances differ. The gap period is
-  stored.
-- `balance_mismatch`: the periods are back to back and the balances differ.
-- A gap whose balances tie, and overlapping periods, are not issues (as
-  before).
+### 2. Openings are derived, never stored
+An account's opening balance is not a fixed fact. It is the opening of the
+**earliest imported statement**, and it moves back by itself when an older
+statement is imported. Every statement's opening is derived the same way:
 
-The rule is unchanged: a statement's predecessor is the account's latest
-stored statement with `period_end` before its `period_start`.
+    opening = current closing − net movement of that statement
 
-### 2. Every import rechecks the account's whole chain
-Statements may be imported in any order. After each section commits, the
-account's issues are recomputed from all its stored statements in period
-order, so both neighbours of the new statement (previous and next) are
-checked. To check the next neighbour the statement's opening is needed, so
-it is stored too (`statement_openings`, printed or computed from the closing
-and the transactions).
+- The closing is the statement's current `balance_assertions` row (an
+  approved correction that supersedes it changes the derived opening too).
+- The net movement (closing minus opening, in the closing's stored sign) is
+  what the statement file showed. The import caches it in
+  `statement_movements`, with `opening_source` `printed` (the file printed
+  an opening; the roll-forward check already proved it equals closing minus
+  activity) or `computed` (no opening printed). Re-importing the file
+  rewrites the row. It is a cache of the file, never a balance.
+- A statement without a cached movement (imported before this migration)
+  gets `opening_source = derived`: the net of the account's stored
+  statement transactions dated inside its period (posted date, else
+  occurred date; statement-feed observations only, current amounts, voided
+  rows excluded; inflow raises a held balance and lowers an owed one). So
+  statements imported earlier take part in the chain without being
+  re-imported. A file that lists a transaction dated outside its own period
+  derives differently from what it printed; re-importing that file caches
+  its exact movement.
 
-### 3. Two mutable side tables, not kernel ledger rows (migration 3)
-`statement_openings` and `account_issues` are added by
+Choice: the pre-release build stored each statement's opening
+(`statement_openings`). That table is replaced by `statement_movements`
+because a stored opening goes stale when the closing is corrected, and it
+was treated as the account's opening truth. Caching the movement keeps the
+file's exact activity (including a transaction the kernel already had from
+another statement, which is not re-recorded) while the opening itself is
+always computed from the closing.
+
+### 3. Adjacent statements are validated; a balance mismatch is an account issue
+A statement's predecessor is the account's latest stored statement with
+`period_end` before its `period_start` (unchanged). The pair is **adjacent**
+when the later `period_start` is at most **7 days** after the earlier
+`period_end` (`period_start − period_end ≤ 7`; back to back is 1). Only an
+adjacent pair is checked: if the later derived opening is not the earlier
+closing it is a `balance_mismatch` **account issue**, which stays open until
+a recheck ties it or the owner resolves it. Exactly 7 days is adjacent; 8 is
+a coverage gap.
+
+### 4. A longer gap is a coverage gap: information, not an issue
+Statements further apart than 7 days are not a validation failure. The pair
+is a **coverage gap**: the uncovered dates (`period_end + 1` to
+`period_start − 1`) and the net movement still to account for there (later
+derived opening minus earlier closing, which can be zero). It needs no
+Resolve and disappears once statements fill it, in any order; a statement
+inside the gap splits it into the remaining parts. The pre-release
+`missing_statement` issue kind is gone: a gap is never an issue, and a
+mismatch between adjacent statements is always `balance_mismatch`.
+
+Choice: gaps are **computed on the fly**, never stored. They are a pure
+function of the stored statements (one query per account plus the cached
+movements), so there is nothing to keep in sync, no lifecycle, and nothing
+for the owner to resolve. Import results report the gaps a section filled by
+comparing the account's gaps before and after it.
+
+### 5. Every import rechecks the account's whole chain
+Statements may be imported in any order. After each section commits, its
+movement is cached and the account's issues are recomputed from all its
+stored statements in period order, so both neighbours of the new statement
+(previous and next) are checked, and the gaps and the derived opening are
+recomputed.
+
+### 6. Two mutable side tables, not kernel ledger rows (migration 3)
+`statement_movements` and `account_issues` are added by
 `docs/schema-v2-migration-3.sql`, recorded in `schema_migrations` like
 migration 2. They are **side tables**: no `commit_id`, no revision bump, not
 part of the event log, and they reference `statements` and
@@ -46,30 +94,37 @@ part of the event log, and they reference `statements` and
 after the import commits (the same freeze check applies). If that write fails
 the import stays committed and the next import of the account re-syncs.
 
-- `statement_openings` is a cache of what the file printed: re-importing a
-  statement rewrites its row.
-- `account_issues` holds `kind`, both statements and their periods, the gap,
-  both balances, the opening source, currency, `status`, `detected_at`,
-  `closed_at` and `resolution_note`.
+- `statement_movements` is a cache of the file (section 2).
+- `account_issues` holds balance mismatches only (`kind = balance_mismatch`,
+  enforced, with a CHECK that the pair is at most 7 days apart): both
+  statements and their periods, both balances, the opening source,
+  currency, `status`, `detected_at`, `closed_at` and `resolution_note`.
 
 Triggers keep the issue history honest without making it append-only:
 issues are never deleted; a closed issue (`cleared` or `resolved`) never
 reopens or changes; the account, the statement pair and the detection time
 are fixed; and a partial unique index allows one open issue per statement
-pair. An open issue
-whose amounts change (a corrected statement) is updated in place.
+pair. An open issue whose amounts change (a corrected statement) is updated
+in place.
 
-### 4. Cleared vs resolved: nothing is deleted
-- **Cleared** (automatic): a recheck no longer finds that break (the missing
-  statement arrived and the balances tie, or a corrected statement now ties).
-  The row is kept with `status = cleared` and `closed_at`. Deleting it would
-  lose the record that the chain was once broken and when it was fixed.
+A database a pre-release build of this branch upgraded (user_version 3 with
+`statement_openings`) is repaired on open: both pre-release side tables are
+dropped and the released ones created, then the next import re-syncs.
+Only derived review state is lost, plus any resolution notes typed with that
+build. Migration 3 was never on `main`.
+
+### 7. Cleared vs resolved: nothing is deleted
+- **Cleared** (automatic): a recheck no longer finds that mismatch (a
+  corrected statement now ties, or another statement now sits between the
+  two so they are no longer a pair). The row is kept with `status = cleared`
+  and `closed_at`. Deleting it would lose the record that the chain was once
+  broken and when it was fixed.
 - **Resolved** (owner): `resolve_account_issue` (MCP) or the Resolve button on
   `ya serve`'s Accounts page, with a required note of 1 to 500 characters. A
-  resolved break is not reopened while the same two statements show the same
-  balances; if the balances change, a new open issue is recorded.
+  resolved mismatch is not reopened while the same two statements show the
+  same balances; if the balances change, a new open issue is recorded.
 
-### 5. Unmapped headings are warnings
+### 8. Unmapped headings are warnings
 When the extractor reports an unmapped heading, ya re-runs it from a private
 work directory (`<data>/tmp/extract-*`, removed after the run) whose
 `local/accounts.toml` is a copy of the owner's map plus a placeholder key for
@@ -89,12 +144,20 @@ The owner chooses per heading:
   reported again; `ignore: false` removes the row.
 
 ## Consequences
-- Imports no longer fail with `column=chain`; scan and dry run show the
-  breaks an import would record, and scan, import, `list_accounts` and
-  `ya serve` show open issues.
-- Statements imported before migration 3 have no stored opening, so a break
-  after them is only found once they are re-imported (re-importing is a
-  no-op for the ledger and fills the opening).
+- Imports no longer fail with `column=chain`. Scan and dry run show, per
+  section, the balance mismatch or coverage gap it would leave on either side
+  (`chain`, with `reason`, `needs_resolve` and `records_issue`) and the
+  account's gaps it would fill (`fills_coverage_gaps`). Import results show
+  issues opened, cleared and open, `coverage_gaps`, `gaps_filled` and
+  `account_opening`. `list_accounts` and `ya serve`'s Accounts page show open
+  issues, coverage gaps (on the page a separate, informational section with
+  no Resolve) and the derived opening balance. MCP tool output gives the
+  opening's date and source only, not its amount: amounts go to the agent
+  only where the owner has to act (a mismatch) or asked for them (a gap's
+  movement to fill).
+- Statements imported before migration 3 are part of the chain at once,
+  through openings derived from their stored transactions; re-importing
+  one replaces that with the file's own movement.
 - Each unmapped heading costs one more extractor run on that PDF.
 - `relocate` moves both side tables with the account (it follows foreign
   keys generically).

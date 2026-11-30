@@ -429,23 +429,26 @@ if [[ "$(sqlite3 "$M1" "PRAGMA user_version; SELECT count(*) FROM pragma_foreign
   echo "PASS  migrations 2 and 3 keep migration-1 rows unchanged (user_version 3, no FK errors)"; pass=$((pass+1))
 else echo "FAIL  migration 2 changed rows or version"; fail=$((fail+1)); fi
 
-# --- Migration 3 (ADR 0014): statement openings and account issues, mutable side tables
-ok "migration 3 setup: a checking account with two statements (synthetic)" "
+# --- Migration 3 (ADR 0014): statement movements and account issues, mutable side tables
+ok "migration 3 setup: a checking account with three statements (synthetic)" "
 BEGIN;
 INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FCH3','Checking','checking','USD','transparent','$T');
 INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S301','${P}FCH3','2026-08-01','2026-08-31','${P}C301','$T');
-INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S302','${P}FCH3','2026-10-01','2026-10-31','${P}C301','$T');
+INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S302','${P}FCH3','2026-09-07','2026-10-06','${P}C301','$T');
+INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S303','${P}FCH3','2026-10-15','2026-11-14','${P}C301','$T');
 INSERT INTO commits(id,expected_revision,seq,kind,actor,recorded_at) VALUES('${P}C301',(SELECT coalesce(max(seq),0) FROM commits),(SELECT coalesce(max(seq),0) FROM commits)+1,'import','smoke','$T');
 COMMIT;"
-ok "migration 3: an opening is recorded and rewritten in place" "
-INSERT INTO statement_openings(statement_id,opening_minor,opening_source,recorded_at) VALUES('${P}S302',500,'printed','$T');
-UPDATE statement_openings SET opening_minor = 600 WHERE statement_id = '${P}S302';"
-rejects "migration 3: an opening needs a stored statement" "FOREIGN KEY constraint failed" "INSERT INTO statement_openings(statement_id,opening_minor,opening_source,recorded_at) VALUES('${P}S3ZZ',1,'printed','$T');"
-ok "migration 3: an open missing_statement issue with its gap" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,gap_start,gap_end,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K301','${P}FCH3','missing_statement','${P}S301','${P}S302','2026-08-31','2026-10-01','2026-09-01','2026-09-30',400,600,'printed','USD','open','$T');"
-rejects "migration 3: one open issue per statement pair" "UNIQUE constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,gap_start,gap_end,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K302','${P}FCH3','missing_statement','${P}S301','${P}S302','2026-08-31','2026-10-01','2026-09-01','2026-09-30',400,600,'printed','USD','open','$T');"
-rejects "migration 3: a missing_statement issue needs its gap" "CHECK constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K303','${P}FCH3','missing_statement','${P}S301','${P}S302','2026-08-31','2026-10-01',400,600,'printed','USD','cleared','$T');"
+ok "migration 3: a statement movement is cached and rewritten in place" "
+INSERT INTO statement_movements(statement_id,movement_minor,opening_source,recorded_at) VALUES('${P}S302',500,'printed','$T');
+UPDATE statement_movements SET movement_minor = 600 WHERE statement_id = '${P}S302';"
+rejects "migration 3: a movement needs a stored statement" "FOREIGN KEY constraint failed" "INSERT INTO statement_movements(statement_id,movement_minor,opening_source,recorded_at) VALUES('${P}S3ZZ',1,'printed','$T');"
+rejects "migration 3: a cached movement is printed or computed, never derived" "CHECK constraint failed" "INSERT INTO statement_movements(statement_id,movement_minor,opening_source,recorded_at) VALUES('${P}S301',1,'derived','$T');"
+ok "migration 3: an open balance_mismatch issue between statements exactly 7 days apart" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K301','${P}FCH3','balance_mismatch','${P}S301','${P}S302','2026-08-31','2026-09-07',400,600,'derived','USD','open','$T');"
+rejects "migration 3: statements 8 days apart are a coverage gap, never an issue" "CHECK constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K304','${P}FCH3','balance_mismatch','${P}S302','${P}S303','2026-10-06','2026-10-14',400,600,'printed','USD','open','$T');"
+rejects "migration 3: the pre-release missing_statement kind is gone" "CHECK constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K305','${P}FCH3','missing_statement','${P}S301','${P}S302','2026-08-31','2026-09-07',400,600,'printed','USD','open','$T');"
+rejects "migration 3: one open issue per statement pair" "UNIQUE constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K302','${P}FCH3','balance_mismatch','${P}S301','${P}S302','2026-08-31','2026-09-07',400,600,'printed','USD','open','$T');"
 rejects "migration 3: resolved needs a note" "CHECK constraint failed" "UPDATE account_issues SET status='resolved', closed_at='$T' WHERE id='${P}K301';"
-ok "migration 3: the owner resolves an open issue with a note" "UPDATE account_issues SET status='resolved', closed_at='$T', resolution_note='no statement that month' WHERE id='${P}K301';"
+ok "migration 3: the owner resolves an open issue with a note" "UPDATE account_issues SET status='resolved', closed_at='$T', resolution_note='corrected statement' WHERE id='${P}K301';"
 rejects "migration 3: a resolved issue is never reopened" "never reopened or changed" "UPDATE account_issues SET status='open', closed_at=NULL, resolution_note=NULL WHERE id='${P}K301';"
 rejects "migration 3: issues are never deleted" "never deleted" "DELETE FROM account_issues WHERE id='${P}K301';"
 

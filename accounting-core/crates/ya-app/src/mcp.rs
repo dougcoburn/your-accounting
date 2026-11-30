@@ -33,10 +33,11 @@ use crate::registry::RegisteredEntity;
 use crate::relocate::move_account;
 use crate::routing::{RoutedFile, SectionStatus};
 use crate::scan_detail::{
-    account_owed, chain_json, heading_json, issue_json, statement_owed, sync_json,
-    unsupported_format_json, unsupported_json,
+    account_owed, chain_json, coverage_gap_json, heading_json, issue_json, opening_json,
+    statement_owed, sync_into, unsupported_format_json, unsupported_json,
 };
 use crate::service::Books;
+use statement_adapter::ChainKind;
 
 /// Newest first. A client asking for one of these gets it back; otherwise
 /// the server answers with the newest.
@@ -634,6 +635,15 @@ fn account_json(
             .iter()
             .map(|issue| issue_json(issue, account_owed(&account.kind)))
             .collect::<Vec<_>>(),
+        "coverage_gaps": listing
+            .coverage_gaps
+            .iter()
+            .map(|gap| coverage_gap_json(gap, account_owed(&account.kind)))
+            .collect::<Vec<_>>(),
+        "opening_balance": listing
+            .opening
+            .as_ref()
+            .map(opening_json),
     })
 }
 
@@ -703,7 +713,20 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
                                     .iter()
                                     .map(|detail| chain_json(detail, statement_owed(&section.kind)))
                                     .collect::<Vec<_>>());
-                                bump("chain_breaks");
+                            }
+                            if preview
+                                .chain
+                                .iter()
+                                .any(|detail| detail.kind == ChainKind::BalanceMismatch)
+                            {
+                                bump("balance_mismatches");
+                            }
+                            if preview
+                                .chain
+                                .iter()
+                                .any(|detail| detail.kind == ChainKind::CoverageGap)
+                            {
+                                bump("coverage_gaps");
                             }
                             if matches!(scanned.state, ImportState::AlreadyImported(_)) {
                                 "already_imported"
@@ -723,6 +746,13 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
                     .open_issues
                     .iter()
                     .map(|issue| issue_json(issue, statement_owed(&section.kind)))
+                    .collect::<Vec<_>>());
+            }
+            if !scanned.fills_gaps.is_empty() {
+                value["fills_coverage_gaps"] = json!(scanned
+                    .fills_gaps
+                    .iter()
+                    .map(|gap| coverage_gap_json(gap, statement_owed(&section.kind)))
                     .collect::<Vec<_>>());
             }
             value["status"] = json!(status);
@@ -848,12 +878,18 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
                     }
                 };
                 if let Some(sync) = &section.issues {
-                    value["issues"] = sync_json(sync, statement_owed(&section.kind));
+                    sync_into(&mut value, sync, statement_owed(&section.kind));
                     if !sync.opened.is_empty() {
                         bump("issues_opened");
                     }
                     if !sync.cleared.is_empty() {
                         bump("issues_cleared");
+                    }
+                    if !sync.gaps_filled.is_empty() {
+                        bump("gaps_filled");
+                    }
+                    if !sync.gaps.is_empty() {
+                        bump("coverage_gaps");
                     }
                 }
                 value["status"] = json!(status);
@@ -939,7 +975,7 @@ pub fn tools() -> Value {
         {
             "name": "list_accounts",
             "title": "List accounts",
-            "description": "List financial accounts with kind, tracking mode, institution, last 4, ledger accounts, statement mappings and open account issues (statement chain breaks, with issue_id). Optionally one entity.",
+            "description": "List financial accounts with kind, tracking mode, institution, last 4, ledger accounts, statement mappings, open account issues (balance mismatches between adjacent statements, with issue_id), coverage_gaps (information: uncovered dates more than 7 days long and the net movement there; never resolved) and opening_balance (as_of and opening_source of the opening derived from the earliest imported statement; it moves back when an older one is imported; no amount). Optionally one entity.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "entity": { "type": "string", "description": "Entity slug." } },
@@ -950,7 +986,7 @@ pub fn tools() -> Value {
         {
             "name": "scan_statements",
             "title": "Scan statements",
-            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. A chain break does not block: a ready section may carry `chain` (breaks importing would record as account issues: earlier and later statement balances, difference, missing_period, side before/after, reason missing_statement or balance_mismatch, explanation, next_step), and a mapped section lists the account's `open_issues`. A file's `warnings` list unmapped extractor headings (heading_ref, transactions, zero_activity) that are not imported while the file's other sections are; offer map_heading or ignore_heading. An unsupported file error carries reason, explanation and next_step.",
+            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. The statement chain never blocks: a ready section may carry `chain`, what importing would leave on side before/after: reason balance_mismatch (adjacent statements, at most 7 days apart, whose balances differ; recorded as an account issue, needs_resolve true, with both balances and the difference) or coverage_gap (more than 7 days apart; information only, needs_resolve false, with the gap dates and net movement). Each has explanation and next_step. A mapped section lists the account's `open_issues` and the `fills_coverage_gaps` importing it would fill. A file's `warnings` list unmapped extractor headings (heading_ref, transactions, zero_activity) that are not imported while the file's other sections are; offer map_heading or ignore_heading. An unsupported file error carries reason, explanation and next_step.",
             "inputSchema": { "type": "object", "properties": scan_props, "additionalProperties": false },
             "annotations": read_only,
         },
@@ -993,7 +1029,7 @@ pub fn tools() -> Value {
         {
             "name": "import_statements",
             "title": "Import statements",
-            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. Statements may be imported in any order: a chain break imports anyway and is recorded as an open account issue; each imported section reports `issues` (opened, cleared, open). A gap clears by itself when the missing statement is imported and the balances tie; a mismatch stays open until resolve_account_issue. Unmapped headings come back as file `warnings`.",
+            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. Statements may be imported in any order; the chain never blocks. Adjacent statements (the later starts within 7 days of the earlier end) whose balances differ are a balance_mismatch account issue that stays open until resolve_account_issue; statements further apart leave a coverage_gap, which is information only and disappears when statements fill it. Each imported section reports `issues` (opened, cleared, open), `coverage_gaps`, `gaps_filled` and `account_opening` (as_of, opening_source). Unmapped headings come back as file `warnings`.",
             "inputSchema": { "type": "object", "properties": import_props, "additionalProperties": false },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
@@ -1016,7 +1052,7 @@ pub fn tools() -> Value {
         {
             "name": "resolve_account_issue",
             "title": "Resolve account issue",
-            "description": "Mark an open account issue (a statement chain break from list_accounts, scan or import) resolved with the owner's note, for example \"the bank issued no statement that month\" or \"corrected statement, difference explained\". Only with the owner's words; never on your own. It stays in the history; the same break with the same balances is not reopened. Gaps clear by themselves when the missing statement is imported, so resolve those only when no statement exists.",
+            "description": "Mark an open account issue (a balance mismatch between adjacent statements, from list_accounts, scan or import) resolved with the owner's note, for example \"corrected statement, difference explained\". Only with the owner's words; never on your own. It stays in the history; the same mismatch with the same balances is not reopened. Coverage gaps are not issues and are never resolved.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

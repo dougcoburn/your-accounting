@@ -3,9 +3,11 @@
 //! PDF the extractor refused. Used by `ya mcp` (tool output to the owner's
 //! own agent, so amounts are included); never logged.
 
-use accounting_kernel::v2::{AccountIssue, IssueSync};
+use accounting_kernel::v2::{
+    days_apart, AccountIssue, CoverageGap, DerivedOpening, IssueSync, ADJACENT_DAYS,
+};
 use serde_json::{json, Value};
-use statement_adapter::{ChainDetail, ChainSide, UnmappedHeading, UnsupportedDetail};
+use statement_adapter::{ChainDetail, ChainKind, ChainSide, UnmappedHeading, UnsupportedDetail};
 
 /// `-1234.5` style decimal for minor units (2 places).
 pub fn money(minor: i64) -> String {
@@ -14,17 +16,25 @@ pub fn money(minor: i64) -> String {
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
 }
 
-/// The shared fields of a chain break (a would-be issue or a stored one).
-struct Break<'a> {
+/// The shared fields of an adjacent pair whose balances differ (a would-be
+/// issue or a stored one).
+struct Mismatch<'a> {
     prior_period_end: &'a str,
     prior_closing_minor: i64,
     period_start: &'a str,
     opening_minor: i64,
-    opening_computed: bool,
-    gap: Option<&'a (String, String)>,
+    opening_source: &'a str,
 }
 
-fn break_json(item: &Break<'_>, owed: bool) -> Value {
+fn opening_note(source: &str) -> Option<&'static str> {
+    match source {
+        "computed" => Some(" The later statement prints no opening balance, so it was computed from its closing balance and transactions; a mismatch can also mean the extractor missed transactions."),
+        "derived" => Some(" The later statement's opening is derived from its closing balance and the transactions stored for it (it was imported before ya cached each file's movement); re-importing that statement file refreshes it."),
+        _ => None,
+    }
+}
+
+fn mismatch_json(item: &Mismatch<'_>, owed: bool) -> Value {
     let difference = item.opening_minor - item.prior_closing_minor;
     let earlier = format!(
         "{} on {}",
@@ -32,37 +42,31 @@ fn break_json(item: &Break<'_>, owed: bool) -> Value {
         item.prior_period_end
     );
     let later = format!("{} on {}", money(item.opening_minor), item.period_start);
-    let (reason, mut explanation, next_step) = match item.gap {
-        Some((first, last)) => (
-            "missing_statement",
-            format!(
-                "The statement starting {} opens at {later}, not at the closing of the earlier statement on file ({earlier}), and no imported statement covers {first} to {last}. Most likely the statement for that period has not been imported yet.",
-                item.period_start
-            ),
-            format!(
-                "Ask the owner for this account's statement(s) covering {first} to {last} and import them, in any order; once the balances tie the issue clears by itself. If the bank issued no statement for those dates, resolve_account_issue with the owner's note."
-            ),
-        ),
-        None => (
-            "balance_mismatch",
-            format!(
-                "The statements are back to back, but the later one opens at {later}, not at the earlier one's closing ({earlier}); they differ by {}.",
-                money(difference)
-            ),
-            format!(
-                "Show the owner both balances and ask them to check the statement ending {} against the one starting {} (a corrected statement, a bank adjustment, or another account with the same last 4). The issue stays open until the owner explains it; then resolve_account_issue with their note. Never change balances to force a match.",
-                item.prior_period_end, item.period_start
-            ),
-        ),
+    let days = days_apart(item.prior_period_end, item.period_start).unwrap_or(1);
+    let placement = if days <= 1 {
+        "The statements are back to back".to_string()
+    } else {
+        format!(
+            "The later statement starts {days} days after the earlier one ends (within {ADJACENT_DAYS} days, so they are checked as adjacent)"
+        )
     };
-    if item.opening_computed {
-        explanation.push_str(" The later statement prints no opening balance, so it was computed from its closing balance and transactions; a mismatch can also mean the extractor missed transactions.");
+    let mut explanation = format!(
+        "{placement}, but the later one opens at {later}, not at the earlier one's closing ({earlier}); they differ by {}.",
+        money(difference)
+    );
+    if let Some(note) = opening_note(item.opening_source) {
+        explanation.push_str(note);
     }
     json!({
-        "reason": reason,
+        "reason": "balance_mismatch",
         "explanation": explanation,
-        "next_step": next_step,
+        "next_step": format!(
+            "Show the owner both balances and ask them to check the statement ending {} against the one starting {} (a corrected statement, a bank adjustment, or another account with the same last 4). The issue stays open until the owner explains it; then resolve_account_issue with their note. Never change balances to force a match.",
+            item.prior_period_end, item.period_start
+        ),
+        "needs_resolve": true,
         "balance_sign": if owed { "owed" } else { "held" },
+        "days_apart": days,
         "earlier_statement": {
             "period_end": item.prior_period_end,
             "closing_minor": item.prior_closing_minor,
@@ -72,11 +76,65 @@ fn break_json(item: &Break<'_>, owed: bool) -> Value {
             "period_start": item.period_start,
             "opening_minor": item.opening_minor,
             "opening": money(item.opening_minor),
-            "opening_source": if item.opening_computed { "computed" } else { "printed" },
+            "opening_source": item.opening_source,
         },
         "difference_minor": difference,
         "difference": money(difference),
-        "missing_period": item.gap.map(|(start, end)| json!({ "start": start, "end": end })),
+    })
+}
+
+/// The shared fields of a coverage gap (a would-be one or a current one).
+struct Gap<'a> {
+    prior_period_end: &'a str,
+    prior_closing_minor: i64,
+    period_start: &'a str,
+    opening_minor: i64,
+    opening_source: &'a str,
+    gap: Option<&'a (String, String)>,
+}
+
+fn gap_json(item: &Gap<'_>, owed: bool) -> Value {
+    let movement = item.opening_minor - item.prior_closing_minor;
+    let days = days_apart(item.prior_period_end, item.period_start).unwrap_or(0);
+    let (first, last) = item
+        .gap
+        .map_or((item.prior_period_end, item.period_start), |(a, b)| {
+            (a.as_str(), b.as_str())
+        });
+    let mut explanation = format!(
+        "No imported statement covers {first} to {last}: the next statement starts {days} days after the earlier one ends (more than {ADJACENT_DAYS}). Across those dates the balance moved by {} (from the closing {} on {} to the opening {} on {}); that is the net activity still to account for. This is information, not a problem: nothing needs resolving, and it disappears once statements covering those dates are imported, in any order.",
+        money(movement),
+        money(item.prior_closing_minor),
+        item.prior_period_end,
+        money(item.opening_minor),
+        item.period_start
+    );
+    if item.opening_source == "derived" {
+        explanation.push_str(" The later opening is derived from its closing balance and the transactions stored for it.");
+    }
+    json!({
+        "reason": "coverage_gap",
+        "explanation": explanation,
+        "next_step": format!(
+            "Optional: if the owner wants complete history for this account, ask for its statement(s) covering {first} to {last} and import them. Otherwise leave it; do not resolve it."
+        ),
+        "needs_resolve": false,
+        "balance_sign": if owed { "owed" } else { "held" },
+        "days_apart": days,
+        "gap": { "start": first, "end": last },
+        "earlier_statement": {
+            "period_end": item.prior_period_end,
+            "closing_minor": item.prior_closing_minor,
+            "closing": money(item.prior_closing_minor),
+        },
+        "later_statement": {
+            "period_start": item.period_start,
+            "opening_minor": item.opening_minor,
+            "opening": money(item.opening_minor),
+            "opening_source": item.opening_source,
+        },
+        "movement_minor": movement,
+        "movement": money(movement),
     })
 }
 
@@ -90,40 +148,52 @@ pub fn account_owed(account_kind: &str) -> bool {
     matches!(account_kind, "credit_card" | "loan" | "other_liability")
 }
 
-/// A break importing would record (scan and dry run). `side` says whether
-/// it is before this statement or after it (a later statement already on
-/// file). It does not block the import.
+/// A pair importing would leave (scan and dry run): a balance mismatch (an
+/// account issue to resolve) or a coverage gap (information). `side` says
+/// whether it is before this statement or after it (a later statement
+/// already on file). Neither blocks the import.
 pub fn chain_json(detail: &ChainDetail, owed: bool) -> Value {
-    let mut value = break_json(
-        &Break {
-            prior_period_end: &detail.prior_period_end,
-            prior_closing_minor: detail.prior_closing_minor,
-            period_start: &detail.period_start,
-            opening_minor: detail.opening_minor,
-            opening_computed: detail.opening_computed,
-            gap: detail.gap.as_ref(),
-        },
-        owed,
-    );
+    let mut value = match detail.kind {
+        ChainKind::BalanceMismatch => mismatch_json(
+            &Mismatch {
+                prior_period_end: &detail.prior_period_end,
+                prior_closing_minor: detail.prior_closing_minor,
+                period_start: &detail.period_start,
+                opening_minor: detail.opening_minor,
+                opening_source: &detail.opening_source,
+            },
+            owed,
+        ),
+        ChainKind::CoverageGap => gap_json(
+            &Gap {
+                prior_period_end: &detail.prior_period_end,
+                prior_closing_minor: detail.prior_closing_minor,
+                period_start: &detail.period_start,
+                opening_minor: detail.opening_minor,
+                opening_source: &detail.opening_source,
+                gap: detail.gap.as_ref(),
+            },
+            owed,
+        ),
+    };
     value["side"] = json!(match detail.side {
         ChainSide::Before => "before",
         ChainSide::After => "after",
     });
     value["blocks_import"] = json!(false);
-    value["records_issue"] = json!(true);
+    value["records_issue"] = json!(detail.kind == ChainKind::BalanceMismatch);
     value
 }
 
-/// A stored account issue (ADR 0014).
+/// A stored account issue: a balance mismatch between adjacent statements.
 pub fn issue_json(issue: &AccountIssue, owed: bool) -> Value {
-    let mut value = break_json(
-        &Break {
+    let mut value = mismatch_json(
+        &Mismatch {
             prior_period_end: &issue.prior_period_end,
             prior_closing_minor: issue.prior_closing_minor,
             period_start: &issue.period_start,
             opening_minor: issue.opening_minor,
-            opening_computed: issue.opening_computed,
-            gap: issue.gap.as_ref(),
+            opening_source: &issue.opening_source,
         },
         owed,
     );
@@ -138,21 +208,61 @@ pub fn issue_json(issue: &AccountIssue, owed: bool) -> Value {
         value["resolution_note"] = json!(note);
     }
     if issue.status != "open" {
-        value.as_object_mut().map(|map| map.remove("next_step"));
+        if let Some(map) = value.as_object_mut() {
+            map.remove("next_step");
+            map.insert("needs_resolve".to_string(), json!(false));
+        }
     }
     value
 }
 
-/// One account issue sync after an import: what opened, cleared, and is open.
-pub fn sync_json(sync: &IssueSync, owed: bool) -> Value {
+/// A current coverage gap of an account (computed on the fly, never stored).
+pub fn coverage_gap_json(gap: &CoverageGap, owed: bool) -> Value {
+    let range = (gap.gap_start.clone(), gap.gap_end.clone());
+    gap_json(
+        &Gap {
+            prior_period_end: &gap.prior_period_end,
+            prior_closing_minor: gap.prior_closing_minor,
+            period_start: &gap.period_start,
+            opening_minor: gap.opening_minor,
+            opening_source: &gap.opening_source,
+            gap: Some(&range),
+        },
+        owed,
+    )
+}
+
+/// Where the account's opening balance comes from: its earliest statement.
+/// Dates and source only; the amount is shown on `ya serve`'s Accounts page,
+/// not in tool output (it is not something the owner has to act on).
+pub fn opening_json(opening: &DerivedOpening) -> Value {
+    json!({
+        "as_of": opening.period_start,
+        "opening_source": opening.opening_source,
+        "explanation": "Derived from the earliest imported statement (its closing minus its activity), never stored: it moves back by itself when an older statement is imported.",
+    })
+}
+
+/// One account sync after an import, into an import result: `issues`
+/// (balance mismatches opened, cleared and open), `coverage_gaps` now,
+/// `gaps_filled` by this import, and the derived `account_opening`.
+pub fn sync_into(value: &mut Value, sync: &IssueSync, owed: bool) {
     let list = |issues: &[AccountIssue]| -> Vec<Value> {
         issues.iter().map(|issue| issue_json(issue, owed)).collect()
     };
-    json!({
+    let gaps = |gaps: &[CoverageGap]| -> Vec<Value> {
+        gaps.iter()
+            .map(|gap| coverage_gap_json(gap, owed))
+            .collect()
+    };
+    value["issues"] = json!({
         "opened": list(&sync.opened),
         "cleared": list(&sync.cleared),
         "open": list(&sync.open),
-    })
+    });
+    value["coverage_gaps"] = json!(gaps(&sync.gaps));
+    value["gaps_filled"] = json!(gaps(&sync.gaps_filled));
+    value["account_opening"] = json!(sync.opening.as_ref().map(opening_json));
 }
 
 /// A section whose heading the extractor's map does not have.
@@ -250,34 +360,43 @@ mod tests {
     #[test]
     fn chain_gap_and_mismatch() {
         let mut detail = ChainDetail {
+            kind: ChainKind::CoverageGap,
             side: ChainSide::Before,
             prior_period_end: "2026-08-31".to_string(),
             prior_closing_minor: 100_000,
             period_start: "2026-10-01".to_string(),
             opening_minor: 125_000,
-            opening_computed: false,
+            opening_source: "printed".to_string(),
             gap: Some(("2026-09-01".to_string(), "2026-09-30".to_string())),
+            days_apart: 31,
         };
         let gap = chain_json(&detail, false);
-        assert_eq!(gap["reason"], "missing_statement");
+        assert_eq!(gap["reason"], "coverage_gap");
         assert_eq!(gap["blocks_import"], false);
+        assert_eq!(gap["records_issue"], false);
+        assert_eq!(gap["needs_resolve"], false);
         assert_eq!(gap["side"], "before");
-        assert_eq!(gap["difference"], "250.00");
-        assert_eq!(gap["missing_period"]["start"], "2026-09-01");
+        assert_eq!(gap["movement"], "250.00");
+        assert_eq!(gap["gap"]["start"], "2026-09-01");
+        assert_eq!(gap["days_apart"], 31);
         assert!(gap["next_step"].as_str().unwrap().contains("2026-09-30"));
-        detail.gap = None;
-        detail.opening_computed = true;
+        detail.kind = ChainKind::BalanceMismatch;
+        detail.period_start = "2026-09-07".to_string();
+        detail.gap = Some(("2026-09-01".to_string(), "2026-09-06".to_string()));
+        detail.opening_source = "computed".to_string();
         detail.side = ChainSide::After;
         let mismatch = chain_json(&detail, true);
         assert_eq!(mismatch["reason"], "balance_mismatch");
+        assert_eq!(mismatch["records_issue"], true);
+        assert_eq!(mismatch["needs_resolve"], true);
         assert_eq!(mismatch["side"], "after");
+        assert_eq!(mismatch["days_apart"], 7);
         assert_eq!(mismatch["balance_sign"], "owed");
+        assert_eq!(mismatch["difference"], "250.00");
         assert_eq!(mismatch["later_statement"]["opening_source"], "computed");
-        assert!(mismatch["missing_period"].is_null());
-        assert!(mismatch["explanation"]
-            .as_str()
-            .unwrap()
-            .contains("computed"));
+        let explanation = mismatch["explanation"].as_str().unwrap();
+        assert!(explanation.contains("computed"));
+        assert!(explanation.contains("7 days after"));
     }
 
     #[test]

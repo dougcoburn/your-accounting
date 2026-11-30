@@ -23,7 +23,7 @@ use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
 use crate::registry::{legacy_db_present, valid_slug, RegisteredEntity, Registry, LEGACY_DB_FILE};
 use crate::relocate::move_account;
 use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
-use crate::scan_detail::{account_owed, issue_json};
+use crate::scan_detail::{account_owed, coverage_gap_json, issue_json, money};
 use crate::service::{Books, STATEMENT_KINDS};
 
 pub struct App {
@@ -367,6 +367,7 @@ business. Each entity gets its own database. You can add more entities later.</p
             .collect();
         body.push_str(&accounts_table(slug, &accounts, &mappings, &targets));
         body.push_str(&issues_section(slug, &accounts));
+        body.push_str(&coverage_gaps_section(&accounts));
         body.push_str("<div class=\"row\">");
         body.push_str(&create_account_form(slug, &AccountDefaults::default()));
         body.push_str(&map_existing_form(slug, &accounts));
@@ -1002,7 +1003,15 @@ fn accounts_table(
             .collect();
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&account.name),
+            match &listing.opening {
+                Some(opening) => format!(
+                    "{}<br><span class=\"muted\" title=\"Derived from the earliest imported statement; moves back when an older one is imported\">opening {} on {}</span>",
+                    esc(&account.name),
+                    esc(&money(opening.opening_minor)),
+                    esc(&opening.period_start)
+                ),
+                None => esc(&account.name).to_string(),
+            },
             esc(&account.kind),
             esc(&account.currency),
             match legacy_note(account, &listing.ledger) {
@@ -1044,16 +1053,11 @@ fn issues_section(slug: &str, accounts: &[AccountListing]) -> String {
                     .unwrap_or("")
                     .to_string()
             };
-            let missing = match &issue.gap {
-                Some((start, end)) => format!("<br>missing {} to {}", esc(start), esc(end)),
-                None => String::new(),
-            };
             rows.push_str(&format!(
-                "<tr><td>{}</td><td>{}{}<br><span class=\"muted\">{}</span></td>\
+                "<tr><td>{}</td><td>{}<br><span class=\"muted\">{}</span></td>\
 <td>closing {} on {}<br>opening {} on {}<br>difference {}</td><td>{}</td></tr>",
                 esc(&listing.account.name),
                 esc(&text("/reason")),
-                missing,
                 esc(&text("/explanation")),
                 esc(&text("/earlier_statement/closing")),
                 esc(&issue.prior_period_end),
@@ -1074,8 +1078,46 @@ fn issues_section(slug: &str, accounts: &[AccountListing]) -> String {
         return String::new();
     }
     format!(
-        "<section><h2>Open issues</h2><p class=\"muted\">Statement chain breaks. A missing statement clears by itself once it is uploaded and the balances tie; resolve a break only when you know why it is fine.</p>\
+        "<section><h2>Open issues</h2><p class=\"muted\">Balance mismatches between adjacent statements (the later one starts within 7 days of the earlier one's end, but does not open at its closing). An issue clears by itself if a re-imported statement makes the balances tie; resolve it only when you know why it is fine.</p>\
 <table><tr><th>Account</th><th>Issue</th><th>Balances</th><th>Resolve</th></tr>{rows}</table></section>"
+    )
+}
+
+/// Coverage gaps: information only, no resolve form.
+fn coverage_gaps_section(accounts: &[AccountListing]) -> String {
+    let mut rows = String::new();
+    for listing in accounts {
+        let owed = account_owed(&listing.account.kind);
+        for gap in &listing.coverage_gaps {
+            let value = coverage_gap_json(gap, owed);
+            let text = |pointer: &str| {
+                value
+                    .pointer(pointer)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{} to {}<br><span class=\"muted\">{} days between statements</span></td>\
+<td>closing {} on {}<br>opening {} on {}</td><td>{}</td></tr>",
+                esc(&listing.account.name),
+                esc(&gap.gap_start),
+                esc(&gap.gap_end),
+                gap.days_apart,
+                esc(&text("/earlier_statement/closing")),
+                esc(&gap.prior_period_end),
+                esc(&text("/later_statement/opening")),
+                esc(&gap.period_start),
+                esc(&text("/movement")),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<section><h2>Coverage gaps</h2><p class=\"muted\">Information, not problems: dates no imported statement covers (statements more than 7 days apart), with the net movement still to account for there. Nothing to resolve; a gap disappears once statements covering it are uploaded, in any order.</p>\
+<table><tr><th>Account</th><th>Uncovered dates</th><th>Balances</th><th>Net movement</th></tr>{rows}</table></section>"
     )
 }
 
@@ -1134,23 +1176,38 @@ fn issues_note(section: &SectionResult) -> String {
     let Some(sync) = &section.issues else {
         return String::new();
     };
-    let mut parts = Vec::new();
+    let mut issues = Vec::new();
     if !sync.opened.is_empty() {
-        parts.push(format!("{} issue(s) recorded", sync.opened.len()));
+        issues.push(format!("{} issue(s) recorded", sync.opened.len()));
     }
     if !sync.cleared.is_empty() {
-        parts.push(format!("{} issue(s) cleared", sync.cleared.len()));
+        issues.push(format!("{} issue(s) cleared", sync.cleared.len()));
     }
     if !sync.open.is_empty() {
-        parts.push(format!("{} open on this account", sync.open.len()));
+        issues.push(format!("{} open on this account", sync.open.len()));
     }
-    if parts.is_empty() {
-        return String::new();
+    // Coverage gaps are information, not warnings.
+    let mut gaps = Vec::new();
+    if !sync.gaps_filled.is_empty() {
+        gaps.push(format!("{} coverage gap(s) filled", sync.gaps_filled.len()));
     }
-    format!(
-        "<br><span class=\"warn\">{}</span> <span class=\"muted\">see Open issues on the Accounts page</span>",
-        esc(&parts.join(", "))
-    )
+    if !sync.gaps.is_empty() {
+        gaps.push(format!("{} coverage gap(s) remain", sync.gaps.len()));
+    }
+    let mut out = String::new();
+    if !issues.is_empty() {
+        out.push_str(&format!(
+            "<br><span class=\"warn\">{}</span> <span class=\"muted\">see Open issues on the Accounts page</span>",
+            esc(&issues.join(", "))
+        ));
+    }
+    if !gaps.is_empty() {
+        out.push_str(&format!(
+            "<br><span class=\"muted\">{} (information; see Coverage gaps on the Accounts page)</span>",
+            esc(&gaps.join(", "))
+        ));
+    }
+    out
 }
 
 fn results_table(results: &[RoutedFile]) -> String {

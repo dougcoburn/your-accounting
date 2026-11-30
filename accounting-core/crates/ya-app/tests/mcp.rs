@@ -591,7 +591,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
     ]) {
         assert!(
             !transcript.contains(&secret),
-            "output leaked statement text or an amount"
+            "output leaked statement text or an amount: {secret}"
         );
         assert!(!stderr.contains(&secret));
     }
@@ -870,8 +870,13 @@ fn open_issues(mcp: &mut Mcp) -> Vec<Value> {
         .clone()
 }
 
+fn account_listing(mcp: &mut Mcp) -> Value {
+    let accounts = mcp.call("list_accounts", json!({ "entity": "example-household" }));
+    accounts["accounts"][0].clone()
+}
+
 #[test]
-fn an_out_of_order_import_records_a_gap_and_clears_it() {
+fn an_out_of_order_import_shows_a_coverage_gap_and_fills_it() {
     let tmp = Tmp::new("gap");
     let data = tmp.path().join("data");
     let first = tmp.path().join("first");
@@ -887,7 +892,8 @@ fn an_out_of_order_import_records_a_gap_and_clears_it() {
     let mut mcp = Mcp::spawn(&data, &[&first, &later, &last], &[]);
     september_imported(&mut mcp, &first);
 
-    // November before October: ready, with the break it would record.
+    // November before October: more than 7 days after September, so a
+    // coverage gap (information), not an issue.
     let scan = mcp.call(
         "scan_statements",
         json!({ "path": later.to_str().unwrap() }),
@@ -895,20 +901,25 @@ fn an_out_of_order_import_records_a_gap_and_clears_it() {
     let november = section_in(&scan, "november.json");
     assert_eq!(november["status"], "ready");
     let chain = &november["chain"][0];
-    assert_eq!(chain["reason"], "missing_statement");
+    assert_eq!(chain["reason"], "coverage_gap");
     assert_eq!(chain["side"], "before");
     assert_eq!(chain["blocks_import"], false);
-    assert_eq!(chain["records_issue"], true);
+    assert_eq!(chain["records_issue"], false);
+    assert_eq!(chain["needs_resolve"], false);
+    assert_eq!(chain["days_apart"], 32);
     assert_eq!(chain["earlier_statement"]["period_end"], "2026-09-30");
     assert_eq!(chain["later_statement"]["period_start"], "2026-11-01");
     assert_eq!(
-        chain["missing_period"],
+        chain["gap"],
         json!({ "start": "2026-10-01", "end": "2026-10-31" })
     );
+    assert_eq!(chain["movement"], "60.00");
     assert!(chain["next_step"]
         .as_str()
         .unwrap()
         .contains("2026-10-01 to 2026-10-31"));
+    assert_eq!(scan["summary"]["coverage_gaps"], 1);
+    assert!(scan["summary"]["balance_mismatches"].is_null());
 
     let imported = mcp.call(
         "import_statements",
@@ -916,30 +927,45 @@ fn an_out_of_order_import_records_a_gap_and_clears_it() {
     );
     let november = section_in(&imported, "november.json");
     assert_eq!(november["status"], "imported");
-    assert_eq!(november["issues"]["opened"].as_array().unwrap().len(), 1);
-    let issue = &november["issues"]["open"][0];
-    assert_eq!(issue["reason"], "missing_statement");
-    assert_eq!(issue["status"], "open");
-    let issue_id = issue["issue_id"].as_str().unwrap().to_string();
-    assert_eq!(imported["summary"]["issues_opened"], 1);
-    let open = open_issues(&mut mcp);
-    assert_eq!(open.len(), 1);
-    assert_eq!(open[0]["issue_id"], issue_id.as_str());
+    assert!(november["issues"]["opened"].as_array().unwrap().is_empty());
+    assert!(november["issues"]["open"].as_array().unwrap().is_empty());
+    assert_eq!(november["coverage_gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(november["coverage_gaps"][0]["gap"]["start"], "2026-10-01");
+    assert!(november["gaps_filled"].as_array().unwrap().is_empty());
+    assert_eq!(november["account_opening"]["as_of"], "2026-09-01");
+    assert!(
+        november["account_opening"]["opening"].is_null(),
+        "no amount"
+    );
+    assert!(imported["summary"]["issues_opened"].is_null());
+    let account = account_listing(&mut mcp);
+    assert!(account["open_issues"].as_array().unwrap().is_empty());
+    assert_eq!(account["coverage_gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(account["coverage_gaps"][0]["reason"], "coverage_gap");
+    assert_eq!(account["coverage_gaps"][0]["movement"], "60.00");
+    assert_eq!(account["opening_balance"]["opening_source"], "printed");
+    assert_eq!(account["opening_balance"]["as_of"], "2026-09-01");
 
-    // October fills the gap: no break either side, and the scan shows the
-    // account's open issue.
+    // October fills the gap: nothing either side, and the scan and dry run
+    // say which gap it fills.
     let scan = mcp.call("scan_statements", json!({ "path": last.to_str().unwrap() }));
     let october = section_in(&scan, "october.json");
     assert_eq!(october["status"], "ready");
     assert!(october["chain"].is_null(), "{october}");
-    assert_eq!(october["open_issues"][0]["issue_id"], issue_id.as_str());
+    assert_eq!(
+        october["fills_coverage_gaps"][0]["gap"]["end"],
+        "2026-10-31"
+    );
     let dry = mcp.call(
         "import_statements",
         json!({ "path": last.to_str().unwrap(), "dry_run": true }),
     );
     assert_eq!(
-        section_in(&dry, "october.json")["open_issues"][0]["issue_id"],
-        issue_id.as_str()
+        section_in(&dry, "october.json")["fills_coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 
     let imported = mcp.call(
@@ -948,16 +974,18 @@ fn an_out_of_order_import_records_a_gap_and_clears_it() {
     );
     let october = section_in(&imported, "october.json");
     assert_eq!(october["status"], "imported");
-    let cleared = &october["issues"]["cleared"][0];
-    assert_eq!(cleared["issue_id"], issue_id.as_str());
-    assert_eq!(cleared["status"], "cleared");
-    assert!(cleared["next_step"].is_null());
+    assert_eq!(october["gaps_filled"].as_array().unwrap().len(), 1);
+    assert_eq!(october["gaps_filled"][0]["gap"]["start"], "2026-10-01");
+    assert!(october["coverage_gaps"].as_array().unwrap().is_empty());
     assert!(october["issues"]["open"].as_array().unwrap().is_empty());
-    assert!(open_issues(&mut mcp).is_empty());
+    assert_eq!(imported["summary"]["gaps_filled"], 1);
+    let account = account_listing(&mut mcp);
+    assert!(account["coverage_gaps"].as_array().unwrap().is_empty());
+    assert!(account["open_issues"].as_array().unwrap().is_empty());
 
     let (ok, _, stderr) = mcp.finish();
     assert!(ok);
-    for amount in ["1100.00", "1160.00", "1220.00"] {
+    for amount in ["1000.00", "1100.00", "1160.00", "1220.00", "60.00"] {
         assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
     }
 }
@@ -993,12 +1021,15 @@ fn a_mismatch_imports_and_stays_open_until_resolved() {
     assert_eq!(chain["later_statement"]["opening_source"], "printed");
     assert_eq!(chain["difference"], "-1099.00");
     assert_eq!(chain["balance_sign"], "held");
-    assert!(chain["missing_period"].is_null());
+    assert_eq!(chain["needs_resolve"], true);
+    assert_eq!(chain["days_apart"], 1);
+    assert!(chain["gap"].is_null());
     assert!(chain["next_step"]
         .as_str()
         .unwrap()
         .contains("resolve_account_issue"));
-    assert_eq!(scan["summary"]["chain_breaks"], 1);
+    assert_eq!(scan["summary"]["balance_mismatches"], 1);
+    assert!(scan["summary"]["coverage_gaps"].is_null());
 
     let report = file_error(&scan, "report-unsupported.pdf");
     assert_eq!(report["column"], "unsupported");

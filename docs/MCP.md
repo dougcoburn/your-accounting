@@ -50,10 +50,9 @@ checkout and `/ABS/Statements` with the folder you keep statements in.
   requests are not logged. Tool results carry bank, product, statement kind,
   period, transaction counts, account names and ids, and the last 4 digits of
   numbers; never a transaction description or amount, or a full number. The
-  one exception is a chain break or account issue, which shows the two
-  balances that did not connect so you can act on it; those amounts go only
-  to your agent, never to stderr or a log. `ya import` prints issue counts
-  only. File paths are returned as given, so they are the handle
+  exceptions are statement balances in the chain review (a balance mismatch,
+  a coverage gap's balances and net movement), so you can act on them; those amounts go only to your agent, never to stderr or a
+  log. `ya import` prints issue and gap counts only. File paths are returned as given, so they are the handle
   the agent passes back.
 - **No network.** `ya mcp` opens no sockets; the only subprocess is the
   extractor (`bankstmt`) on PDFs.
@@ -110,13 +109,13 @@ To add a second root, repeat `--root <dir>` in the args, or set
 | --- | --- |
 | `list_entities` | Entities (separate sets of books) in the data directory, with account counts. Starts empty. |
 | `create_entity(name)` | Create an entity and its database. Only with a name you gave. |
-| `list_accounts(entity?)` | Financial accounts with kind, tracking mode, institution, last 4, ledger accounts, the statement mappings that point at each, and its `open_issues` (statement chain breaks). |
+| `list_accounts(entity?)` | Financial accounts with kind, tracking mode, institution, last 4, ledger accounts, the statement mappings that point at each, its `open_issues` (balance mismatches between adjacent statements, with `issue_id`), its `coverage_gaps` (information) and its `opening_balance` (`as_of` and `opening_source` of the derived opening; the amount is on `ya serve`'s Accounts page). |
 | `scan_statements(path \| paths, recursive?)` | Doesn't change your books. Each file (PDF, bank-statement JSON; QFX/OFX/QBO/CSV listed as unsupported) and each account section: bank, product, statement kind, last 4, period, transaction count, `suggested_kind`, `suggested_institution`, `pass_through`, the mapped entity and account, and a status: `unmapped`, `pass_through`, `ready` (with new/revised/unchanged counts and any `chain` breaks importing would record), `already_imported`, `would_fail`, `ambiguous_mapping`, `mapping_broken`. Mapped sections list the account's `open_issues`; files list unmapped-heading `warnings` and an `ignored_headings` count. |
 | `create_account(entity, name, kind, tracking_mode?, institution?, last4?, section?)` | Create a financial account; a transparent one also gets its backing ledger account. With `section` (from the scan) it also maps that statement account to it, and institution and last 4 default from the section. A section that is already mapped, or a pass-through section, is refused before anything is created. |
 | `map_account(entity, financial_account_id, section)` | Map a statement section to an existing account. |
-| `import_statements(path \| paths, recursive?, dry_run?)` | Import; each section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (`skipped_already_imported`). `dry_run` returns the scan instead. Statements can come in any order; each imported section reports its account's `issues` (`opened`, `cleared`, `open`). |
+| `import_statements(path \| paths, recursive?, dry_run?)` | Import; each section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (`skipped_already_imported`). `dry_run` returns the scan instead. Statements can come in any order; each imported section reports its account's `issues` (`opened`, `cleared`, `open`), `coverage_gaps`, `gaps_filled` and `account_opening`. |
 | `move_account(entity, financial_account_id, target_entity)` | Move an account created under the wrong entity, with its imported statements, transactions and mappings, using the same move as `ya serve`. Refused with every reason, and nothing written, when its data is tied to anything else. Its account issues move with it. |
-| `resolve_account_issue(entity, issue_id, note)` | Mark an open account issue resolved with your note (1–500 characters). Only on your word. |
+| `resolve_account_issue(entity, issue_id, note)` | Mark an open account issue (a balance mismatch) resolved with your note (1–500 characters). Only on your word. Coverage gaps are never resolved. |
 | `map_heading(heading_ref, key, last4?)` | Add an unmapped heading to the extractor's map (`<data>/local/accounts.toml`), as `ya serve`'s Extractor map page does, and stop ignoring it. Scan again to create or map its account. |
 | `ignore_heading(heading_ref, ignore?)` | Stop flagging a heading you don't use, for this data directory (`registry.sqlite`). `ignore: false` un-ignores it. |
 
@@ -133,62 +132,95 @@ prompt `import_statements_workflow`, and as the resource
 Every problem the owner has to act on carries `reason`, `explanation` and
 `next_step`.
 
-**Chain breaks and account issues** (ADR 0014). A statement's opening
-balance should equal the closing balance of the account's latest stored
-statement that **ends before this one starts**. A break never blocks: the
-section imports and the break is recorded as an **account issue**, which
-stays on the account until the chain ties or you resolve it. Statements can
-be imported in any order; every import rechecks the account's whole chain,
-so both neighbours of a new statement are checked.
+**The statement chain: balance mismatches and coverage gaps** (ADR 0014).
+The chain never blocks an import, and statements can be imported in any
+order: every import rechecks the account's whole chain, so both neighbours
+of a new statement are checked. A statement's predecessor is the account's
+latest stored statement that **ends before this one starts**.
 
-A ready section in a scan or dry run lists the breaks importing it would
-record (`side: before` is against the earlier statement, `after` against the
-later one):
+- **Openings are derived, never stored.** A statement's opening is its
+  current closing minus its net movement (`opening_source: printed` or
+  `computed`, from the statement file; `derived` for a statement imported
+  before this version, from the stored transactions dated in its period). An
+  account's opening balance is the derived opening of its **earliest**
+  statement and moves back by itself when an older statement is imported.
+  Tool output gives only its date and source (`opening_balance.as_of`,
+  `opening_source`); `ya serve`'s Accounts page shows the amount.
+- **Adjacent statements are validated.** When the later statement starts at
+  most **7 days** after the earlier one ends (exactly 7 is adjacent; back to
+  back is 1), its opening must equal the earlier closing. If not, that is a
+  `balance_mismatch`: an **account issue** that stays open until the
+  statements change so the balances tie, or you resolve it with
+  `resolve_account_issue` and a note.
+- **A longer gap is a coverage gap: information, not a problem.** Statements
+  more than 7 days apart (8 or more) leave uncovered dates and a net
+  movement still to account for (later opening minus earlier closing).
+  Nothing to resolve; it disappears once statements fill it, in any order,
+  and a statement inside a gap narrows it to what is left. Coverage gaps are
+  computed on the fly, not stored.
+
+A ready section in a scan or dry run lists what importing it would leave
+(`side: before` is against the earlier statement, `after` against the later
+one):
 
 ```json
 "chain": [{
-  "reason": "missing_statement",
+  "reason": "balance_mismatch",
   "side": "before",
   "blocks_import": false,
   "records_issue": true,
+  "needs_resolve": true,
+  "days_apart": 1,
   "earlier_statement": { "period_end": "2026-09-30", "closing": "11.00", "closing_minor": 1100 },
-  "later_statement": { "period_start": "2026-11-01", "opening": "11.50", "opening_minor": 1150, "opening_source": "printed" },
+  "later_statement": { "period_start": "2026-10-01", "opening": "11.50", "opening_minor": 1150, "opening_source": "printed" },
   "difference": "0.50",
   "difference_minor": 50,
-  "missing_period": { "start": "2026-10-01", "end": "2026-10-31" },
+  "balance_sign": "held",
+  "explanation": "…",
+  "next_step": "…"
+}, {
+  "reason": "coverage_gap",
+  "side": "after",
+  "blocks_import": false,
+  "records_issue": false,
+  "needs_resolve": false,
+  "days_apart": 32,
+  "gap": { "start": "2026-11-01", "end": "2026-12-01" },
+  "earlier_statement": { "period_end": "2026-10-31", "closing": "11.50", "closing_minor": 1150 },
+  "later_statement": { "period_start": "2026-12-02", "opening": "9.00", "opening_minor": 900, "opening_source": "printed" },
+  "movement": "-2.50",
+  "movement_minor": -250,
   "balance_sign": "held",
   "explanation": "…",
   "next_step": "…"
 }]
 ```
 
-After import, the section's `issues` lists `opened`, `cleared` and `open`
-issues, and `list_accounts` and the scan's mapped sections show
-`open_issues`. An issue is the same object plus `issue_id`,
+A scanned section also lists `fills_coverage_gaps`: the account's current
+gaps its period overlaps, which importing it fills or narrows.
+
+After import, each section reports `issues` (`opened`, `cleared`, `open`),
+the account's `coverage_gaps` now, the `gaps_filled` by this import, and
+`account_opening` (`as_of`, `opening_source`). `list_accounts` shows `open_issues`,
+`coverage_gaps` and `opening_balance`, and the scan's mapped sections show
+`open_issues`. An issue is the mismatch object plus `issue_id`,
 `financial_account_id`, `status` (`open`, `cleared`, `resolved`),
 `detected_at`, `closed_at` and `resolution_note`.
 
-- `missing_statement`: there are uncovered days between the two periods
-  (`missing_period`). Import the missing statement(s), in any order. When
-  the balances tie across them the issue is **cleared** automatically. If
-  the bank issued no statement then, resolve it.
-- `balance_mismatch`: the periods are back to back but the balances differ
-  (a corrected statement, or another account with the same last 4). It stays
-  **open** until you resolve it with `resolve_account_issue` and a note, or
-  the statements change so the balances tie.
-- Cleared and resolved issues are kept, never deleted. A resolved break is
-  not reopened while the two statements and balances stay the same.
+- Cleared and resolved issues are kept, never deleted. An issue clears when
+  the balances tie again or another statement now sits between the two. A
+  resolved mismatch is not reopened while the two statements and balances
+  stay the same.
 - `opening_source: computed`: the statement printed no opening, so it was
   computed from the closing and the transactions; a mismatch can also mean
-  missing transactions.
+  missing transactions. `derived`: re-importing that statement file replaces
+  it with the file's own figures.
 - `balance_sign`: `owed` for card and loan statements (a positive balance is
   what you owe), `held` for deposits.
-- A gap with matching balances is not a problem, and is not reported.
-  Overlapping periods are not checked. Statements imported before this
-  version have no stored opening, so their breaks show up once they are
-  re-imported.
-- `ya serve` shows open issues on the Accounts page, with a Resolve button
-  that takes a note.
+- Overlapping periods are not checked.
+- `ya serve`'s Accounts page shows each account's derived opening, open
+  issues with a Resolve button that takes a note, and a separate,
+  informational **Coverage gaps** section with no Resolve.
 
 **Unmapped headings** (file `warnings`, code `unmapped_heading`). Some
 statements print several account headings, and the extractor needs a key

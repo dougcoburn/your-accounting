@@ -90,7 +90,7 @@ Editing and deleting accounts are not offered.
 
 ### Upgrading an existing `local-data`
 
-Entity databases created before 2026-11-29 are schema migration 1. The first time `ya serve` (or `ya import-statements`) opens one, the kernel upgrades it to migration 2 in one transaction (`docs/schema-v2-migration-2.sql`: ledger kind `other_asset`, black box for cash only); rows are copied unchanged. Databases at migration 2 are upgraded the same way to migration 3 (`docs/schema-v2-migration-3.sql`: the statement chain issue tables of ADR 0014; nothing existing changes). **Back up first:** `cp -a local-data local-data.before-migration-3`.
+Entity databases created before 2026-11-29 are schema migration 1. The first time `ya serve` (or `ya import-statements`) opens one, the kernel upgrades it to migration 2 in one transaction (`docs/schema-v2-migration-2.sql`: ledger kind `other_asset`, black box for cash only); rows are copied unchanged. Databases at migration 2 are upgraded the same way to migration 3 (`docs/schema-v2-migration-3.sql`: the statement chain side tables of ADR 0014, a cache of each statement's net movement and the balance mismatch issues; nothing existing changes). **Back up first:** `cp -a local-data local-data.before-migration-3`.
 
 ### Upload page
 
@@ -133,6 +133,6 @@ Exit 2 from the extractor (`column=reconciliation`) and exit 3 (`column=unsuppor
 - Card and loan: the printed balances are the amount owed. A positive value means owed. Closing owed = opening owed − credits + debits. A card credit is a payment, return, or credit. A card debit is a purchase, cash advance, fee, or interest. A loan credit is a payment. A loan debit is an advance, fee, or interest. When `ending_balance` is absent, `new_balance` is the closing.
 - No printed opening, with a closing: the opening is computed from that same rule. A mortgage payment is a credit.
 - No printed opening and no closing: pass-through, opening 0 and closing 0, and the transactions must net to zero.
-- The stored `balance_minor` uses the kernel's sign: positive means an asset held or a liability owed, and a card credit balance is negative. Card and loan closings are stored owed-positive. The chain compares that stored closing to the next statement's opening. A gap between the dates is allowed. The reverse direction is checked the next time the later file is imported.
+- The stored `balance_minor` uses the kernel's sign: positive means an asset held or a liability owed, and a card credit balance is negative. Card and loan closings are stored owed-positive. The chain never blocks an import (ADR 0014). Openings are derived (current closing minus the statement's net movement), and the account's opening balance is the derived opening of its earliest statement. Statements at most 7 days apart are checked: a different opening is a balance mismatch, an open issue on the Accounts page until you resolve it. Statements further apart leave a coverage gap, shown for information only; it disappears once statements fill it. Every import rechecks both neighbours, so files can be imported in any order.
 
 Errors name the file index and the account key. They do not include a description or an amount. An account that is not mapped to exactly one USD financial account fails the whole file and writes nothing.
