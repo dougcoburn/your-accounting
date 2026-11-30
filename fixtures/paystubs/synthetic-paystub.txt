@@ -1,4 +1,5 @@
-# synthetic: pdftotext -layout rendering of synthetic-paystub.pdf (fake employer, employee and accounts)
+# synthetic: pdftotext -layout rendering of synthetic-paystub.pdf (fake employer, employee and accounts).
+# Year To Date distribution legs deliberately do not sum to Year To Date net pay (checks use Current Period only).
 Earnings Statement                                                                      EMPLOYEE, EXAMPLE
   Pay Date:          06/28/2024          Company: Z9Y88 - ACME CORP                                           Emp #: E100
   Period Start:      06/16/2024          100 MAIN STREET                                        Dept: ENG - Engineering
@@ -28,7 +29,7 @@ Deductions
 
                                Net Pay                                    5555.00    53410.00 Voucher No. 1002DD
 Net Pay Distribution
-  Direct Deposit Net Check                                                1355.00     7210.00 A/C:1111
+  Direct Deposit Net Check                                                1355.00     5210.00 A/C:1111
   Direct Dep. Distribution 1                                              2400.00    26400.00 A/C:2222
   Direct Dep. Distribution 2                                              1800.00    19800.00 A/C:3333
 
@@ -71,7 +72,7 @@ Deductions
 
                                Net Pay                                   4855.00     47855.00 Voucher No. 1001DD
 Net Pay Distribution
-  Direct Deposit Net Check                                                655.00      5855.00 A/C:1111
+  Direct Deposit Net Check                                               $655.00     $3855.00 A/C:xxxx1111
   Direct Dep. Distribution 1                                             2400.00     24000.00 A/C:2222
   Direct Dep. Distribution 2                                             1800.00     18000.00 A/C:3333
 

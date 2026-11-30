@@ -1,5 +1,13 @@
 //! Classify printed lines with the label map, check the stub, and build
 //! the `paycheck_gross_to_net` input.
+//!
+//! Every arithmetic check uses the Current Period column only: earnings sum
+//! to Gross Pay, Gross Pay minus W/H taxes minus deductions is Net Pay, and
+//! the Net Pay Distribution legs sum to Net Pay. Year To Date values are
+//! carried as `ytd_*` fields for information and are never checked: a year
+//! to date distribution can legitimately differ from year to date net pay
+//! (a leg added or changed during the year, an earlier paper check). A
+//! distribution row with no Current Period amount is not a deposit leg.
 
 use serde::Serialize;
 
@@ -16,7 +24,7 @@ pub struct Finding {
     pub section: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// `current` or `ytd`, for an arithmetic check.
+    /// `current`, for an arithmetic check (the only column checked).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,6 +141,18 @@ impl CheckedStub {
     }
 }
 
+/// A distribution row printed with a Year To Date amount only: not a leg.
+fn ytd_only_distribution(line: &PrintedLine) -> bool {
+    line.section == Section::Distribution && line.current_minor.is_none()
+}
+
+/// The deposit legs: distribution rows with a Current Period amount.
+fn deposit_legs(lines: &[PrintedLine]) -> impl Iterator<Item = &PrintedLine> {
+    lines
+        .iter()
+        .filter(|line| line.section == Section::Distribution && line.current_minor.is_some())
+}
+
 fn sum<'a>(lines: impl Iterator<Item = &'a PrintedLine>, ytd: bool) -> Option<i64> {
     let mut total: i64 = 0;
     for line in lines {
@@ -214,7 +234,14 @@ pub fn check_stub(printed: PrintedStub, map: &LabelMap) -> CheckedStub {
             finding.label = Some(line.base_label.clone());
             warnings.push(finding);
         }
-        if line.section == Section::Distribution && line.account_last4.is_none() {
+        if ytd_only_distribution(line) {
+            let mut finding = Finding::new(
+                "ytd_only_distribution_row",
+                "A net pay distribution row with a Year To Date amount but no Current Period amount. It is not a deposit leg for this paycheck and is not checked.",
+            );
+            finding.label = Some(line.base_label.clone());
+            warnings.push(finding);
+        } else if line.section == Section::Distribution && line.account_last4.is_none() {
             let mut finding = Finding::new(
                 "deposit_without_last4",
                 "A net pay distribution row has no A/C last 4, so it cannot be linked to an account.",
@@ -237,55 +264,47 @@ pub fn check_stub(printed: PrintedStub, map: &LabelMap) -> CheckedStub {
         ));
     }
 
-    for (ytd, column) in [(false, "current"), (true, "ytd")] {
-        let gross = if ytd {
-            printed.gross.ytd_minor
-        } else {
-            printed.gross.current_minor
-        };
-        let net = if ytd {
-            printed.net.ytd_minor
-        } else {
-            printed.net.current_minor
-        };
+    // Current Period only; Year To Date is informational (module docs).
+    let column = "current";
+    arithmetic(
+        &mut issues,
+        "earnings_do_not_sum_to_gross",
+        column,
+        sum(printed.lines_in(Section::Earnings), false),
+        printed.gross.current_minor,
+        "The earnings lines do not add up to Gross Pay (Current Period).",
+    );
+    let taxes = sum(printed.lines_in(Section::Taxes), false);
+    let deductions = sum(printed.lines_in(Section::Deductions), false);
+    let expected = printed
+        .gross
+        .current_minor
+        .zip(taxes)
+        .and_then(|(g, t)| g.checked_sub(t))
+        .zip(deductions)
+        .and_then(|(gt, d)| gt.checked_sub(d));
+    arithmetic(
+        &mut issues,
+        "net_pay_mismatch",
+        column,
+        expected,
+        printed.net.current_minor,
+        "Gross Pay minus W/H taxes minus deductions is not Net Pay, in the Current Period column (employer memo lines are not subtracted).",
+    );
+    if deposit_legs(&printed.lines).next().is_some() {
         arithmetic(
             &mut issues,
-            "earnings_do_not_sum_to_gross",
+            "deposits_do_not_sum_to_net",
             column,
-            sum(printed.lines_in(Section::Earnings), ytd),
-            gross,
-            "The earnings lines do not add up to Gross Pay.",
+            printed.net.current_minor,
+            sum(deposit_legs(&printed.lines), false),
+            "The Current Period Net Pay Distribution legs do not add up to Current Period Net Pay.",
         );
-        let taxes = sum(printed.lines_in(Section::Taxes), ytd);
-        let deductions = sum(printed.lines_in(Section::Deductions), ytd);
-        let expected = gross
-            .zip(taxes)
-            .and_then(|(g, t)| g.checked_sub(t))
-            .zip(deductions)
-            .and_then(|(gt, d)| gt.checked_sub(d));
-        arithmetic(
-            &mut issues,
-            "net_pay_mismatch",
-            column,
-            expected,
-            net,
-            "Gross Pay minus W/H taxes minus deductions is not Net Pay (employer memo lines are not subtracted).",
-        );
-        if printed.lines_in(Section::Distribution).next().is_some() {
-            arithmetic(
-                &mut issues,
-                "deposits_do_not_sum_to_net",
-                column,
-                net,
-                sum(printed.lines_in(Section::Distribution), ytd),
-                "The Net Pay Distribution legs do not add up to Net Pay.",
-            );
-        } else if !ytd {
-            warnings.push(Finding::new(
-                "no_deposit_legs",
-                "No Net Pay Distribution rows: net pay was not split into deposits (perhaps a paper check).",
-            ));
-        }
+    } else {
+        warnings.push(Finding::new(
+            "no_deposit_legs",
+            "No Net Pay Distribution rows with a Current Period amount: net pay was not split into deposits (perhaps a paper check).",
+        ));
     }
     issues.dedup_by(|a, b| a.code == "amount_unreadable" && b.code == "amount_unreadable");
 
@@ -343,6 +362,7 @@ fn recipe_input(printed: &PrintedStub, lines: &[CheckedLine]) -> Option<Paycheck
         .map(amount)
         .collect::<Option<Vec<_>>>()?;
     let deposits = in_section(Section::Distribution)
+        .filter(|l| !ytd_only_distribution(&l.line))
         .map(|l| {
             Some(DepositLeg {
                 label: l.line.base_label.clone(),
@@ -381,43 +401,4 @@ fn recipe_input(printed: &PrintedStub, lines: &[CheckedLine]) -> Option<Paycheck
             hsa_employer_minor: role_total("hsa_employer", true),
         },
     })
-}
-
-/// Earlier stub's year to date plus the later stub's current equals the
-/// later stub's year to date, for Gross Pay and Net Pay, when two stubs of
-/// the same year sit next to each other by pay date. A miss is a warning
-/// (a stub may simply be missing from the file), not an issue.
-pub fn ytd_continuity(stubs: &[PrintedStub]) -> Vec<Finding> {
-    let mut order: Vec<&PrintedStub> = stubs.iter().collect();
-    order.sort_by(|a, b| a.pay_date.cmp(&b.pay_date));
-    let mut out = Vec::new();
-    for pair in order.windows(2) {
-        let (earlier, later) = (pair[0], pair[1]);
-        if earlier.pay_date.get(..4) != later.pay_date.get(..4) {
-            continue;
-        }
-        for (name, e, l) in [
-            ("gross_pay", &earlier.gross, &later.gross),
-            ("net_pay", &earlier.net, &later.net),
-        ] {
-            let expected = e.ytd_minor.zip(l.current_minor).map(|(a, b)| a + b);
-            if let (Some(expected), Some(printed)) = (expected, l.ytd_minor) {
-                if expected != printed {
-                    let mut finding = Finding::new(
-                        "ytd_gap",
-                        format!(
-                            "The earlier stub's {name} year to date plus the later stub's current is not the later year to date: a paycheck between them may be missing, or one was corrected."
-                        ),
-                    );
-                    finding.label = Some(name.to_string());
-                    finding.column = Some("ytd");
-                    finding.expected_minor = Some(expected);
-                    finding.printed_minor = Some(printed);
-                    finding.pages = vec![earlier.page, later.page];
-                    out.push(finding);
-                }
-            }
-        }
-    }
-    out
 }

@@ -23,9 +23,7 @@ pub mod extract;
 pub mod labels;
 pub mod parse;
 
-pub use check::{
-    check_stub, ytd_continuity, CheckedLine, CheckedStub, Finding, PaycheckGrossToNet,
-};
+pub use check::{check_stub, CheckedLine, CheckedStub, Finding, PaycheckGrossToNet};
 pub use extract::{extract_text, pdftotext_command};
 pub use labels::{LabelMap, DEFAULT_LABELS};
 pub use parse::{
@@ -131,19 +129,19 @@ impl std::error::Error for PaystubError {}
 #[derive(Debug, Clone)]
 pub struct ParsedDocument {
     pub stubs: Vec<CheckedStub>,
-    /// Cross-stub warnings (year-to-date continuity).
+    /// Cross-stub warnings. None at present: Year To Date values are
+    /// informational and never checked, within or across stubs.
     pub warnings: Vec<Finding>,
 }
 
 /// Parse and check every stub in the extracted text.
 pub fn parse_document(text: &str, map: &LabelMap) -> Result<ParsedDocument, PaystubError> {
     let printed = parse_stubs(text)?;
-    let warnings = ytd_continuity(&printed);
     Ok(ParsedDocument {
         stubs: printed
             .into_iter()
             .map(|stub| check_stub(stub, map))
             .collect(),
-        warnings,
+        warnings: Vec::new(),
     })
 }

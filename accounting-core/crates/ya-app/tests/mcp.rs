@@ -1227,6 +1227,97 @@ fn an_unmapped_heading_is_warned_then_ignored_or_mapped() {
     }
 }
 
+/// Scan, dry run and import a statement whose savings heading is unmapped:
+/// the warning carries the count and activity flag, the mapped checking
+/// section imports, and nothing is written for the savings section.
+fn unmapped_heading_is_warning_only(name: &str, transactions: u64, zero_activity: bool) {
+    let tmp = Tmp::new(name);
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("statements");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(format!("{name}.pdf")), b"%PDF-1.4 synthetic\n").unwrap();
+
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let path = json!({ "path": root.to_str().unwrap() });
+    let check_warning = |result: &Value| {
+        let file = &result["files"][0];
+        assert!(file["error"].is_null(), "{file}");
+        let warnings = file["warnings"].as_array().expect("warnings");
+        assert_eq!(warnings.len(), 1, "{file}");
+        assert_eq!(warnings[0]["code"], "unmapped_heading");
+        assert_eq!(warnings[0]["heading_ref"], "afcu:share savings");
+        assert_eq!(warnings[0]["transactions"], transactions);
+        assert_eq!(warnings[0]["zero_activity"], zero_activity);
+    };
+
+    let scan = mcp.call("scan_statements", path.clone());
+    check_warning(&scan);
+    assert_eq!(statuses(&scan), ["unmapped"], "only the checking section");
+    assert_eq!(sections(&scan)[0]["last4"], "4321");
+    mcp.call(
+        "create_account",
+        json!({
+            "entity": "example-household",
+            "name": "Example Checking 4321",
+            "kind": "checking",
+            "section": sections(&scan)[0]["section"],
+        }),
+    );
+
+    let mut dry = path.clone();
+    dry["dry_run"] = json!(true);
+    let dry = mcp.call("import_statements", dry);
+    check_warning(&dry);
+    assert_eq!(statuses(&dry), ["ready"]);
+
+    let imported = mcp.call("import_statements", path.clone());
+    check_warning(&imported);
+    assert_eq!(statuses(&imported), ["imported"], "{imported}");
+
+    // Nothing for the savings section: one account, mapped to checking only.
+    let accounts = mcp.call("list_accounts", json!({}));
+    let accounts = accounts["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+    let mappings = accounts[0]["mappings"].as_array().unwrap();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0]["key"], "4321");
+    // The cached extraction holds no rows for it either.
+    let cached: Value = serde_json::from_str(
+        &fs::read_to_string(data.join(format!("extracted/{name}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cached["accounts"][1]["transactions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let again = mcp.call("import_statements", path);
+    assert_eq!(statuses(&again), ["skipped_already_imported"]);
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    for amount in ["25.00", "40.00", "20.00", "5.00", "0.00"] {
+        assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
+    }
+}
+
+#[test]
+fn a_zero_activity_unmapped_heading_with_empty_rows_is_warning_only() {
+    // Zero-amount rows (a 0.00 dividend, a 0.00 balance forward), as the
+    // extractor emits for an idle share savings; the strict reader refuses
+    // them with column=amount.
+    unmapped_heading_is_warning_only("statement-heading-zero-row", 0, true);
+}
+
+#[test]
+fn an_unmapped_heading_with_activity_is_warning_only() {
+    unmapped_heading_is_warning_only("statement-heading-active", 2, false);
+}
+
 fn paystub_fixture() -> PathBuf {
     fixtures().join("../paystubs/synthetic-paystub.pdf")
 }
