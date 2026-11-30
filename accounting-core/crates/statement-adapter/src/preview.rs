@@ -8,7 +8,7 @@
 
 use accounting_kernel::v2::Kernel;
 
-use crate::error::ImportError;
+use crate::error::{ChainDetail, ChainSide, ImportError};
 use crate::parse::parse_document;
 use crate::{prepare, ImportRequest};
 
@@ -47,7 +47,7 @@ pub fn statement_sections(json: &str) -> Result<Vec<StatementSection>, ImportErr
 }
 
 /// What importing the selected sections would do. Counts only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportPreview {
     /// Rows with no current observation for this feed and transaction id.
     pub new: u32,
@@ -58,6 +58,11 @@ pub struct ImportPreview {
     /// Sections whose closing for this period is already stored, same value.
     pub closings_recorded: u32,
     pub sections: u32,
+    /// Pairs importing would leave as balance mismatches (account issues) or
+    /// coverage gaps (information), ADR 0014: before this statement, and
+    /// after it when a later statement is already stored. Neither stops the
+    /// import.
+    pub chain: Vec<ChainDetail>,
 }
 
 impl ImportPreview {
@@ -69,7 +74,8 @@ impl ImportPreview {
 
 /// `import_statement_sections` without the write: the same validation, and
 /// a per-row comparison with what is stored. Errors are the ones an import
-/// would return (for example `column=chain` or `column=account`).
+/// would return (for example `column=account`), and the chain pairs it
+/// would record.
 pub fn preview_statement_sections(
     kernel: &Kernel,
     request: &ImportRequest<'_>,
@@ -112,6 +118,24 @@ pub fn preview_statement_sections(
             .map_err(ImportError::kernel)?;
         if stored == Some(account.closing_minor) {
             preview.closings_recorded += 1;
+        }
+        if let Some(before) = &account.chain_before {
+            preview.chain.push(before.clone());
+        }
+        let next = kernel
+            .next_statement(&account.financial_account_id, &account.period_end)
+            .map_err(ImportError::kernel)?;
+        if let Some(next) = next {
+            if let Some(detail) = ChainDetail::classify(
+                ChainSide::After,
+                &account.period_end,
+                account.closing_minor,
+                &next.period_start,
+                next.opening_minor,
+                &next.opening_source,
+            ) {
+                preview.chain.push(detail);
+            }
         }
     }
     Ok(preview)

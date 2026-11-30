@@ -21,7 +21,7 @@ use std::process::Command;
 use accounting_kernel::v2::Kernel;
 
 use crate::error::ImportError;
-use crate::{import_statement_json, AccountBinding, ImportRequest};
+use crate::{AccountBinding, ImportRequest};
 
 const SETUP_HINT: &str = "\
 bankstmt is not on PATH and uv was not found. Install uv, then from the checkout run: \
@@ -418,6 +418,9 @@ pub fn import_statement_paths(
 pub struct ExtractedFile {
     /// Why the extractor refused it (exit 3), when that is the failure.
     pub unsupported: Option<crate::unsupported::UnsupportedDetail>,
+    /// Sections whose heading the extractor's map lacks: present in `json`
+    /// under a placeholder key, never imported (see `headings`).
+    pub unmapped_headings: Vec<crate::headings::UnmappedHeading>,
     pub index: u32,
     pub path: PathBuf,
     pub json: Result<String, (String, String)>,
@@ -440,6 +443,7 @@ pub fn extract_statement_files(
     for (index, path) in files.iter().enumerate() {
         let file_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
         let mut unsupported = None;
+        let mut headings = Vec::new();
         let fail = |column: &str, message: String| Err((column.to_string(), message));
         let json = if !path.exists() {
             fail("missing", "column=missing".to_string())
@@ -449,8 +453,13 @@ pub fn extract_statement_files(
             fail("extractor", "column=extractor".to_string())
         } else {
             match extract_pdf(&executable, config.bankstmt_debug, data_dir, path) {
-                Ok(extracted) => fs::read_to_string(extracted)
-                    .or_else(|_| fail("json", "column=json".to_string())),
+                Ok((extracted, refs)) => match fs::read_to_string(extracted) {
+                    Ok(json) => {
+                        headings = crate::headings::unmapped_headings(&json, &refs);
+                        Ok(json)
+                    }
+                    Err(_) => fail("json", "column=json".to_string()),
+                },
                 Err(ExtractError::MissingTool) => {
                     tool_missing = true;
                     fail("extractor", SETUP_HINT.to_string())
@@ -465,6 +474,7 @@ pub fn extract_statement_files(
         };
         out.push(ExtractedFile {
             unsupported: unsupported.take(),
+            unmapped_headings: headings,
             index: file_no,
             path: path.clone(),
             json,
@@ -500,7 +510,33 @@ pub fn import_statement_files(
                 continue;
             }
         };
-        match import_one(kernel, config, &bindings, &json) {
+        let importable: Vec<usize> = statement_accounts(&json)
+            .map(|accounts| {
+                accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, account)| !crate::headings::is_placeholder_key(&account.key))
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !file.unmapped_headings.is_empty() && importable.is_empty() {
+            results.push(FileResult {
+                index: file.index,
+                path: file.path,
+                status: FileStatus::Failed {
+                    column: "unmapped_heading".to_string(),
+                    message: format!(
+                        "column=unmapped_heading headings={}",
+                        file.unmapped_headings.len()
+                    ),
+                },
+                unmapped: Vec::new(),
+            });
+            continue;
+        }
+        let only = (!file.unmapped_headings.is_empty()).then_some(importable.as_slice());
+        match import_one(kernel, config, &bindings, &json, only) {
             Ok(report) => results.push(FileResult {
                 index: file.index,
                 path: file.path,
@@ -588,9 +624,10 @@ fn import_one(
     config: &ImportConfig,
     bindings: &[AccountBinding<'_>],
     json: &str,
+    only: Option<&[usize]>,
 ) -> Result<crate::ImportReport, ImportError> {
     let revision = kernel.revision().map_err(ImportError::kernel)?;
-    import_statement_json(
+    crate::import_statement_sections(
         kernel,
         &ImportRequest {
             json,
@@ -599,6 +636,7 @@ fn import_one(
             expected_revision: revision,
             accounts: bindings,
         },
+        only,
     )
 }
 
@@ -677,12 +715,16 @@ enum ExtractError {
     Column(&'static str),
 }
 
+/// Run the extractor on one PDF. On an unmapped heading, re-run it from a
+/// private working directory with placeholder map entries (`headings`), up
+/// to `MAX_HEADINGS` times. Returns the output and the placeholder refs, in
+/// placeholder-number order.
 fn extract_pdf(
     executable: &[String],
     debug: bool,
     data_dir: &Path,
     pdf: &Path,
-) -> Result<PathBuf, ExtractError> {
+) -> Result<(PathBuf, Vec<String>), ExtractError> {
     let (program, prefix) = executable.split_first().ok_or(ExtractError::MissingTool)?;
     let data_dir = data_dir
         .canonicalize()
@@ -695,26 +737,52 @@ fn extract_pdf(
         .filter(|stem| !stem.is_empty())
         .unwrap_or("statement");
     let output = data_dir.join("extracted").join(format!("{name}.json"));
-    let mut command = Command::new(program);
-    command.args(prefix).current_dir(data_dir);
-    if debug {
-        command.arg("--debug");
-    }
-    command.arg("extract").arg(&stored).arg("-o").arg(&output);
-    let output_status = match command.output() {
-        Ok(output) => output,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ExtractError::MissingTool),
-        Err(_) => return Err(ExtractError::Column("extractor")),
-    };
-    match output_status.status.code() {
-        Some(0) if output.is_file() => Ok(output),
-        Some(0) => Err(ExtractError::Column("extractor")),
-        Some(1) => Err(ExtractError::Column("usage")),
-        Some(2) => Err(ExtractError::Column("reconciliation")),
-        Some(3) => Err(ExtractError::Unsupported(crate::unsupported::classify(
-            &String::from_utf8_lossy(&output_status.stderr),
-        ))),
-        _ => Err(ExtractError::Column("extractor")),
+    let mut refs: Vec<String> = Vec::new();
+    loop {
+        let work = if refs.is_empty() {
+            None
+        } else {
+            Some(
+                crate::headings::WorkDir::create(data_dir, &refs)
+                    .map_err(|_| ExtractError::Column("inbox"))?,
+            )
+        };
+        let cwd = work.as_ref().map_or(data_dir, |work| work.path());
+        let mut command = Command::new(program);
+        command.args(prefix).current_dir(cwd);
+        if debug {
+            command.arg("--debug");
+        }
+        command.arg("extract").arg(&stored).arg("-o").arg(&output);
+        let output_status = match command.output() {
+            Ok(output) => output,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(ExtractError::MissingTool),
+            Err(_) => return Err(ExtractError::Column("extractor")),
+        };
+        drop(work);
+        return match output_status.status.code() {
+            Some(0) if output.is_file() => Ok((output, refs)),
+            Some(0) => Err(ExtractError::Column("extractor")),
+            Some(1) => Err(ExtractError::Column("usage")),
+            Some(2) => Err(ExtractError::Column("reconciliation")),
+            Some(3) => {
+                let detail =
+                    crate::unsupported::classify(&String::from_utf8_lossy(&output_status.stderr));
+                match detail.heading_ref.as_deref() {
+                    Some(reference)
+                        if detail.reason == "unmapped_heading"
+                            && crate::headings::writable_ref(reference)
+                            && !refs.iter().any(|known| known == reference)
+                            && refs.len() < crate::headings::MAX_HEADINGS =>
+                    {
+                        refs.push(reference.to_string());
+                        continue;
+                    }
+                    _ => Err(ExtractError::Unsupported(detail)),
+                }
+            }
+            _ => Err(ExtractError::Column("extractor")),
+        };
     }
 }
 

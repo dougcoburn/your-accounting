@@ -869,7 +869,7 @@ fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
 }
 
 #[test]
-fn chain_errors_are_reported_per_file() {
+fn balance_mismatches_import_and_are_resolved_on_the_accounts_page() {
     let tmp = Tmp::new("chain");
     let app = app(tmp.path());
     let slug = create_entity(&app, "Example Household");
@@ -894,8 +894,80 @@ fn chain_errors_are_reported_per_file() {
         ],
     )
     .body_text();
-    assert!(html.contains(">imported<"), "{html}");
-    assert!(html.contains("column=chain"), "{html}");
+    assert!(!html.contains("column=chain"), "{html}");
+    assert_eq!(html.matches(">imported<").count(), 2, "{html}");
+    assert!(html.contains("1 issue(s) recorded"), "{html}");
+
+    let page = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(page.contains("<h2>Open issues</h2>"), "{page}");
+    assert!(page.contains("balance_mismatch"), "{page}");
+    let marker = "/issues/";
+    let start = page.find(marker).expect("resolve form") + marker.len();
+    let id = &page[start..start + page[start..].find('/').unwrap()];
+    let action = format!("/e/{slug}/issues/{id}/resolve");
+    let refused = post_form(&app, &action, &[("note", " ")]).body_text();
+    assert!(refused.contains("Write a note"), "{refused}");
+    let resolved = post_form(&app, &action, &[("note", "Restated by the bank.")]).body_text();
+    assert!(resolved.contains("Issue resolved."), "{resolved}");
+    assert!(!resolved.contains("<h2>Open issues</h2>"), "{resolved}");
+}
+
+#[test]
+fn coverage_gaps_are_informational_on_the_accounts_page() {
+    let tmp = Tmp::new("coverage");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let created = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Checking"),
+            ("kind", "checking"),
+            ("bank", "example"),
+            ("statement_kind", "deposit"),
+            ("key", "1234"),
+        ],
+    );
+    assert_eq!(created.status, 303);
+    // November (no activity) continues October, which is not uploaded yet.
+    let november = r#"{
+        "schema_version": "1.0.0",
+        "bank": "example",
+        "layout": "example.checking",
+        "accounts": [{
+            "account": {"product": "Example Checking", "kind": "deposit", "account_key": "1234", "number_last4": "1234"},
+            "period": {"start": "2026-11-01", "end": "2026-11-30"},
+            "summary": {"beginning_balance": "1160.00", "ending_balance": "1160.00"},
+            "transactions": []
+        }]
+    }"#;
+    let html = upload(
+        &app,
+        &slug,
+        &[
+            ("september.json", &fixture("september.json")),
+            ("november.json", november.as_bytes()),
+        ],
+    )
+    .body_text();
+    assert_eq!(html.matches(">imported<").count(), 2, "{html}");
+    assert!(!html.contains("issue(s) recorded"), "{html}");
+    assert!(html.contains("1 coverage gap(s) remain"), "{html}");
+
+    let page = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(!page.contains("<h2>Open issues</h2>"), "{page}");
+    let gaps = &page[page.find("<h2>Coverage gaps</h2>").expect("gaps section")..];
+    assert!(gaps.contains("2026-10-01 to 2026-10-31"), "{gaps}");
+    assert!(gaps.contains("60.00"), "{gaps}");
+    assert!(!gaps.contains("/resolve"), "no Resolve for a coverage gap");
+    assert!(page.contains("opening 1000.00 on 2026-09-01"), "{page}");
+
+    // October fills it.
+    let html = upload(&app, &slug, &[("october.json", &fixture("october.json"))]).body_text();
+    assert!(html.contains("1 coverage gap(s) filled"), "{html}");
+    let page = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(!page.contains("<h2>Coverage gaps</h2>"), "{page}");
+    assert!(!page.contains("<h2>Open issues</h2>"), "{page}");
 }
 
 #[test]

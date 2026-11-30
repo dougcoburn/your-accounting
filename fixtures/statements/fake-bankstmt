@@ -29,6 +29,28 @@ case "$pdf" in
     echo "error: unsupported layout: no known layout matched" >&2
     exit 3 ;;
 esac
+case "$pdf" in
+  *heading*)
+    # Like the real extractor: a heading missing from the cwd's
+    # local/accounts.toml stops the run with exit 3; once mapped, its key
+    # goes into the output.
+    ref='afcu:share savings'
+    key=""
+    if [ -f local/accounts.toml ]; then
+      key=$(awk -v h="[accounts.\"$ref\"]" '
+        $0 == h { on = 1; next }
+        /^\[/ { on = 0 }
+        on && $1 == "key" { v = $0; sub(/^[^"]*"/, "", v); sub(/".*$/, "", v); print v; exit }
+      ' local/accounts.toml)
+    fi
+    if [ -z "$key" ]; then
+      echo "error: add this account to local/accounts.toml: [accounts.\"$ref\"] with key" >&2
+      exit 3
+    fi
+    [ -n "$out" ] || exit 1
+    sed "s/@SAVINGS_KEY@/$key/" "$(dirname "$0")/heading-savings.json" > "$out"
+    exit 0 ;;
+esac
 dir=$(dirname "$pdf")
 src="${BANKSTMT_STUB_JSON:-$dir/stub-output.json}"
 if [ -z "$out" ] || [ ! -f "$src" ]; then

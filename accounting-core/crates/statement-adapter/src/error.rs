@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use accounting_kernel::v2::Error as KernelError;
+use accounting_kernel::v2::{date_gap, days_apart, is_adjacent, Error as KernelError};
 
 /// One account in a statement file failed. The import wrote nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,28 +13,85 @@ pub struct AccountFault {
     pub period_start: String,
     pub period_end: String,
     pub column: &'static str,
-    /// For `column=chain`: the balances that did not connect. Never part of
-    /// `Display`, so amounts stay out of logs and messages.
-    pub chain: Option<ChainDetail>,
 }
 
-/// Why a statement did not chain onto the account's history: its opening
-/// balance is not the closing of the latest statement on file that ends
-/// before this one starts. Amounts are minor units in the stored sign
-/// (deposit: held; card and loan: owed).
+/// Which side of the statement being imported a chain pair is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainSide {
+    /// Between the previous stored statement and this one.
+    Before,
+    /// Between this statement and the next stored one (an earlier statement
+    /// imported out of order).
+    After,
+}
+
+/// What a pair of statements is under ADR 0014.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainKind {
+    /// Adjacent (the later starts within 7 days of the earlier end) and the
+    /// later opening is not the earlier closing: an account issue to resolve.
+    BalanceMismatch,
+    /// More than 7 days apart: information only (the uncovered dates and the
+    /// net movement still to account for), gone once statements fill it.
+    CoverageGap,
+}
+
+/// A pair in an account's statement chain that importing would leave as a
+/// balance mismatch (an account issue) or a coverage gap (ADR 0014). Not an
+/// error: the statement still imports. Amounts are minor units in the stored
+/// sign (deposit: held; card and loan: owed) and are never part of a message
+/// or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainDetail {
-    /// End of the latest stored statement before this one.
+    pub kind: ChainKind,
+    pub side: ChainSide,
+    /// End and closing of the earlier statement of the pair.
     pub prior_period_end: String,
     pub prior_closing_minor: i64,
-    /// This statement's period start and opening balance.
+    /// Start and opening of the later statement of the pair.
     pub period_start: String,
     pub opening_minor: i64,
-    /// True when the statement printed no opening and it was computed from
-    /// the closing and the transactions.
-    pub opening_computed: bool,
+    /// `printed`, `computed` (the file printed no opening) or `derived`
+    /// (from the stored transactions dated in a stored statement's period).
+    pub opening_source: String,
     /// Days between the two periods, `(first, last)` inclusive, if any.
     pub gap: Option<(String, String)>,
+    /// Days from the earlier end to the later start (1 = back to back).
+    pub days_apart: i64,
+}
+
+impl ChainDetail {
+    /// The pair as ADR 0014 sees it: a balance mismatch when adjacent and the
+    /// balances differ, a coverage gap when more than 7 days apart, else
+    /// nothing to report.
+    pub fn classify(
+        side: ChainSide,
+        prior_period_end: &str,
+        prior_closing_minor: i64,
+        period_start: &str,
+        opening_minor: i64,
+        opening_source: &str,
+    ) -> Option<Self> {
+        let kind = if is_adjacent(prior_period_end, period_start) {
+            if prior_closing_minor == opening_minor {
+                return None;
+            }
+            ChainKind::BalanceMismatch
+        } else {
+            ChainKind::CoverageGap
+        };
+        Some(Self {
+            kind,
+            side,
+            prior_period_end: prior_period_end.to_string(),
+            prior_closing_minor,
+            period_start: period_start.to_string(),
+            opening_minor,
+            opening_source: opening_source.to_string(),
+            gap: date_gap(prior_period_end, period_start),
+            days_apart: days_apart(prior_period_end, period_start).unwrap_or(0),
+        })
+    }
 }
 
 /// A failed import wrote nothing for that file.
@@ -61,31 +118,7 @@ impl ImportError {
             period_start: period_start.to_string(),
             period_end: period_end.to_string(),
             column,
-            chain: None,
         }])
-    }
-
-    pub fn chain(
-        account_key: &str,
-        period_start: &str,
-        period_end: &str,
-        detail: ChainDetail,
-    ) -> Self {
-        Self::Accounts(vec![AccountFault {
-            account_key: account_key.to_string(),
-            period_start: period_start.to_string(),
-            period_end: period_end.to_string(),
-            column: "chain",
-            chain: Some(detail),
-        }])
-    }
-
-    /// The chain detail of the first fault, if it is a chain fault.
-    pub fn chain_detail(&self) -> Option<&ChainDetail> {
-        match self {
-            Self::Accounts(faults) => faults.iter().find_map(|fault| fault.chain.as_ref()),
-            _ => None,
-        }
     }
 
     pub fn kernel(err: KernelError) -> Self {

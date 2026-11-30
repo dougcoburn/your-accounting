@@ -417,14 +417,40 @@ sqlite3 -bail "$M1" "PRAGMA foreign_keys=ON; INSERT INTO financial_accounts(id,n
 if { echo "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON; BEGIN;"; cat docs/schema-v2-migration-2.sql; echo "COMMIT; PRAGMA legacy_alter_table=OFF;"; } | sqlite3 -bail "$M1"; then
   echo "PASS  migration 2 applies to a migration-1 database"; pass=$((pass+1))
 else echo "FAIL  migration 2 did not apply"; fail=$((fail+1)); fi
+if { echo "PRAGMA foreign_keys=ON; BEGIN;"; cat docs/schema-v2-migration-3.sql; echo "COMMIT;"; } | sqlite3 -bail "$M1"; then
+  echo "PASS  migration 3 applies after migration 2"; pass=$((pass+1))
+else echo "FAIL  migration 3 did not apply"; fail=$((fail+1)); fi
 schema_of() { sqlite3 "$1" "SELECT type, name, replace(sql, 'CREATE TABLE \"ledger_accounts\"', 'CREATE TABLE ledger_accounts') FROM sqlite_master ORDER BY type, name;"; }
 FRESH="$(dirname "$DB")/fresh.sqlite"; sqlite3 -bail "$FRESH" < docs/schema-v2.sql
 if [[ "$(schema_of "$M1")" == "$(schema_of "$FRESH")" ]]; then
-  echo "PASS  migration 2 leaves the same schema as a fresh database"; pass=$((pass+1))
-else echo "FAIL  migration 2 schema differs from docs/schema-v2.sql"; fail=$((fail+1)); fi
-if [[ "$(sqlite3 "$M1" "PRAGMA user_version; SELECT count(*) FROM pragma_foreign_key_check; SELECT kind FROM ledger_accounts WHERE id='${P}GXM1'; SELECT tracking_mode FROM financial_accounts WHERE id='${P}FBM1'; SELECT kind FROM ledger_accounts WHERE id='${P}GGM1';")" == $'2\n0\nfixed_asset\nblack_box\ncash' ]]; then
-  echo "PASS  migration 2 keeps migration-1 rows unchanged (user_version 2, no FK errors)"; pass=$((pass+1))
+  echo "PASS  migrations 2 and 3 leave the same schema as a fresh database"; pass=$((pass+1))
+else echo "FAIL  migrated schema differs from docs/schema-v2.sql"; fail=$((fail+1)); fi
+if [[ "$(sqlite3 "$M1" "PRAGMA user_version; SELECT count(*) FROM pragma_foreign_key_check; SELECT kind FROM ledger_accounts WHERE id='${P}GXM1'; SELECT tracking_mode FROM financial_accounts WHERE id='${P}FBM1'; SELECT kind FROM ledger_accounts WHERE id='${P}GGM1';")" == $'3\n0\nfixed_asset\nblack_box\ncash' ]]; then
+  echo "PASS  migrations 2 and 3 keep migration-1 rows unchanged (user_version 3, no FK errors)"; pass=$((pass+1))
 else echo "FAIL  migration 2 changed rows or version"; fail=$((fail+1)); fi
+
+# --- Migration 3 (ADR 0014): statement movements and account issues, mutable side tables
+ok "migration 3 setup: a checking account with three statements (synthetic)" "
+BEGIN;
+INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('${P}FCH3','Checking','checking','USD','transparent','$T');
+INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S301','${P}FCH3','2026-08-01','2026-08-31','${P}C301','$T');
+INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S302','${P}FCH3','2026-09-07','2026-10-06','${P}C301','$T');
+INSERT INTO statements(id,financial_account_id,period_start,period_end,commit_id,recorded_at) VALUES('${P}S303','${P}FCH3','2026-10-15','2026-11-14','${P}C301','$T');
+INSERT INTO commits(id,expected_revision,seq,kind,actor,recorded_at) VALUES('${P}C301',(SELECT coalesce(max(seq),0) FROM commits),(SELECT coalesce(max(seq),0) FROM commits)+1,'import','smoke','$T');
+COMMIT;"
+ok "migration 3: a statement movement is cached and rewritten in place" "
+INSERT INTO statement_movements(statement_id,movement_minor,opening_source,recorded_at) VALUES('${P}S302',500,'printed','$T');
+UPDATE statement_movements SET movement_minor = 600 WHERE statement_id = '${P}S302';"
+rejects "migration 3: a movement needs a stored statement" "FOREIGN KEY constraint failed" "INSERT INTO statement_movements(statement_id,movement_minor,opening_source,recorded_at) VALUES('${P}S3ZZ',1,'printed','$T');"
+rejects "migration 3: a cached movement is printed or computed, never derived" "CHECK constraint failed" "INSERT INTO statement_movements(statement_id,movement_minor,opening_source,recorded_at) VALUES('${P}S301',1,'derived','$T');"
+ok "migration 3: an open balance_mismatch issue between statements exactly 7 days apart" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K301','${P}FCH3','balance_mismatch','${P}S301','${P}S302','2026-08-31','2026-09-07',400,600,'derived','USD','open','$T');"
+rejects "migration 3: statements 8 days apart are a coverage gap, never an issue" "CHECK constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K304','${P}FCH3','balance_mismatch','${P}S302','${P}S303','2026-10-06','2026-10-14',400,600,'printed','USD','open','$T');"
+rejects "migration 3: the pre-release missing_statement kind is gone" "CHECK constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K305','${P}FCH3','missing_statement','${P}S301','${P}S302','2026-08-31','2026-09-07',400,600,'printed','USD','open','$T');"
+rejects "migration 3: one open issue per statement pair" "UNIQUE constraint failed" "INSERT INTO account_issues(id,financial_account_id,kind,prior_statement_id,statement_id,prior_period_end,period_start,prior_closing_minor,opening_minor,opening_source,currency,status,detected_at) VALUES('${P}K302','${P}FCH3','balance_mismatch','${P}S301','${P}S302','2026-08-31','2026-09-07',400,600,'printed','USD','open','$T');"
+rejects "migration 3: resolved needs a note" "CHECK constraint failed" "UPDATE account_issues SET status='resolved', closed_at='$T' WHERE id='${P}K301';"
+ok "migration 3: the owner resolves an open issue with a note" "UPDATE account_issues SET status='resolved', closed_at='$T', resolution_note='corrected statement' WHERE id='${P}K301';"
+rejects "migration 3: a resolved issue is never reopened" "never reopened or changed" "UPDATE account_issues SET status='open', closed_at=NULL, resolution_note=NULL WHERE id='${P}K301';"
+rejects "migration 3: issues are never deleted" "never deleted" "DELETE FROM account_issues WHERE id='${P}K301';"
 
 # --- PR 19 fix 1: a connection with foreign_keys OFF can leave an unsealed row; doctor finds it
 if sqlite3 -bail "$DB" "PRAGMA foreign_keys=OFF;" "INSERT INTO user_grants(id,user_id,role,commit_id,recorded_at) VALUES('${P}6G0F','${P}H0MF','viewer','${P}CZZZ','$T');" 2>&1; then
