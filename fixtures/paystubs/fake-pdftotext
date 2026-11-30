@@ -1,0 +1,20 @@
+#!/bin/sh
+# synthetic pdftotext stub for tests. Called as: fake-pdftotext -layout
+# -enc UTF-8 <pdf> -. A PDF whose name contains "paystub" gets the committed
+# synthetic paystub text (or PAYSTUB_TEXT); "paystub-broken" gets that text
+# with net pay altered; anything else gets non-paystub text.
+set -eu
+pdf=""
+for arg in "$@"; do
+  case "$arg" in
+    *.pdf|*.PDF) pdf="$arg" ;;
+  esac
+done
+dir=$(dirname "$0")
+src="${PAYSTUB_TEXT:-$dir/synthetic-paystub.txt}"
+case "$pdf" in
+  *no-text*) exit 1 ;;
+  *paystub-broken*) sed 's/5555.00/5550.00/' "$src" ;;
+  *paystub*) cat "$src" ;;
+  *) echo "Statement period" ;;
+esac

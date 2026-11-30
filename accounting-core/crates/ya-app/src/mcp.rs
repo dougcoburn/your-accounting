@@ -3,10 +3,16 @@
 //!
 //! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (MCP stdio).
 //! Stdout carries protocol messages only. Nothing is logged per request; the
-//! binary writes one startup line to stderr. Tool results carry counts,
-//! dates, account names, kinds and last 4 only: never a description, an
-//! amount, or more than the last 4 digits of a number. Paths must be inside
-//! the allowlisted import roots. No network.
+//! binary writes one startup line to stderr. Tool results go only to the
+//! owner's own agent: they carry counts, dates, account names, kinds and
+//! last 4, and the amounts a problem or a paystub needs, but never a
+//! transaction description or more than the last 4 digits of a number.
+//! Nothing with an amount goes to stderr or a log. Paths must be inside the
+//! allowlisted import roots. No network.
+//!
+//! Paystub PDFs (earnings statements, detected from their text layer) are a
+//! second document kind in the same scan and import: they need no account
+//! mapping and are stored as evidence (see [`crate::paystubs`]).
 //!
 //! Hand-rolled on `serde_json` rather than the `rmcp` SDK: this binary is
 //! synchronous and std-only, and the server needs `initialize`, `ping`,
@@ -26,6 +32,8 @@ use crate::intake::{
     bad_root_message, create_and_map, discover, import, map_existing, refuse_pass_through,
     resolve_section, scan, Candidate, Format, ImportState, Roots, ScannedFile, SectionTarget,
 };
+use crate::paystub_json::{add_paystubs, stored_json};
+use crate::paystubs::{map_label, partition, process, stored};
 use crate::registry::RegisteredEntity;
 use crate::relocate::move_account;
 use crate::routing::{RoutedFile, SectionStatus};
@@ -48,6 +56,9 @@ pub struct Server {
     pub roots: Roots,
     /// Extractor override (tests use the synthetic stub).
     pub bankstmt_cmd: Option<String>,
+    /// Text extractor for paystub detection. `None`: `YA_PDFTOTEXT`, then
+    /// `pdftotext`.
+    pub pdftotext_cmd: Option<String>,
 }
 
 impl Server {
@@ -56,6 +67,7 @@ impl Server {
             books: Books::new(data_dir),
             roots,
             bankstmt_cmd: None,
+            pdftotext_cmd: None,
         }
     }
 
@@ -175,6 +187,8 @@ impl Server {
             "map_account" => self.map_account(args),
             "import_statements" => self.import_statements(args),
             "move_account" => self.move_account(args),
+            "list_paystubs" => self.list_paystubs(args),
+            "map_paystub_label" => self.map_paystub_label(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -302,8 +316,11 @@ impl Server {
 
     fn scan_statements(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
         let (files, ignored) = self.candidates(args)?;
+        let (paystubs, files) = partition(&files, self.pdftotext_cmd.as_deref());
         let scanned = scan(&self.books, &files, self.bankstmt_cmd.as_deref())?;
-        Ok(self.with_root_warnings(scan_json(&scanned, ignored)))
+        let mut value = scan_json(&scanned, ignored);
+        add_paystubs(&mut value, &process(&self.books, &paystubs, false)?);
+        Ok(self.with_root_warnings(value))
     }
 
     fn section_arg(&self, args: &Map<String, Value>) -> Result<Option<SectionRef>, AppError> {
@@ -421,14 +438,45 @@ impl Server {
 
     fn import_statements(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
         let (files, ignored) = self.candidates(args)?;
+        let (paystubs, files) = partition(&files, self.pdftotext_cmd.as_deref());
         if flag(args, "dry_run")? {
             let scanned = scan(&self.books, &files, self.bankstmt_cmd.as_deref())?;
             let mut value = scan_json(&scanned, ignored);
+            add_paystubs(&mut value, &process(&self.books, &paystubs, false)?);
             value["dry_run"] = json!(true);
             return Ok(self.with_root_warnings(value));
         }
         let routed = import(&self.books, &files, self.bankstmt_cmd.as_deref())?;
-        Ok(self.with_root_warnings(import_json(&files, &routed, ignored)))
+        let mut value = import_json(&files, &routed, ignored);
+        add_paystubs(&mut value, &process(&self.books, &paystubs, true)?);
+        Ok(self.with_root_warnings(value))
+    }
+
+    /// Stored paystubs, newest first, re-checked against the current label
+    /// map.
+    fn list_paystubs(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => 50,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| (1..=500).contains(n))
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| AppError::new("limit", "limit must be 1 to 500"))?,
+        };
+        Ok(stored_json(&stored(&self.books, limit)?))
+    }
+
+    /// Map a paystub line label to a recipe role in the owner's local map.
+    fn map_paystub_label(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let section = text(args, "section")?;
+        let label = text(args, "label")?;
+        let role = text(args, "role")?;
+        map_label(&self.books, section, label, role)?;
+        Ok(json!({
+            "mapped_label": { "section": section, "label": label, "role": role },
+            "map_file": "local/paystub-labels.toml (in the data directory, never committed)",
+            "next_step": "Stored stubs pick this up at once: list_paystubs (or scan the file again) shows them re-checked.",
+        }))
     }
 
     /// Reuses `ya serve`'s move (`relocate::move_account`): the account, its
@@ -796,7 +844,7 @@ pub fn tools() -> Value {
         {
             "name": "scan_statements",
             "title": "Scan statements",
-            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. A would_fail chain problem carries problem.chain (previous statement's period end and closing, this statement's opening, the difference, any missing_period, reason, explanation, next_step); an unsupported file error carries reason, explanation and next_step.",
+            "description": "Doesn't change your books. Paystub PDFs (payroll earnings statements, detected from the text layer) come back as files with document_kind paystub: no account mapping, each stub with pay date, period, gross, net, deposit legs (linked by last 4 to a deposit account when exactly one matches), recipe_ready, issues (gross - taxes - deductions != net, deposit legs != net) and warnings (unmapped_label: offer map_paystub_label), and status ready, already_imported or would_revise. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. A would_fail chain problem carries problem.chain (previous statement's period end and closing, this statement's opening, the difference, any missing_period, reason, explanation, next_step); an unsupported file error carries reason, explanation and next_step.",
             "inputSchema": { "type": "object", "properties": scan_props, "additionalProperties": false },
             "annotations": read_only,
         },
@@ -839,7 +887,7 @@ pub fn tools() -> Value {
         {
             "name": "import_statements",
             "title": "Import statements",
-            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. A chain failure writes nothing for that section and carries the same problem.chain detail as the scan.",
+            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Paystub stubs are stored as evidence (not posted: the paycheck recipe is not built yet), deduplicated: imported, already_imported, or revised when the same paycheck was reprinted differently. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. A chain failure writes nothing for that section and carries the same problem.chain detail as the scan.",
             "inputSchema": { "type": "object", "properties": import_props, "additionalProperties": false },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
@@ -859,6 +907,33 @@ pub fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
         },
+        {
+            "name": "list_paystubs",
+            "title": "List stored paystubs",
+            "description": "Stored paystub evidence, newest pay date first, each re-checked against the current label map: pay date, period, gross, net, recipe_ready, issues, warnings, deposit legs and the paycheck_gross_to_net input when ready. Nothing is posted to any entity's books.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Default 50." } },
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "map_paystub_label",
+            "title": "Map paystub label",
+            "description": "Give a paystub line label (from an unmapped_label warning, or to correct a guess such as the Roth 401k or employee HSA label) its paycheck_gross_to_net role, in the owner's local label map. Only with the owner's answer. Roles by section: earnings: earnings_regular, earnings_bonus, earnings_overtime, earnings_other; taxes: tax_federal, tax_medicare, tax_social_security, tax_state, tax_local, tax_other; deductions: pre_tax_401k, roth_401k, hsa_employee, benefit_expense, other_deduction; employer_paid (memo lines): hsa_employer, employer_401k, employer_paid. The owner's HSA treatment preference does not change parsing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "section": { "type": "string", "enum": ["earnings", "taxes", "deductions", "employer_paid"] },
+                    "label": { "type": "string", "minLength": 1, "maxLength": 120, "description": "The label as the warning shows it (without the trailing * or filing-status suffix). A * matches any text." },
+                    "role": { "type": "string" },
+                },
+                "required": ["section", "label", "role"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
     ])
 }
 
@@ -866,7 +941,7 @@ fn prompts() -> Value {
     json!([{
         "name": "import_statements_workflow",
         "title": "Import a folder of statements",
-        "description": "Walk a statement folder with the owner: scan, ask only what cannot be inferred, map, import.",
+        "description": "Walk a folder of statements and paystubs with the owner: scan, ask only what cannot be inferred, map, import.",
         "arguments": [{ "name": "folder", "description": "Folder to import, inside an import root.", "required": false }],
     }])
 }

@@ -19,10 +19,13 @@ use crate::error::AppError;
 use crate::extractor_map::{map_path, ExtractorMap};
 use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
+use crate::intake::{Candidate, Format};
 use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
+use crate::paystubs::{partition, process, PaystubFile, StubStatus};
 use crate::registry::{legacy_db_present, valid_slug, RegisteredEntity, Registry, LEGACY_DB_FILE};
 use crate::relocate::move_account;
 use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
+use crate::scan_detail::money;
 use crate::service::{Books, STATEMENT_KINDS};
 
 pub struct App {
@@ -31,6 +34,9 @@ pub struct App {
     /// Extractor override (tests use the synthetic stub). `None` follows the
     /// usual order: `BANKSTMT_CMD`, `bankstmt_cmd`, `bankstmt`, `uv run`.
     pub bankstmt_cmd: Option<String>,
+    /// Text extractor for paystub detection. `None`: `YA_PDFTOTEXT`, then
+    /// `pdftotext`.
+    pub pdftotext_cmd: Option<String>,
 }
 
 type Form = Vec<(String, String)>;
@@ -63,6 +69,7 @@ impl App {
             data_dir: data_dir.into(),
             port,
             bankstmt_cmd: None,
+            pdftotext_cmd: None,
         }
     }
 
@@ -697,23 +704,40 @@ already-extracted <code>bank-statement</code> JSON is imported directly. Files s
         message: Option<(String, bool)>,
     ) -> Result<Response, AppError> {
         let config = self.ensure_config()?;
-        let paths: Vec<PathBuf> = files
+        let candidates: Vec<Candidate> = files
             .iter()
-            .map(|name| self.data_dir.join("inbox").join(name))
+            .map(|name| {
+                let path = self.data_dir.join("inbox").join(name);
+                let format = Format::of(&path).unwrap_or(Format::Unsupported);
+                Candidate { path, format }
+            })
             .collect();
+        // Paystub PDFs need no account mapping: stored as evidence.
+        let (paystubs, statements) = partition(&candidates, self.pdftotext_cmd.as_deref());
+        let paths: Vec<PathBuf> = statements.into_iter().map(|c| c.path).collect();
         let default_slug = default.map(|entity| entity.slug.as_str());
-        let results = import_routed(
-            &self.data_dir,
-            &config,
-            default_slug,
-            &paths,
-            self.bankstmt_cmd.as_deref(),
-        )?;
+        let results = if paths.is_empty() {
+            Vec::new()
+        } else {
+            import_routed(
+                &self.data_dir,
+                &config,
+                default_slug,
+                &paths,
+                self.bankstmt_cmd.as_deref(),
+            )?
+        };
+        let stubs = process(&self.books(), &paystubs, true)?;
         let mut body = String::from("<h1>Import results</h1>");
         if let Some((text, error)) = &message {
             body.push_str(&notice(text, *error));
         }
-        body.push_str(&results_table(&results));
+        if !results.is_empty() {
+            body.push_str(&results_table(&results));
+        }
+        if !stubs.is_empty() {
+            body.push_str(&paystubs_table(&stubs));
+        }
         if results.iter().any(RoutedFile::has_unmapped) {
             let entities = self.entity_options(default_slug, None)?;
             let accounts = self.all_accounts()?;
@@ -1055,6 +1079,90 @@ fn section_cell(section: &SectionResult) -> String {
         ),
         SectionStatus::Failed { column, message } => failure_cell(column, message),
     }
+}
+
+/// Paystubs from an upload: one row per stub, stored as evidence.
+fn paystubs_table(files: &[PaystubFile]) -> String {
+    let mut rows = String::new();
+    for file in files {
+        let name = file
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file");
+        if let Some((column, message)) = &file.error {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td colspan=\"5\">{}</td></tr>",
+                esc(name),
+                failure_cell(column, message)
+            ));
+            continue;
+        }
+        for stub in &file.stubs {
+            let printed = &stub.checked.printed;
+            let status = match stub.status {
+                StubStatus::Imported | StubStatus::Revised => {
+                    format!("<span class=\"ok\">{}</span>", stub.status.as_str())
+                }
+                other => format!("<span class=\"skip\">{}</span>", other.as_str()),
+            };
+            let mut notes = Vec::new();
+            for issue in &stub.checked.issues {
+                notes.push(format!(
+                    "<span class=\"err\">{}</span> {}",
+                    esc(issue.code),
+                    esc(&issue.explanation)
+                ));
+            }
+            for warning in &stub.checked.warnings {
+                let label = warning
+                    .label
+                    .as_deref()
+                    .map(|label| format!(" ({})", esc(label)))
+                    .unwrap_or_default();
+                notes.push(format!(
+                    "<span class=\"warn\">{}</span>{label}",
+                    esc(warning.code)
+                ));
+            }
+            if notes.is_empty() {
+                notes.push(
+                    "<span class=\"ok\">adds up; every line has a recipe role</span>".to_string(),
+                );
+            }
+            let legs: Vec<String> = stub
+                .checked
+                .lines
+                .iter()
+                .filter(|line| line.line.section == paystub_adapter::Section::Distribution)
+                .zip(stub.links.iter())
+                .map(|(line, links)| {
+                    let last4 = line.line.account_last4.as_deref().unwrap_or("????");
+                    match links.as_slice() {
+                        [one] => format!("••{} → {}", esc(last4), esc(&one.name)),
+                        [] => format!("••{} (no account)", esc(last4)),
+                        _ => format!("••{} (several accounts)", esc(last4)),
+                    }
+                })
+                .collect();
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}<br><span class=\"muted\">{} to {}</span></td><td>{}</td><td>{}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td></tr>",
+                esc(name),
+                esc(&printed.pay_date),
+                esc(&printed.period_start),
+                esc(&printed.period_end),
+                printed.net.current_minor.map(money).unwrap_or_default(),
+                status,
+                if stub.checked.recipe_ready() { "recipe-ready" } else { "not recipe-ready" },
+                legs.join("<br>"),
+                notes.join("<br>"),
+            ));
+        }
+    }
+    format!(
+        "<section><h2>Paystubs</h2><p class=\"muted\">Earnings statements need no account mapping. They are stored as evidence; posting through the paycheck recipe is not built yet. Unmapped labels go in <code>local-data/local/paystub-labels.toml</code>.</p>\
+<table><tr><th>File</th><th>Pay date</th><th>Net pay</th><th>Result</th><th>Deposits</th><th>Checks</th></tr>{rows}</table></section>"
+    )
 }
 
 fn results_table(results: &[RoutedFile]) -> String {

@@ -13,7 +13,11 @@
 //!   harnesses: scan a statement folder, map accounts, import. Paths are
 //!   limited to allowlisted import roots.
 //!
-//! Nothing here logs statement text, descriptions, or amounts.
+//! - [`paystubs`] and [`paystub_json`]: paystub PDFs (earnings statements)
+//!   as a second document kind: detected from the text layer, no account
+//!   mapping, stored as append-only evidence in `<data>/paystubs.sqlite`.
+//!
+//! Nothing here logs statement or paystub text, descriptions, or amounts.
 
 pub mod accounts;
 pub mod error;
@@ -24,6 +28,8 @@ pub mod institutions;
 pub mod intake;
 pub mod mcp;
 pub mod multipart;
+pub mod paystub_json;
+pub mod paystubs;
 pub mod registry;
 pub mod relocate;
 pub mod routing;
