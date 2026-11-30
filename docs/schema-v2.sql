@@ -1,5 +1,5 @@
 -- =============================================================================
--- your-accounting kernel schema v2 (migration 2)
+-- your-accounting kernel schema v2 (migration 3)
 -- =============================================================================
 -- Status: Proposed (U15, 2026-11-22). Replaces docs/schema-v0.2.sql.
 -- U17 (2026-11-26): adds kernel_state and commits.kind 'freeze' (kernel spec §3.13).
@@ -11,10 +11,15 @@
 -- 'other_asset' for the financial kinds other_asset (no longer fixed_asset)
 -- and gift_card (no longer cash); fixed_asset is real estate and vehicles only; black box is for
 -- cash accounts only (ADR 0005 amendment 2026-11-29). This file is the full
--- schema for a NEW database (user_version 2). An existing migration-1 database
+-- schema for a NEW database (user_version 3). An existing migration-1 database
 -- is upgraded by docs/schema-v2-migration-2.sql, which the kernel applies on
 -- open; it must leave the same schema as this file (kernel test
 -- migration_2_matches_the_fresh_schema).
+-- Migration 3 (2026-11-29, owner decision after PR 93): statement chain breaks
+-- no longer block an import. Two mutable side tables, statement_openings and
+-- account_issues (ADR 0014), record each statement's opening and every open,
+-- cleared or resolved break. A migration-2 database is upgraded by
+-- docs/schema-v2-migration-3.sql (kernel test migration_3_matches_the_fresh_schema).
 --
 -- Applies:
 --   ADR 0002 + amendment  append-only journal; recorded_at, reverses_id, and a
@@ -69,7 +74,7 @@
 -- =============================================================================
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE schema_migrations (
     version     INTEGER PRIMARY KEY CHECK (version >= 1),
@@ -1110,6 +1115,67 @@ JOIN journal_postings p ON p.id = po.posting_id JOIN accounting_events e ON e.id
 WHERE e.superseded_by IS NULL AND e.reverses_id IS NULL
   AND NOT EXISTS (SELECT 1 FROM observation_voids v WHERE v.observation_id = po.observation_id)
 GROUP BY po.observation_id HAVING count(*) > 1;
+
+-- -----------------------------------------------------------------------------
+-- 10. Statement chain review: mutable side tables (ADR 0014, migration 3)
+-- -----------------------------------------------------------------------------
+-- Statement openings: the opening balance each imported statement printed
+-- (or that was computed from its closing and transactions). The kernel keeps
+-- only closings (balance_assertions); the opening is what the chain check
+-- compares with the previous statement's closing, and it is needed again when
+-- an earlier statement arrives later. A cache of the statement file, not a
+-- fact: re-importing the file rewrites it (ADR 0014).
+CREATE TABLE statement_openings (
+    statement_id   TEXT PRIMARY KEY REFERENCES statements(id),
+    opening_minor  INTEGER NOT NULL,
+    opening_source TEXT NOT NULL CHECK (opening_source IN ('printed','computed')),
+    recorded_at    TEXT NOT NULL CHECK (recorded_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z')
+) STRICT;
+-- Account issues: a break in an account's statement chain between two
+-- consecutive statements (the earlier one's closing is not the later one's
+-- opening). Review state, derived from statements and openings plus the
+-- owner's resolution; a mutable side table, never a journal row (ADR 0014).
+-- An issue is never deleted: it is 'open', 'cleared' (the chain ties again,
+-- for example a missing statement was imported) or 'resolved' by the owner
+-- with a note. Balances are signed like balance_assertions.balance_minor.
+CREATE TABLE account_issues (
+    id                   TEXT PRIMARY KEY CHECK (length(id) = 26 AND id NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*'),
+    financial_account_id TEXT NOT NULL REFERENCES financial_accounts(id),
+    kind                 TEXT NOT NULL CHECK (kind IN ('missing_statement','balance_mismatch')),
+    prior_statement_id   TEXT NOT NULL REFERENCES statements(id),
+    statement_id         TEXT NOT NULL REFERENCES statements(id),
+    prior_period_end     TEXT NOT NULL CHECK (date(prior_period_end) IS prior_period_end),
+    period_start         TEXT NOT NULL CHECK (date(period_start) IS period_start),
+    gap_start            TEXT CHECK (gap_start IS NULL OR date(gap_start) IS gap_start),
+    gap_end              TEXT CHECK (gap_end IS NULL OR date(gap_end) IS gap_end),
+    prior_closing_minor  INTEGER NOT NULL,
+    opening_minor        INTEGER NOT NULL,
+    opening_source       TEXT NOT NULL CHECK (opening_source IN ('printed','computed')),
+    currency             TEXT NOT NULL CHECK (length(currency) = 3 AND currency NOT GLOB '*[^A-Z]*'),
+    status               TEXT NOT NULL CHECK (status IN ('open','cleared','resolved')),
+    detected_at          TEXT NOT NULL CHECK (detected_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
+    closed_at            TEXT CHECK (closed_at IS NULL OR closed_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
+    resolution_note      TEXT CHECK (resolution_note IS NULL OR length(resolution_note) BETWEEN 1 AND 500),
+    CHECK (prior_statement_id <> statement_id),
+    CHECK (prior_period_end < period_start),
+    CHECK ((gap_start IS NULL) = (gap_end IS NULL)),
+    CHECK (gap_start IS NULL OR gap_start <= gap_end),
+    CHECK ((kind = 'missing_statement') = (gap_start IS NOT NULL)),
+    CHECK ((status = 'open') = (closed_at IS NULL)),
+    CHECK ((status = 'resolved') = (resolution_note IS NOT NULL))
+) STRICT;
+CREATE INDEX account_issues_account ON account_issues(financial_account_id, status);
+CREATE UNIQUE INDEX account_issues_one_open ON account_issues(prior_statement_id, statement_id) WHERE status = 'open';
+CREATE TRIGGER account_issues_no_delete BEFORE DELETE ON account_issues
+BEGIN SELECT RAISE(ABORT, 'ADR 0014: account issues are cleared or resolved, never deleted'); END;
+CREATE TRIGGER account_issues_closed_stays_closed BEFORE UPDATE ON account_issues
+WHEN OLD.status <> 'open'
+BEGIN SELECT RAISE(ABORT, 'ADR 0014: a cleared or resolved issue is never reopened or changed'); END;
+CREATE TRIGGER account_issues_identity_fixed BEFORE UPDATE ON account_issues
+WHEN NEW.id IS NOT OLD.id OR NEW.financial_account_id IS NOT OLD.financial_account_id
+  OR NEW.prior_statement_id IS NOT OLD.prior_statement_id OR NEW.statement_id IS NOT OLD.statement_id
+  OR NEW.detected_at IS NOT OLD.detected_at
+BEGIN SELECT RAISE(ABORT, 'ADR 0014: an issue keeps its account, statements and detection time'); END;
 
 -- =============================================================================
 -- NOT ENFORCED HERE (commit validator U19 / doctor U21 / application)

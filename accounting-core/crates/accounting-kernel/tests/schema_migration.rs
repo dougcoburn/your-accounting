@@ -1,5 +1,6 @@
-//! Schema migration 2 (docs/schema-v2-migration-2.sql) against the
-//! migration-1 schema kept as a prior-version fixture. Synthetic values only.
+//! Schema migrations 2 and 3 (docs/schema-v2-migration-2.sql,
+//! docs/schema-v2-migration-3.sql) against the migration-1 and migration-2
+//! schemas kept as prior-version fixtures. Synthetic values only.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use accounting_kernel::v2::{
 use rusqlite::Connection;
 
 const MIGRATION_1: &str = include_str!("fixtures/schema-v2-at-migration-1.sql");
+const MIGRATION_2: &str = include_str!("fixtures/schema-v2-at-migration-2.sql");
 const T: &str = "2026-01-02T03:04:05Z";
 const P: &str = "01J0000000000000000000";
 
@@ -114,7 +116,13 @@ fn migration_2_matches_the_fresh_schema() {
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("rows");
-    assert_eq!(applied, vec![(2, "2026-11-29T10:00:00Z".to_string())]);
+    assert_eq!(
+        applied,
+        vec![
+            (2, "2026-11-29T10:00:00Z".to_string()),
+            (3, "2026-11-29T10:00:00Z".to_string())
+        ]
+    );
     // A second open is a no-op.
     drop(open(&upgraded).expect("reopen"));
     let conn = Connection::open(&upgraded).expect("open");
@@ -123,7 +131,7 @@ fn migration_2_matches_the_fresh_schema() {
             row.get(0)
         })
         .expect("count");
-    assert_eq!(rows, 1);
+    assert_eq!(rows, 2);
     for path in [fresh, upgraded] {
         let _ = std::fs::remove_file(path);
     }
@@ -254,7 +262,7 @@ fn a_newer_schema_is_never_opened_for_writing() {
     drop(open(&path).expect("fresh"));
     Connection::open(&path)
         .expect("open")
-        .execute_batch("PRAGMA user_version = 3")
+        .execute_batch("PRAGMA user_version = 4")
         .expect("bump");
     let err = open(&path).map(|_| ()).expect_err("refused");
     assert_eq!(err.code, Code::StorageFault);
@@ -275,4 +283,48 @@ fn fresh_entity_setup_still_works() {
     tx.commit().expect("commit");
     drop(kernel);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn migration_3_matches_the_fresh_schema_and_keeps_rows() {
+    let fresh = temp("fresh3");
+    drop(open(&fresh).expect("fresh"));
+    let path = temp("upgrade3");
+    {
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(MIGRATION_2).expect("schema m2");
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON;
+             BEGIN;
+             INSERT INTO entity(id,party_id,name,created_at) VALUES('{P}ENT1','{P}PTY1','Example Household','{T}');
+             INSERT INTO financial_accounts(id,name,kind,currency,tracking_mode,created_at) VALUES('{P}FCK1','Example Checking','checking','USD','transparent','{T}');
+             INSERT INTO commits(id,expected_revision,seq,kind,actor,recorded_at) VALUES('{P}C001',0,1,'setup','test','{T}');
+             COMMIT;"
+        ))
+        .expect("rows");
+        assert_eq!(user_version(&conn), 2);
+    }
+    drop(open(&path).expect("migrate"));
+    assert_eq!(schema_text(&path), schema_text(&fresh));
+    let conn = Connection::open(&path).expect("open");
+    assert_eq!(user_version(&conn), SCHEMA_VERSION);
+    let applied: Vec<i64> = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(applied, vec![3]);
+    let name: String = conn
+        .query_row("SELECT name FROM financial_accounts", [], |row| row.get(0))
+        .expect("kept");
+    assert_eq!(name, "Example Checking");
+    let issues: i64 = conn
+        .query_row("SELECT count(*) FROM account_issues", [], |row| row.get(0))
+        .expect("table");
+    assert_eq!(issues, 0);
+    for path in [fresh, path] {
+        let _ = std::fs::remove_file(path);
+    }
 }

@@ -869,7 +869,7 @@ fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
 }
 
 #[test]
-fn chain_errors_are_reported_per_file() {
+fn chain_breaks_import_and_are_resolved_on_the_accounts_page() {
     let tmp = Tmp::new("chain");
     let app = app(tmp.path());
     let slug = create_entity(&app, "Example Household");
@@ -894,8 +894,22 @@ fn chain_errors_are_reported_per_file() {
         ],
     )
     .body_text();
-    assert!(html.contains(">imported<"), "{html}");
-    assert!(html.contains("column=chain"), "{html}");
+    assert!(!html.contains("column=chain"), "{html}");
+    assert_eq!(html.matches(">imported<").count(), 2, "{html}");
+    assert!(html.contains("1 issue(s) recorded"), "{html}");
+
+    let page = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(page.contains("<h2>Open issues</h2>"), "{page}");
+    assert!(page.contains("balance_mismatch"), "{page}");
+    let marker = "/issues/";
+    let start = page.find(marker).expect("resolve form") + marker.len();
+    let id = &page[start..start + page[start..].find('/').unwrap()];
+    let action = format!("/e/{slug}/issues/{id}/resolve");
+    let refused = post_form(&app, &action, &[("note", " ")]).body_text();
+    assert!(refused.contains("Write a note"), "{refused}");
+    let resolved = post_form(&app, &action, &[("note", "Restated by the bank.")]).body_text();
+    assert!(resolved.contains("Issue resolved."), "{resolved}");
+    assert!(!resolved.contains("<h2>Open issues</h2>"), "{resolved}");
 }
 
 #[test]

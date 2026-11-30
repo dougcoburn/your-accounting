@@ -16,20 +16,26 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+use accounting_kernel::v2::Code;
 use serde_json::{json, Map, Value};
-use statement_adapter::UnsupportedDetail;
+use statement_adapter::{is_placeholder_key, UnmappedHeading, UnsupportedDetail};
 
 use crate::accounts::{display_key, list_accounts, AccountForm, AccountListing, KINDS};
 use crate::error::AppError;
+use crate::extractor_map::{map_path, ExtractorMap};
 use crate::institutions::institution_for;
 use crate::intake::{
     bad_root_message, create_and_map, discover, import, map_existing, refuse_pass_through,
     resolve_section, scan, Candidate, Format, ImportState, Roots, ScannedFile, SectionTarget,
 };
+use crate::registry::normalize_heading_ref;
 use crate::registry::RegisteredEntity;
 use crate::relocate::move_account;
 use crate::routing::{RoutedFile, SectionStatus};
-use crate::scan_detail::{chain_json, unsupported_format_json, unsupported_json};
+use crate::scan_detail::{
+    account_owed, chain_json, heading_json, issue_json, statement_owed, sync_json,
+    unsupported_format_json, unsupported_json,
+};
 use crate::service::Books;
 
 /// Newest first. A client asking for one of these gets it back; otherwise
@@ -175,6 +181,9 @@ impl Server {
             "map_account" => self.map_account(args),
             "import_statements" => self.import_statements(args),
             "move_account" => self.move_account(args),
+            "resolve_account_issue" => self.resolve_account_issue(args),
+            "map_heading" => self.map_heading(args),
+            "ignore_heading" => self.ignore_heading(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -431,6 +440,95 @@ impl Server {
         Ok(self.with_root_warnings(import_json(&files, &routed, ignored)))
     }
 
+    /// The owner accepts an open statement chain issue, with a note
+    /// (ADR 0014). It stays in the account's history as resolved.
+    fn resolve_account_issue(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let entity = text(args, "entity")?;
+        let issue_id = text(args, "issue_id")?;
+        // A blank note reaches the kernel, which refuses it as `note`.
+        let note = args.get("note").and_then(Value::as_str).unwrap_or("");
+        let (entity, mut kernel) = self.books.entity_kernel(entity)?;
+        let issue = match kernel.resolve_account_issue(issue_id, note) {
+            Ok(issue) => issue,
+            Err(err) => {
+                return Err(match (err.code, err.token) {
+                    (Code::UnknownTarget, _) => {
+                        AppError::new("issue", "no issue with that id in this entity")
+                    }
+                    (_, Some("note")) => {
+                        AppError::new("note", "give the owner's note (1 to 500 characters)")
+                    }
+                    (_, Some("not_open")) => {
+                        AppError::new("issue", "that issue is already cleared or resolved")
+                    }
+                    _ => AppError::from(err),
+                })
+            }
+        };
+        let owed = kernel
+            .financial_account(&issue.financial_account_id)
+            .ok()
+            .flatten()
+            .is_some_and(|account| account_owed(&account.kind));
+        Ok(json!({ "entity": entity.slug, "issue": issue_json(&issue, owed) }))
+    }
+
+    /// Add an unmapped heading to the extractor's map (the same edit as
+    /// `ya serve`'s Extractor map page), so the next scan reads that section.
+    fn map_heading(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let reference = text(args, "heading_ref")?;
+        let key = text(args, "key")?;
+        let last4 = optional_text(args, "last4")?;
+        let normalized = normalize_heading_ref(reference).ok_or_else(|| {
+            AppError::new(
+                "heading",
+                "heading_ref must be <bank>:<heading>, as the scan reported it",
+            )
+        })?;
+        if is_placeholder_key(key.trim()) {
+            return Err(AppError::new("key", "choose a key of your own"));
+        }
+        let (bank, heading) = normalized
+            .split_once(':')
+            .ok_or_else(|| AppError::new("heading", "heading_ref must be <bank>:<heading>"))?;
+        let path = map_path(self.books.data_dir());
+        let mut map = ExtractorMap::load(&path)?;
+        map.upsert_heading(bank, heading, key, last4)?;
+        map.save(&path)?;
+        let unignored = self
+            .books
+            .registry()?
+            .set_heading_ignored(&normalized, false)?;
+        Ok(json!({
+            "mapped_heading": {
+                "heading_ref": normalized,
+                "key": display_key(key.trim()),
+                "last4": last4,
+                "was_ignored": unignored,
+            },
+            "next_step": "scan_statements again: the section now appears with this key, ready to create or map its account.",
+        }))
+    }
+
+    /// Ignore (or stop ignoring) a heading for this data directory.
+    fn ignore_heading(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let reference = text(args, "heading_ref")?;
+        let ignore = match args.get("ignore") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(AppError::new("arguments", "ignore must be true or false")),
+        };
+        let registry = self.books.registry()?;
+        let changed = registry.set_heading_ignored(reference, ignore)?;
+        let normalized = normalize_heading_ref(reference).unwrap_or_default();
+        Ok(json!({
+            "heading_ref": normalized,
+            "ignored": ignore,
+            "changed": changed,
+            "ignored_headings": registry.ignored_headings()?.into_iter().collect::<Vec<_>>(),
+        }))
+    }
+
     /// Reuses `ya serve`'s move (`relocate::move_account`): the account, its
     /// imported data and its mapping rows go to the target entity, or the
     /// move is refused with every reason and nothing is written.
@@ -531,6 +629,11 @@ fn account_json(
             "kind": ledger.kind,
         })).collect::<Vec<_>>(),
         "mappings": mappings,
+        "open_issues": listing
+            .open_issues
+            .iter()
+            .map(|issue| issue_json(issue, account_owed(&account.kind)))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -594,26 +697,34 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
                                 "unchanged": preview.unchanged,
                                 "closing_already_recorded": preview.closings_recorded == preview.sections,
                             });
+                            if !preview.chain.is_empty() {
+                                value["chain"] = json!(preview
+                                    .chain
+                                    .iter()
+                                    .map(|detail| chain_json(detail, statement_owed(&section.kind)))
+                                    .collect::<Vec<_>>());
+                                bump("chain_breaks");
+                            }
                             if matches!(scanned.state, ImportState::AlreadyImported(_)) {
                                 "already_imported"
                             } else {
                                 "ready"
                             }
                         }
-                        ImportState::WouldFail {
-                            column,
-                            message,
-                            chain,
-                        } => {
+                        ImportState::WouldFail { column, message } => {
                             value["problem"] = json!({ "column": column, "message": message });
-                            if let Some(chain) = chain {
-                                value["problem"]["chain"] = chain_json(chain, &section.kind);
-                            }
                             "would_fail"
                         }
                     }
                 }
             };
+            if !scanned.open_issues.is_empty() {
+                value["open_issues"] = json!(scanned
+                    .open_issues
+                    .iter()
+                    .map(|issue| issue_json(issue, statement_owed(&section.kind)))
+                    .collect::<Vec<_>>());
+            }
             value["status"] = json!(status);
             bump(status);
             sections.push(value);
@@ -623,6 +734,12 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
             "format": file.format.as_str(),
             "sections": sections,
         });
+        headings_into(
+            &mut entry,
+            &file.unmapped_headings,
+            file.ignored_headings,
+            &mut bump,
+        );
         if let Some((column, message)) = &file.error {
             entry["error"] = file_error_json(column, message, file.unsupported.as_ref());
             bump("file_error");
@@ -634,6 +751,31 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
         "summary": Value::Object(totals),
         "ignored_files": ignored,
     })
+}
+
+/// Unmapped-heading warnings and the ignored count on a file entry.
+fn headings_into(
+    entry: &mut Value,
+    headings: &[UnmappedHeading],
+    ignored: u32,
+    bump: &mut impl FnMut(&str),
+) {
+    if !headings.is_empty() {
+        entry["warnings"] = json!(headings
+            .iter()
+            .map(|heading| {
+                let mut value = heading_json(heading);
+                value["code"] = json!("unmapped_heading");
+                value
+            })
+            .collect::<Vec<_>>());
+        for _ in headings {
+            bump("unmapped_headings");
+        }
+    }
+    if ignored > 0 {
+        entry["ignored_headings"] = json!(ignored);
+    }
 }
 
 /// A file-level error, with the reason and next step for refused files.
@@ -702,12 +844,18 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
                     SectionStatus::Unmapped => "unmapped",
                     SectionStatus::Failed { column, message } => {
                         value["problem"] = json!({ "column": column, "message": message });
-                        if let Some(chain) = &section.chain {
-                            value["problem"]["chain"] = chain_json(chain, &section.kind);
-                        }
                         "failed"
                     }
                 };
+                if let Some(sync) = &section.issues {
+                    value["issues"] = sync_json(sync, statement_owed(&section.kind));
+                    if !sync.opened.is_empty() {
+                        bump("issues_opened");
+                    }
+                    if !sync.cleared.is_empty() {
+                        bump("issues_cleared");
+                    }
+                }
                 value["status"] = json!(status);
                 bump(status);
                 value
@@ -718,6 +866,12 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
             "format": file.format.as_str(),
             "sections": sections,
         });
+        headings_into(
+            &mut entry,
+            &result.unmapped_headings,
+            result.ignored_headings,
+            &mut bump,
+        );
         if let Some((column, message)) = &result.error {
             entry["error"] = file_error_json(column, message, result.unsupported.as_ref());
             bump("file_error");
@@ -785,7 +939,7 @@ pub fn tools() -> Value {
         {
             "name": "list_accounts",
             "title": "List accounts",
-            "description": "List financial accounts with kind, tracking mode, institution, last 4, ledger accounts and statement mappings. Optionally one entity.",
+            "description": "List financial accounts with kind, tracking mode, institution, last 4, ledger accounts, statement mappings and open account issues (statement chain breaks, with issue_id). Optionally one entity.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "entity": { "type": "string", "description": "Entity slug." } },
@@ -796,7 +950,7 @@ pub fn tools() -> Value {
         {
             "name": "scan_statements",
             "title": "Scan statements",
-            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. A would_fail chain problem carries problem.chain (previous statement's period end and closing, this statement's opening, the difference, any missing_period, reason, explanation, next_step); an unsupported file error carries reason, explanation and next_step.",
+            "description": "Doesn't change your books. Find PDF and bank-statement JSON files (QFX/OFX/QBO/CSV are listed as unsupported) and report each account section: bank, suggested institution, product, statement kind, last 4, period, transaction count, mapping (entity and account) and status (unmapped, pass_through, ready, already_imported, would_fail, ambiguous_mapping, mapping_broken). PDFs are copied into the data directory's inbox and extracted cache; no entity database or accounts.toml is written. pass_through sections (payment couriers such as PayPal) are not accounts: never offer to create one. A chain break does not block: a ready section may carry `chain` (breaks importing would record as account issues: earlier and later statement balances, difference, missing_period, side before/after, reason missing_statement or balance_mismatch, explanation, next_step), and a mapped section lists the account's `open_issues`. A file's `warnings` list unmapped extractor headings (heading_ref, transactions, zero_activity) that are not imported while the file's other sections are; offer map_heading or ignore_heading. An unsupported file error carries reason, explanation and next_step.",
             "inputSchema": { "type": "object", "properties": scan_props, "additionalProperties": false },
             "annotations": read_only,
         },
@@ -839,7 +993,7 @@ pub fn tools() -> Value {
         {
             "name": "import_statements",
             "title": "Import statements",
-            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. A chain failure writes nothing for that section and carries the same problem.chain detail as the scan.",
+            "description": "Import files; each account section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (skipped_already_imported). dry_run reports the scan instead. Statements may be imported in any order: a chain break imports anyway and is recorded as an open account issue; each imported section reports `issues` (opened, cleared, open). A gap clears by itself when the missing statement is imported and the balances tie; a mismatch stays open until resolve_account_issue. Unmapped headings come back as file `warnings`.",
             "inputSchema": { "type": "object", "properties": import_props, "additionalProperties": false },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
@@ -858,6 +1012,53 @@ pub fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
+        },
+        {
+            "name": "resolve_account_issue",
+            "title": "Resolve account issue",
+            "description": "Mark an open account issue (a statement chain break from list_accounts, scan or import) resolved with the owner's note, for example \"the bank issued no statement that month\" or \"corrected statement, difference explained\". Only with the owner's words; never on your own. It stays in the history; the same break with the same balances is not reopened. Gaps clear by themselves when the missing statement is imported, so resolve those only when no statement exists.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity slug that owns the account." },
+                    "issue_id": { "type": "string" },
+                    "note": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The owner's explanation." },
+                },
+                "required": ["entity", "issue_id", "note"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "map_heading",
+            "title": "Map extractor heading",
+            "description": "Add an unmapped statement heading (a file warning's heading_ref) to the extractor's own map with a stable key the owner agrees to and optionally its last 4, as ya serve's Extractor map page does. Un-ignores it. Then scan again and create or map its account.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "heading_ref": { "type": "string", "description": "<bank>:<heading>, exactly as the warning gave it." },
+                    "key": { "type": "string", "minLength": 1, "maxLength": 120, "description": "A stable key for this account, for example its last 4 or a short name." },
+                    "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+                },
+                "required": ["heading_ref", "key"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "ignore_heading",
+            "title": "Ignore extractor heading",
+            "description": "Stop flagging an unmapped heading the owner does not use (for example a savings share they never touch), for every statement in this data directory; its sections are never imported. ignore: false un-ignores it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "heading_ref": { "type": "string", "description": "<bank>:<heading>, exactly as the warning gave it." },
+                    "ignore": { "type": "boolean", "description": "Default true; false stops ignoring it." },
+                },
+                "required": ["heading_ref"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
     ])
 }

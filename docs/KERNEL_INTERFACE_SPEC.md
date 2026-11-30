@@ -1,7 +1,7 @@
 # Kernel interface specification
 
 **Status:** Proposed (U16, 2026-11-26). Docs only. No implementation in this change.
-**Storage:** `docs/schema-v2.sql` (migration 2; a migration-1 database is upgraded on open by `docs/schema-v2-migration-2.sql`, see §8.17). Smoke backstop: `docs/schema-v2-smoke.sh` (synthetic data only).
+**Storage:** `docs/schema-v2.sql` (migration 3; older databases are upgraded on open by `docs/schema-v2-migration-2.sql` and `docs/schema-v2-migration-3.sql`, see §8.17). Smoke backstop: `docs/schema-v2-smoke.sh` (synthetic data only).
 **Normative neighbors:** `docs/SPEC-v2-delta.md` (especially §3 and §5), `docs/adr/0001`–`0008`, `docs/SPEC.md`, `GLOSSARY.md`, `docs/design/MAP.md`.
 
 **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative. This file is the contract for the per-entity kernel that sits on schema v2. It is not a recipe catalog and it is not a storage driver.
@@ -798,7 +798,7 @@ Choice: owners are observation import (`feeds`, `import_runs`, `observations`, `
 
 ### 8.17 Schema migrations
 
-`docs/schema-v2.sql` is the full schema for a new database and sets `PRAGMA user_version` to the current version (2). Each later change ships as `docs/schema-v2-migration-N.sql`, which upgrades a version N-1 database to exactly that schema. `open()` reads `user_version`: the current version opens as before; version 1 gets migration 2 in one transaction (foreign keys off and legacy ALTER TABLE on, SQLite's table-rebuild procedure), then `PRAGMA foreign_key_check` must be empty, and a `schema_migrations` row with the injected clock's time is appended; any failure rolls back and `open()` returns `StorageFault`. Any other version, including a newer one, is refused with `StorageFault` and never written. Migrations copy rows unchanged; they never rewrite history. The prior-version schema is kept as a test fixture (`accounting-kernel/tests/fixtures/schema-v2-at-migration-1.sql`), and both the kernel test `migration_2_matches_the_fresh_schema` and `docs/schema-v2-smoke.sh` check that a migrated database and a fresh one have the same schema.
+`docs/schema-v2.sql` is the full schema for a new database and sets `PRAGMA user_version` to the current version (3). Each later change ships as `docs/schema-v2-migration-N.sql`, which upgrades a version N-1 database to exactly that schema. `open()` reads `user_version`: the current version opens as before; version 2 gets migration 3, and version 1 gets migration 2 then migration 3, each in one transaction (foreign keys off and legacy ALTER TABLE on, SQLite's table-rebuild procedure), then `PRAGMA foreign_key_check` must be empty, and a `schema_migrations` row with the injected clock's time is appended; any failure rolls back and `open()` returns `StorageFault`. Any other version, including a newer one, is refused with `StorageFault` and never written. Migrations copy rows unchanged; they never rewrite history. Migration 3 only adds the ADR 0014 side tables `statement_openings` and `account_issues` (mutable review state, outside the event log). The prior-version schema is kept as a test fixture (`accounting-kernel/tests/fixtures/schema-v2-at-migration-1.sql` and `…/schema-v2-at-migration-2.sql`), and the kernel tests `migration_2_matches_the_fresh_schema` and `migration_3_matches_the_fresh_schema_and_keeps_rows` and `docs/schema-v2-smoke.sh` check that a migrated database and a fresh one have the same schema.
 
 ## 9. Changelog
 

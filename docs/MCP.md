@@ -50,13 +50,18 @@ checkout and `/ABS/Statements` with the folder you keep statements in.
   requests are not logged. Tool results carry bank, product, statement kind,
   period, transaction counts, account names and ids, and the last 4 digits of
   numbers; never a transaction description or amount, or a full number. The
-  one exception is a `chain` problem, which shows the two balances that did
-  not connect so you can act on it; those amounts go only to your agent,
-  never to stderr or a log (error messages stay `account_key=.. period=..
-  column=chain`). File paths are returned as given, so they are the handle
+  one exception is a chain break or account issue, which shows the two
+  balances that did not connect so you can act on it; those amounts go only
+  to your agent, never to stderr or a log. `ya import` prints issue counts
+  only. File paths are returned as given, so they are the handle
   the agent passes back.
 - **No network.** `ya mcp` opens no sockets; the only subprocess is the
   extractor (`bankstmt`) on PDFs.
+- **Extractor map.** A scan never writes `<data>/local/accounts.toml`. To
+  read past an unmapped heading it re-runs the extractor from a private
+  work directory (`<data>/tmp/extract-*`, mode 700, removed after the run)
+  whose map is a copy of yours plus placeholder keys. Only `map_heading`
+  (or `ya serve`'s Extractor map page) edits your map.
 - `ya serve` and `ya mcp` can run at the same time on one data directory.
 
 ## Register it
@@ -105,12 +110,15 @@ To add a second root, repeat `--root <dir>` in the args, or set
 | --- | --- |
 | `list_entities` | Entities (separate sets of books) in the data directory, with account counts. Starts empty. |
 | `create_entity(name)` | Create an entity and its database. Only with a name you gave. |
-| `list_accounts(entity?)` | Financial accounts with kind, tracking mode, institution, last 4, ledger accounts and the statement mappings that point at each. |
-| `scan_statements(path \| paths, recursive?)` | Doesn't change your books. Each file (PDF, bank-statement JSON; QFX/OFX/QBO/CSV listed as unsupported) and each account section: bank, product, statement kind, last 4, period, transaction count, `suggested_kind`, `suggested_institution`, `pass_through`, the mapped entity and account, and a status: `unmapped`, `pass_through`, `ready` (with new/revised/unchanged counts), `already_imported`, `would_fail` (for example `chain`), `ambiguous_mapping`, `mapping_broken`. |
+| `list_accounts(entity?)` | Financial accounts with kind, tracking mode, institution, last 4, ledger accounts, the statement mappings that point at each, and its `open_issues` (statement chain breaks). |
+| `scan_statements(path \| paths, recursive?)` | Doesn't change your books. Each file (PDF, bank-statement JSON; QFX/OFX/QBO/CSV listed as unsupported) and each account section: bank, product, statement kind, last 4, period, transaction count, `suggested_kind`, `suggested_institution`, `pass_through`, the mapped entity and account, and a status: `unmapped`, `pass_through`, `ready` (with new/revised/unchanged counts and any `chain` breaks importing would record), `already_imported`, `would_fail`, `ambiguous_mapping`, `mapping_broken`. Mapped sections list the account's `open_issues`; files list unmapped-heading `warnings` and an `ignored_headings` count. |
 | `create_account(entity, name, kind, tracking_mode?, institution?, last4?, section?)` | Create a financial account; a transparent one also gets its backing ledger account. With `section` (from the scan) it also maps that statement account to it, and institution and last 4 default from the section. A section that is already mapped, or a pass-through section, is refused before anything is created. |
 | `map_account(entity, financial_account_id, section)` | Map a statement section to an existing account. |
-| `import_statements(path \| paths, recursive?, dry_run?)` | Import; each section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (`skipped_already_imported`). `dry_run` returns the scan instead. |
-| `move_account(entity, financial_account_id, target_entity)` | Move an account created under the wrong entity, with its imported statements, transactions and mappings, using the same move as `ya serve`. Refused with every reason, and nothing written, when its data is tied to anything else. |
+| `import_statements(path \| paths, recursive?, dry_run?)` | Import; each section goes to the entity that owns its mapped account and commits on its own. Re-importing is a no-op (`skipped_already_imported`). `dry_run` returns the scan instead. Statements can come in any order; each imported section reports its account's `issues` (`opened`, `cleared`, `open`). |
+| `move_account(entity, financial_account_id, target_entity)` | Move an account created under the wrong entity, with its imported statements, transactions and mappings, using the same move as `ya serve`. Refused with every reason, and nothing written, when its data is tied to anything else. Its account issues move with it. |
+| `resolve_account_issue(entity, issue_id, note)` | Mark an open account issue resolved with your note (1–500 characters). Only on your word. |
+| `map_heading(heading_ref, key, last4?)` | Add an unmapped heading to the extractor's map (`<data>/local/accounts.toml`), as `ya serve`'s Extractor map page does, and stop ignoring it. Scan again to create or map its account. |
+| `ignore_heading(heading_ref, ignore?)` | Stop flagging a heading you don't use, for this data directory (`registry.sqlite`). `ignore: false` un-ignores it. |
 
 A `section` is `{"file": "<path>", "index": n}` exactly as the scan returned
 it. The server re-reads the section from the file, so statement keys never
@@ -125,46 +133,87 @@ prompt `import_statements_workflow`, and as the resource
 Every problem the owner has to act on carries `reason`, `explanation` and
 `next_step`.
 
-**`chain`** (`problem.chain` on a `would_fail` or `failed` section). A
-statement's opening balance must equal the closing balance of the latest
-statement already stored for that account that **ends before this one
-starts**. If not, that section is blocked: nothing from it is written, and
-the scan shows `would_fail`. Other sections and files still import.
+**Chain breaks and account issues** (ADR 0014). A statement's opening
+balance should equal the closing balance of the account's latest stored
+statement that **ends before this one starts**. A break never blocks: the
+section imports and the break is recorded as an **account issue**, which
+stays on the account until the chain ties or you resolve it. Statements can
+be imported in any order; every import rechecks the account's whole chain,
+so both neighbours of a new statement are checked.
+
+A ready section in a scan or dry run lists the breaks importing it would
+record (`side: before` is against the earlier statement, `after` against the
+later one):
 
 ```json
-"problem": {
-  "column": "chain",
-  "message": "account_key=1234 period=2026-11-01..2026-11-30 column=chain",
-  "chain": {
-    "reason": "missing_statement",
-    "blocks_import": true,
-    "previous_statement": { "period_end": "2026-09-30", "closing": "11.00", "closing_minor": 1100 },
-    "this_statement": { "period_start": "2026-11-01", "opening": "11.50", "opening_minor": 1150, "opening_source": "printed" },
-    "difference": "0.50",
-    "difference_minor": 50,
-    "missing_period": { "start": "2026-10-01", "end": "2026-10-31" },
-    "balance_sign": "held",
-    "explanation": "…",
-    "next_step": "Ask the owner for this account's statement(s) covering 2026-10-01 to 2026-10-31, …"
-  }
-}
+"chain": [{
+  "reason": "missing_statement",
+  "side": "before",
+  "blocks_import": false,
+  "records_issue": true,
+  "earlier_statement": { "period_end": "2026-09-30", "closing": "11.00", "closing_minor": 1100 },
+  "later_statement": { "period_start": "2026-11-01", "opening": "11.50", "opening_minor": 1150, "opening_source": "printed" },
+  "difference": "0.50",
+  "difference_minor": 50,
+  "missing_period": { "start": "2026-10-01", "end": "2026-10-31" },
+  "balance_sign": "held",
+  "explanation": "…",
+  "next_step": "…"
+}]
 ```
 
+After import, the section's `issues` lists `opened`, `cleared` and `open`
+issues, and `list_accounts` and the scan's mapped sections show
+`open_issues`. An issue is the same object plus `issue_id`,
+`financial_account_id`, `status` (`open`, `cleared`, `resolved`),
+`detected_at`, `closed_at` and `resolution_note`.
+
 - `missing_statement`: there are uncovered days between the two periods
-  (`missing_period`). Import the missing statement(s) first, oldest first,
-  then this file again.
-- `balance_mismatch`: the periods are back to back but the balances differ.
-  Either the statement on file or this one is not the one you expect (a
-  corrected statement, or another account with the same last 4).
+  (`missing_period`). Import the missing statement(s), in any order. When
+  the balances tie across them the issue is **cleared** automatically. If
+  the bank issued no statement then, resolve it.
+- `balance_mismatch`: the periods are back to back but the balances differ
+  (a corrected statement, or another account with the same last 4). It stays
+  **open** until you resolve it with `resolve_account_issue` and a note, or
+  the statements change so the balances tie.
+- Cleared and resolved issues are kept, never deleted. A resolved break is
+  not reopened while the two statements and balances stay the same.
 - `opening_source: computed`: the statement printed no opening, so it was
   computed from the closing and the transactions; a mismatch can also mean
   missing transactions.
 - `balance_sign`: `owed` for card and loan statements (a positive balance is
   what you owe), `held` for deposits.
 - A gap with matching balances is not a problem, and is not reported.
-  Overlapping periods are not checked here: a stored statement that ends on
-  or after this one's start is not "the previous one". A statement that is
-  already stored is not re-checked when an earlier one arrives later.
+  Overlapping periods are not checked. Statements imported before this
+  version have no stored opening, so their breaks show up once they are
+  re-imported.
+- `ya serve` shows open issues on the Accounts page, with a Resolve button
+  that takes a note.
+
+**Unmapped headings** (file `warnings`, code `unmapped_heading`). Some
+statements print several account headings, and the extractor needs a key
+for each one (`[accounts."<bank>:<heading>"]` in its map). A heading it has
+no key for no longer blocks the file: the file's other sections import, and
+the heading is reported with its `transactions` count and, when the
+statement shows it, `zero_activity` (opening equals closing and no
+transactions):
+
+```json
+"warnings": [{
+  "code": "unmapped_heading",
+  "heading_ref": "afcu:share savings",
+  "heading": "Share Savings",
+  "transactions": 0,
+  "zero_activity": true,
+  "explanation": "…",
+  "next_step": "…"
+}]
+```
+
+If you use that account, `map_heading` it and scan again. If you don't,
+`ignore_heading` it: it is not flagged again for any statement in this data
+directory, and the file reports `ignored_headings` instead. Up to 16 unmapped
+headings per file are handled this way.
 
 **`unsupported`** (file `error`): the extractor refused the PDF. `reason`
 comes from the extractor's one-line error, classified without passing its
@@ -174,7 +223,7 @@ text on (and never logged):
 | --- | --- | --- |
 | `no_layout_matched` | No statement parser recognised it: not a bank, card or loan statement, or a bank/layout ya cannot read yet. | Ask what the file is. Not a statement (report, paystub, tax form): skip it; keep it outside ya as evidence if useful. A statement from a new bank: skip it for now; it needs a parser. |
 | `no_text_layer` | A scan or photo with no text. | Use the bank's own downloaded PDF. |
-| `unmapped_heading` | The statement prints an account heading the extractor's map lacks (`heading_ref`). | Add it on `ya serve`'s Extractor map page, then scan again. |
+| `unmapped_heading` | More than 16 unmapped headings in one file, or a heading that cannot be written into a map (`heading_ref`). | `map_heading` (or the Extractor map page) or `ignore_heading`, then scan again. |
 | `ambiguous_layout`, `layout_not_implemented`, `parse_failed` | Parser problems (`layouts` lists the ids when known). | Skip the file and report it. |
 
 **`unsupported_format`** (QFX, OFX, QBO, CSV): not imported yet; use the PDF

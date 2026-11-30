@@ -23,6 +23,7 @@ use crate::multipart::{boundary, parse_multipart, parse_urlencoded};
 use crate::registry::{legacy_db_present, valid_slug, RegisteredEntity, Registry, LEGACY_DB_FILE};
 use crate::relocate::move_account;
 use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
+use crate::scan_detail::{account_owed, issue_json};
 use crate::service::{Books, STATEMENT_KINDS};
 
 pub struct App {
@@ -141,6 +142,7 @@ impl App {
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
             (true, ["e", slug, "accounts", id, "move"]) => self.move_account(slug, id, request),
+            (true, ["e", slug, "issues", id, "resolve"]) => self.resolve_issue(slug, id, request),
             (false, ["e", slug, "upload"]) => {
                 Ok(Response::redirect(&format!("/upload?entity={}", esc(slug))))
             }
@@ -364,6 +366,7 @@ business. Each entity gets its own database. You can add more entities later.</p
             .filter(|other| other.slug != slug)
             .collect();
         body.push_str(&accounts_table(slug, &accounts, &mappings, &targets));
+        body.push_str(&issues_section(slug, &accounts));
         body.push_str("<div class=\"row\">");
         body.push_str(&create_account_form(slug, &AccountDefaults::default()));
         body.push_str(&map_existing_form(slug, &accounts));
@@ -451,6 +454,25 @@ business. Each entity gets its own database. You can add more entities later.</p
                 "",
             ),
             Err(err) => self.accounts_page(slug, Some((&err.message, true)), ""),
+        }
+    }
+
+    /// Accept an open statement chain issue with the owner's note (ADR 0014).
+    fn resolve_issue(&self, slug: &str, id: &str, request: &Request) -> Result<Response, AppError> {
+        let (_, mut kernel) = self.entity_kernel(slug)?;
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let result = kernel.resolve_account_issue(id, field(&form, "note"));
+        drop(kernel);
+        match result {
+            Ok(_) => self.accounts_page(slug, Some(("Issue resolved.", false)), ""),
+            Err(err) => {
+                let text = match err.token {
+                    Some("note") => "Write a note (1 to 500 characters) saying why this is fine.",
+                    Some("not_open") => "That issue is already cleared or resolved.",
+                    _ => "That issue cannot be resolved.",
+                };
+                self.accounts_page(slug, Some((text, true)), "")
+            }
         }
     }
 
@@ -1008,10 +1030,59 @@ fn accounts_table(
     )
 }
 
+/// Open statement chain issues, each with a resolve form.
+fn issues_section(slug: &str, accounts: &[AccountListing]) -> String {
+    let mut rows = String::new();
+    for listing in accounts {
+        let owed = account_owed(&listing.account.kind);
+        for issue in &listing.open_issues {
+            let value = issue_json(issue, owed);
+            let text = |pointer: &str| {
+                value
+                    .pointer(pointer)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let missing = match &issue.gap {
+                Some((start, end)) => format!("<br>missing {} to {}", esc(start), esc(end)),
+                None => String::new(),
+            };
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}{}<br><span class=\"muted\">{}</span></td>\
+<td>closing {} on {}<br>opening {} on {}<br>difference {}</td><td>{}</td></tr>",
+                esc(&listing.account.name),
+                esc(&text("/reason")),
+                missing,
+                esc(&text("/explanation")),
+                esc(&text("/earlier_statement/closing")),
+                esc(&issue.prior_period_end),
+                esc(&text("/later_statement/opening")),
+                esc(&issue.period_start),
+                esc(&text("/difference")),
+                format_args!(
+                    "<form method=\"post\" action=\"/e/{}/issues/{}/resolve\" class=\"inline\">\
+<input name=\"note\" maxlength=\"500\" required placeholder=\"Why this is fine\" aria-label=\"Resolution note\"> \
+<button type=\"submit\">Resolve</button></form>",
+                    esc(slug),
+                    esc(&issue.id)
+                ),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<section><h2>Open issues</h2><p class=\"muted\">Statement chain breaks. A missing statement clears by itself once it is uploaded and the balances tie; resolve a break only when you know why it is fine.</p>\
+<table><tr><th>Account</th><th>Issue</th><th>Balances</th><th>Resolve</th></tr>{rows}</table></section>"
+    )
+}
+
 fn failure_hint(column: &str) -> &'static str {
     match column {
         "account" => "Map this account below; the upload is then retried.",
-        "chain" => "The opening balance does not match the previous statement's closing balance in that entity.",
+        "unmapped_heading" => "Only unmapped extractor headings were found. Add them on the Extractor map page, or ignore them.",
         "reconciliation" => "The extractor could not reconcile this statement (exit 2).",
         "unsupported" => "The extractor does not support this statement (exit 3). An AFCU heading may need an entry on the Extractor map page.",
         "extractor" => "The extractor is not installed or failed. Run ./scripts/local.sh (see docs/LOCAL_SETUP.md).",
@@ -1044,7 +1115,8 @@ fn section_cell(section: &SectionResult) -> String {
             revised,
             unchanged,
         } => format!(
-            "<span class=\"ok\">imported</span> <span class=\"muted\">{inserted} new, {revised} revised, {unchanged} unchanged</span>"
+            "<span class=\"ok\">imported</span> <span class=\"muted\">{inserted} new, {revised} revised, {unchanged} unchanged</span>{}",
+            issues_note(section)
         ),
         SectionStatus::Skipped => {
             "<span class=\"skip\">skipped</span> <span class=\"muted\">already imported, nothing changed</span>".to_string()
@@ -1055,6 +1127,30 @@ fn section_cell(section: &SectionResult) -> String {
         ),
         SectionStatus::Failed { column, message } => failure_cell(column, message),
     }
+}
+
+/// What an import did to the account's statement chain issues.
+fn issues_note(section: &SectionResult) -> String {
+    let Some(sync) = &section.issues else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if !sync.opened.is_empty() {
+        parts.push(format!("{} issue(s) recorded", sync.opened.len()));
+    }
+    if !sync.cleared.is_empty() {
+        parts.push(format!("{} issue(s) cleared", sync.cleared.len()));
+    }
+    if !sync.open.is_empty() {
+        parts.push(format!("{} open on this account", sync.open.len()));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<br><span class=\"warn\">{}</span> <span class=\"muted\">see Open issues on the Accounts page</span>",
+        esc(&parts.join(", "))
+    )
 }
 
 fn results_table(results: &[RoutedFile]) -> String {
@@ -1097,6 +1193,21 @@ fn results_table(results: &[RoutedFile]) -> String {
                     .map(|entity| esc(&entity.name))
                     .unwrap_or_else(|| "—".to_string()),
                 section_cell(section)
+            ));
+        }
+        for heading in &file.unmapped_headings {
+            let activity = match heading.zero_activity {
+                Some(true) => ", no activity",
+                _ => "",
+            };
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}<br><span class=\"muted\">{}</span></td><td>—</td><td><span class=\"skip\">not imported</span> <span class=\"muted\">unmapped heading, {} transaction(s){}</span><br>Add it on the <a href=\"/extractor-map\">Extractor map</a> page if you use this account.</td></tr>",
+                file.index,
+                esc(name),
+                esc(&heading.heading_ref),
+                esc(&heading.product),
+                heading.transactions,
+                activity
             ));
         }
     }

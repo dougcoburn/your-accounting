@@ -27,6 +27,23 @@ pub const RESERVED_SLUGS: &[&str] = &["ledger"];
 
 /// Whether the older version's `db/ledger.sqlite` is present. A stat only
 /// (`symlink_metadata`, which does not follow a link); the file is never opened.
+/// `<bank>:<heading>` in the extractor's lookup form, or `None` if it is
+/// not a plain heading ref.
+pub fn normalize_heading_ref(heading_ref: &str) -> Option<String> {
+    let (bank, heading) = heading_ref.trim().split_once(':')?;
+    let heading = crate::extractor_map::normalize_heading(heading);
+    let plain = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 120
+            && !value.contains(['"', '\\', '\n', '\r', '#', ']'])
+    };
+    let bank_ok = !bank.is_empty()
+        && bank
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    (bank_ok && plain(&heading)).then(|| format!("{bank}:{heading}"))
+}
+
 pub fn legacy_db_present(data_dir: &Path) -> bool {
     data_dir
         .join("db")
@@ -96,6 +113,10 @@ impl Registry {
                 name          TEXT NOT NULL,
                 db_file       TEXT NOT NULL UNIQUE,
                 registered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+            CREATE TABLE IF NOT EXISTS ignored_headings (
+                heading_ref TEXT PRIMARY KEY,
+                ignored_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             );",
         )
         .map_err(|_| AppError::new("registry", "cannot initialise registry.sqlite"))?;
@@ -103,6 +124,46 @@ impl Registry {
             conn,
             data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    /// Extractor headings (`<bank>:<normalized heading>`) the owner chose not
+    /// to import, for every entity in this data directory. A section under
+    /// one is not imported and no longer reported as unmapped.
+    pub fn ignored_headings(&self) -> Result<std::collections::BTreeSet<String>, AppError> {
+        let read = |_| AppError::new("registry", "cannot read registry.sqlite");
+        let mut stmt = self
+            .conn
+            .prepare("SELECT heading_ref FROM ignored_headings ORDER BY heading_ref")
+            .map_err(read)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(read)?;
+        rows.collect::<Result<_, _>>().map_err(read)
+    }
+
+    /// Ignore (or stop ignoring) one heading. Returns whether anything changed.
+    pub fn set_heading_ignored(&self, heading_ref: &str, ignored: bool) -> Result<bool, AppError> {
+        let reference = normalize_heading_ref(heading_ref).ok_or_else(|| {
+            AppError::new(
+                "heading",
+                "heading_ref must be <bank>:<heading>, as the scan reported it",
+            )
+        })?;
+        let write = |_| AppError::new("registry", "cannot write registry.sqlite");
+        let changed = if ignored {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO ignored_headings(heading_ref) VALUES (?1)",
+                    [&reference],
+                )
+                .map_err(write)?
+        } else {
+            self.conn
+                .execute(
+                    "DELETE FROM ignored_headings WHERE heading_ref = ?1",
+                    [&reference],
+                )
+                .map_err(write)?
+        };
+        Ok(changed > 0)
     }
 
     pub fn list(&self) -> Result<Vec<RegisteredEntity>, AppError> {

@@ -11,11 +11,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use accounting_kernel::v2::Kernel;
+use accounting_kernel::v2::{AccountIssue, Kernel};
 use statement_adapter::{
-    error_column, extract_statement_files, preview_statement_sections, statement_sections,
-    AccountBinding, ChainDetail, ImportConfig, ImportPreview, ImportRequest, StatementSection,
-    UnsupportedDetail,
+    error_column, extract_statement_files, is_placeholder_key, preview_statement_sections,
+    statement_sections, AccountBinding, ImportConfig, ImportPreview, ImportRequest,
+    StatementSection, UnmappedHeading, UnsupportedDetail,
 };
 
 use crate::accounts::{create_account, suggested_kind, AccountForm, CreatedAccount};
@@ -298,13 +298,8 @@ pub enum ImportState {
     Ready(ImportPreview),
     /// Every row and the closing are already stored: a no-op.
     AlreadyImported(ImportPreview),
-    /// The import would fail with this column (for example `chain`).
-    WouldFail {
-        column: String,
-        message: String,
-        /// For `column=chain`: the balances that did not connect.
-        chain: Option<ChainDetail>,
-    },
+    /// The import would fail with this column (for example `account`).
+    WouldFail { column: String, message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +314,8 @@ pub struct ScannedSection {
     pub pass_through: bool,
     pub target: SectionTarget,
     pub state: ImportState,
+    /// Open account issues on the mapped account (ADR 0014).
+    pub open_issues: Vec<AccountIssue>,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +325,11 @@ pub struct ScannedFile {
     pub error: Option<(String, String)>,
     /// Why the extractor refused the PDF, for an `unsupported` error.
     pub unsupported: Option<UnsupportedDetail>,
+    /// Sections whose heading the extractor's map lacks (not importable),
+    /// minus the ignored ones.
+    pub unmapped_headings: Vec<UnmappedHeading>,
+    /// Sections under a heading the owner ignored.
+    pub ignored_headings: u32,
     pub sections: Vec<ScannedSection>,
 }
 
@@ -349,9 +351,13 @@ fn reading_config(books: &Books) -> Result<(ImportConfig, bool), AppError> {
     })
 }
 
-/// Canonical JSON, or the `(column, message)` that stopped the file, and
-/// the extractor's reason when it refused a PDF.
-type Extracted = (Result<String, (String, String)>, Option<UnsupportedDetail>);
+/// Canonical JSON, or the `(column, message)` that stopped the file, the
+/// extractor's reason when it refused a PDF, and unmapped headings.
+type Extracted = (
+    Result<String, (String, String)>,
+    Option<UnsupportedDetail>,
+    Vec<UnmappedHeading>,
+);
 
 /// Canonical JSON for each candidate (PDFs go through the extractor, which
 /// writes only under the data directory), in candidate order.
@@ -382,15 +388,17 @@ fn extract_all(
                         "QFX, OFX, QBO and CSV are not imported yet; use the PDF statement or bank-statement JSON".to_string(),
                     )),
                     None,
+                    Vec::new(),
                 )
             } else {
                 extracted
                     .next()
-                    .map(|file| (file.json, file.unsupported))
+                    .map(|file| (file.json, file.unsupported, file.unmapped_headings))
                     .unwrap_or_else(|| {
                         (
                             Err(("extractor".to_string(), "column=extractor".to_string())),
                             None,
+                            Vec::new(),
                         )
                     })
             }
@@ -411,13 +419,16 @@ pub fn scan(
     let entities = registry.list()?;
     let mut kernels: HashMap<String, Result<(RegisteredEntity, Kernel), AppError>> = HashMap::new();
     let jsons = extract_all(books, &config, files, command)?;
+    let ignored = registry.ignored_headings()?;
     let mut out = Vec::with_capacity(files.len());
-    for (file, (json, unsupported)) in files.iter().zip(jsons) {
+    for (file, (json, unsupported, headings)) in files.iter().zip(jsons) {
         let mut scanned = ScannedFile {
             path: file.path.clone(),
             format: file.format,
             error: None,
             unsupported,
+            unmapped_headings: Vec::new(),
+            ignored_headings: 0,
             sections: Vec::new(),
         };
         let json = match json {
@@ -436,8 +447,18 @@ pub fn scan(
                 continue;
             }
         };
+        for heading in headings {
+            if ignored.contains(&heading.heading_ref) {
+                scanned.ignored_headings += 1;
+            } else {
+                scanned.unmapped_headings.push(heading);
+            }
+        }
         let pass_through = pass_through_sections(&json);
         for (index, section) in sections.into_iter().enumerate() {
+            if is_placeholder_key(&section.key) {
+                continue;
+            }
             let mapping = Books::mapping(
                 has_config.then_some(&config),
                 &section.bank,
@@ -452,6 +473,7 @@ pub fn scan(
                 section,
                 target: SectionTarget::Unmapped,
                 state: ImportState::NotChecked,
+                open_issues: Vec::new(),
             };
             let row = match mapping {
                 Mapping::Unmapped => {
@@ -506,6 +528,9 @@ pub fn scan(
                 account_kind: account.kind.clone(),
                 tracking_mode: account.tracking_mode.clone(),
             };
+            result.open_issues = kernel
+                .account_issues(Some(&account.id), true)
+                .unwrap_or_default();
             let binding = [AccountBinding {
                 bank: &row.bank,
                 kind: &row.kind,
@@ -529,7 +554,6 @@ pub fn scan(
                 Err(err) => ImportState::WouldFail {
                     column: error_column(&err).to_string(),
                     message: err.to_string(),
-                    chain: err.chain_detail().cloned(),
                 },
             };
             scanned.sections.push(result);
@@ -568,7 +592,7 @@ pub fn resolve_section(
     let (config, _) = reading_config(books)?;
     let json = extract_all(books, &config, &[candidate], command)?
         .pop()
-        .map(|(json, _)| json)
+        .map(|(json, _, _)| json)
         .unwrap_or_else(|| Err(("extractor".to_string(), "column=extractor".to_string())))
         .map_err(|(_, message)| AppError::new("file", message))?;
     let pass_through = pass_through_sections(&json)
@@ -579,6 +603,12 @@ pub fn resolve_section(
         .into_iter()
         .nth(index)
         .ok_or_else(|| AppError::new("section", "that section is not in the file"))?;
+    if is_placeholder_key(&section.key) {
+        return Err(AppError::new(
+            "unmapped_heading",
+            "this section's heading is not in the extractor map yet; map_heading it (or ignore_heading it) and scan again",
+        ));
+    }
     Ok(ResolvedSection {
         section,
         pass_through,

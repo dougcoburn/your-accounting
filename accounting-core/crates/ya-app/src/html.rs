@@ -31,7 +31,7 @@ label{display:block;margin:.35rem 0}form.inline{display:flex;gap:.3rem;margin:0}
 input,select{font:inherit;padding:.25rem .4rem;border:1px solid #b9c0c9;border-radius:4px}
 button{font:inherit;padding:.35rem .9rem;border-radius:4px;border:1px solid #1f3a5f;background:#1f3a5f;color:#fff;cursor:pointer}
 button.alt{background:#fff;color:#1f3a5f}
-.ok{color:#126b2f}.skip{color:#5b6573}.err{color:#a11d1d}.muted{color:#5b6573;font-size:.9rem}
+.ok{color:#126b2f}.warn{color:#8a5a00}.skip{color:#5b6573}.err{color:#a11d1d}.muted{color:#5b6573;font-size:.9rem}
 .notice{padding:.6rem .8rem;border-radius:6px;margin:0 0 1rem;background:#e8f1fb;border:1px solid #b8d2ee}
 .notice.err{background:#fbeaea;border-color:#eebcbc}
 .fix{margin:.6rem 0 .2rem;padding:.6rem .8rem;background:#fafbfc;border:1px dashed #c4cbd3;border-radius:6px}

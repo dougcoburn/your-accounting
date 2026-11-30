@@ -249,7 +249,10 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "create_account",
             "map_account",
             "import_statements",
-            "move_account"
+            "move_account",
+            "resolve_account_issue",
+            "map_heading",
+            "ignore_heading",
         ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
@@ -820,31 +823,23 @@ fn file_error(scan: &Value, suffix: &str) -> Value {
         .clone()
 }
 
-#[test]
-fn chain_and_unsupported_problems_say_why_and_what_next() {
-    let tmp = Tmp::new("detail");
-    let data = tmp.path().join("data");
-    let first = tmp.path().join("first");
-    let root = tmp.path().join("later");
-    fs::create_dir_all(&first).unwrap();
-    fs::create_dir_all(&root).unwrap();
-    copy_fixture("september.json", &first.join("september.json"));
-    // Back to back with September, but the opening is not its closing.
-    copy_fixture("chain-mismatch.json", &root.join("restated-october.json"));
-    // October's statement moved to November: October is missing.
-    let november = fs::read_to_string(fixtures().join("october.json"))
+/// A November statement that continues October (opening 1160.00), with its
+/// own transaction ids. October itself is not in it.
+fn november_after_october() -> String {
+    fs::read_to_string(fixtures().join("october.json"))
         .unwrap()
         .replace("2026-10-31", "2026-11-30")
         .replace("2026-10-", "2026-11-")
         .replace("2026-09-", "2026-11-")
-        .replace("1100.00", "1150.00")
-        .replace("1160.00", "1210.00");
-    fs::write(root.join("gap-november.json"), november).unwrap();
-    fs::write(root.join("report-unsupported.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
-    fs::write(root.join("scan-no-text.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
-    fs::write(root.join("export.csv"), b"synthetic").unwrap();
+        .replace("55d5e10b", "75d5e10b")
+        .replace("cad99505", "ead99505")
+        .replace("1160.00", "1220.00")
+        .replace("1100.00", "1160.00")
+}
 
-    let mut mcp = Mcp::spawn(&data, &[&first, &root], &[]);
+/// Create the household, a checking account from september.json, and
+/// import September from `first`.
+fn september_imported(mcp: &mut Mcp, first: &Path) {
     mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
     mcp.call("create_entity", json!({ "name": "Example Household" }));
     let scan = mcp.call(
@@ -865,45 +860,149 @@ fn chain_and_unsupported_problems_say_why_and_what_next() {
         json!({ "path": first.to_str().unwrap() }),
     );
     assert_eq!(statuses(&imported), ["imported"]);
+}
 
-    let scan = mcp.call("scan_statements", json!({ "path": root.to_str().unwrap() }));
-    let mismatch = section_in(&scan, "restated-october.json");
-    assert_eq!(mismatch["status"], "would_fail");
-    assert_eq!(mismatch["problem"]["column"], "chain");
-    let chain = &mismatch["problem"]["chain"];
-    assert_eq!(chain["reason"], "balance_mismatch");
-    assert_eq!(chain["blocks_import"], true);
-    assert_eq!(chain["previous_statement"]["period_end"], "2026-09-30");
-    assert_eq!(chain["previous_statement"]["closing"], "1100.00");
-    assert_eq!(chain["previous_statement"]["closing_minor"], 110_000);
-    assert_eq!(chain["this_statement"]["period_start"], "2026-10-01");
-    assert_eq!(chain["this_statement"]["opening"], "1.00");
-    assert_eq!(chain["this_statement"]["opening_source"], "printed");
-    assert_eq!(chain["difference"], "-1099.00");
-    assert_eq!(chain["balance_sign"], "held");
-    assert!(chain["missing_period"].is_null());
-    assert!(chain["next_step"].as_str().unwrap().contains("2026-09-30"));
+fn open_issues(mcp: &mut Mcp) -> Vec<Value> {
+    let accounts = mcp.call("list_accounts", json!({ "entity": "example-household" }));
+    accounts["accounts"][0]["open_issues"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
 
-    let gap = section_in(&scan, "gap-november.json");
-    let chain = &gap["problem"]["chain"];
+#[test]
+fn an_out_of_order_import_records_a_gap_and_clears_it() {
+    let tmp = Tmp::new("gap");
+    let data = tmp.path().join("data");
+    let first = tmp.path().join("first");
+    let later = tmp.path().join("later");
+    let last = tmp.path().join("last");
+    for dir in [&first, &later, &last] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    copy_fixture("september.json", &first.join("september.json"));
+    fs::write(later.join("november.json"), november_after_october()).unwrap();
+    copy_fixture("october.json", &last.join("october.json"));
+
+    let mut mcp = Mcp::spawn(&data, &[&first, &later, &last], &[]);
+    september_imported(&mut mcp, &first);
+
+    // November before October: ready, with the break it would record.
+    let scan = mcp.call(
+        "scan_statements",
+        json!({ "path": later.to_str().unwrap() }),
+    );
+    let november = section_in(&scan, "november.json");
+    assert_eq!(november["status"], "ready");
+    let chain = &november["chain"][0];
     assert_eq!(chain["reason"], "missing_statement");
+    assert_eq!(chain["side"], "before");
+    assert_eq!(chain["blocks_import"], false);
+    assert_eq!(chain["records_issue"], true);
+    assert_eq!(chain["earlier_statement"]["period_end"], "2026-09-30");
+    assert_eq!(chain["later_statement"]["period_start"], "2026-11-01");
     assert_eq!(
         chain["missing_period"],
         json!({ "start": "2026-10-01", "end": "2026-10-31" })
     );
-    assert_eq!(chain["difference"], "50.00");
     assert!(chain["next_step"]
         .as_str()
         .unwrap()
         .contains("2026-10-01 to 2026-10-31"));
 
+    let imported = mcp.call(
+        "import_statements",
+        json!({ "path": later.to_str().unwrap() }),
+    );
+    let november = section_in(&imported, "november.json");
+    assert_eq!(november["status"], "imported");
+    assert_eq!(november["issues"]["opened"].as_array().unwrap().len(), 1);
+    let issue = &november["issues"]["open"][0];
+    assert_eq!(issue["reason"], "missing_statement");
+    assert_eq!(issue["status"], "open");
+    let issue_id = issue["issue_id"].as_str().unwrap().to_string();
+    assert_eq!(imported["summary"]["issues_opened"], 1);
+    let open = open_issues(&mut mcp);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["issue_id"], issue_id.as_str());
+
+    // October fills the gap: no break either side, and the scan shows the
+    // account's open issue.
+    let scan = mcp.call("scan_statements", json!({ "path": last.to_str().unwrap() }));
+    let october = section_in(&scan, "october.json");
+    assert_eq!(october["status"], "ready");
+    assert!(october["chain"].is_null(), "{october}");
+    assert_eq!(october["open_issues"][0]["issue_id"], issue_id.as_str());
+    let dry = mcp.call(
+        "import_statements",
+        json!({ "path": last.to_str().unwrap(), "dry_run": true }),
+    );
+    assert_eq!(
+        section_in(&dry, "october.json")["open_issues"][0]["issue_id"],
+        issue_id.as_str()
+    );
+
+    let imported = mcp.call(
+        "import_statements",
+        json!({ "path": last.to_str().unwrap() }),
+    );
+    let october = section_in(&imported, "october.json");
+    assert_eq!(october["status"], "imported");
+    let cleared = &october["issues"]["cleared"][0];
+    assert_eq!(cleared["issue_id"], issue_id.as_str());
+    assert_eq!(cleared["status"], "cleared");
+    assert!(cleared["next_step"].is_null());
+    assert!(october["issues"]["open"].as_array().unwrap().is_empty());
+    assert!(open_issues(&mut mcp).is_empty());
+
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    for amount in ["1100.00", "1160.00", "1220.00"] {
+        assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
+    }
+}
+
+#[test]
+fn a_mismatch_imports_and_stays_open_until_resolved() {
+    let tmp = Tmp::new("mismatch");
+    let data = tmp.path().join("data");
+    let first = tmp.path().join("first");
+    let root = tmp.path().join("later");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    copy_fixture("september.json", &first.join("september.json"));
+    // Back to back with September, but the opening is not its closing.
+    copy_fixture("chain-mismatch.json", &root.join("restated-october.json"));
+    fs::write(root.join("report-unsupported.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
+    fs::write(root.join("scan-no-text.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
+    fs::write(root.join("export.csv"), b"synthetic").unwrap();
+
+    let mut mcp = Mcp::spawn(&data, &[&first, &root], &[]);
+    september_imported(&mut mcp, &first);
+
+    let scan = mcp.call("scan_statements", json!({ "path": root.to_str().unwrap() }));
+    let mismatch = section_in(&scan, "restated-october.json");
+    assert_eq!(mismatch["status"], "ready");
+    let chain = &mismatch["chain"][0];
+    assert_eq!(chain["reason"], "balance_mismatch");
+    assert_eq!(chain["blocks_import"], false);
+    assert_eq!(chain["earlier_statement"]["period_end"], "2026-09-30");
+    assert_eq!(chain["earlier_statement"]["closing"], "1100.00");
+    assert_eq!(chain["later_statement"]["period_start"], "2026-10-01");
+    assert_eq!(chain["later_statement"]["opening"], "1.00");
+    assert_eq!(chain["later_statement"]["opening_source"], "printed");
+    assert_eq!(chain["difference"], "-1099.00");
+    assert_eq!(chain["balance_sign"], "held");
+    assert!(chain["missing_period"].is_null());
+    assert!(chain["next_step"]
+        .as_str()
+        .unwrap()
+        .contains("resolve_account_issue"));
+    assert_eq!(scan["summary"]["chain_breaks"], 1);
+
     let report = file_error(&scan, "report-unsupported.pdf");
     assert_eq!(report["column"], "unsupported");
     assert_eq!(report["reason"], "no_layout_matched");
-    assert!(report["message"]
-        .as_str()
-        .unwrap()
-        .contains("reason=no_layout_matched"));
     assert!(report["next_step"].as_str().unwrap().contains("skip it"));
     assert_eq!(
         file_error(&scan, "scan-no-text.pdf")["reason"],
@@ -914,28 +1013,179 @@ fn chain_and_unsupported_problems_say_why_and_what_next() {
         "format_not_supported"
     );
 
-    // Import is blocked the same way and says the same.
     let imported = mcp.call(
         "import_statements",
         json!({ "path": root.to_str().unwrap() }),
     );
-    let failed = section_in(&imported, "restated-october.json");
-    assert_eq!(failed["status"], "failed");
-    assert_eq!(failed["problem"]["chain"]["reason"], "balance_mismatch");
-    assert_eq!(
-        section_in(&imported, "gap-november.json")["problem"]["chain"]["reason"],
-        "missing_statement"
+    let october = section_in(&imported, "restated-october.json");
+    assert_eq!(october["status"], "imported");
+    let issue_id = october["issues"]["opened"][0]["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(october["issues"]["opened"][0]["reason"], "balance_mismatch");
+
+    // Re-importing changes nothing; the mismatch stays open.
+    let again = mcp.call(
+        "import_statements",
+        json!({ "path": root.to_str().unwrap() }),
     );
     assert_eq!(
-        file_error(&imported, "report-unsupported.pdf")["reason"],
-        "no_layout_matched"
+        section_in(&again, "restated-october.json")["status"],
+        "skipped_already_imported"
     );
-    let accounts = mcp.call("list_accounts", json!({}));
-    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
+    let open = open_issues(&mut mcp);
+    assert_eq!(open.len(), 1);
+
+    // The issue moves with its account.
+    mcp.call("create_entity", json!({ "name": "Example Business" }));
+    mcp.call(
+        "move_account",
+        json!({
+            "entity": "example-household",
+            "financial_account_id": open[0]["financial_account_id"],
+            "target_entity": "example-business",
+        }),
+    );
+    let moved = mcp.call("list_accounts", json!({ "entity": "example-business" }));
+    assert_eq!(
+        moved["accounts"][0]["open_issues"][0]["issue_id"],
+        issue_id.as_str()
+    );
+
+    let args =
+        |note: &str| json!({ "entity": "example-business", "issue_id": issue_id, "note": note });
+    assert_eq!(mcp.call_err("resolve_account_issue", args("  ")), "note");
+    assert_eq!(
+        mcp.call_err(
+            "resolve_account_issue",
+            json!({ "entity": "example-household", "issue_id": issue_id, "note": "x" })
+        ),
+        "issue"
+    );
+    let resolved = mcp.call(
+        "resolve_account_issue",
+        args("The bank restated October; difference explained."),
+    );
+    assert_eq!(resolved["issue"]["status"], "resolved");
+    assert_eq!(
+        resolved["issue"]["resolution_note"],
+        "The bank restated October; difference explained."
+    );
+    let moved = mcp.call("list_accounts", json!({ "entity": "example-business" }));
+    assert!(moved["accounts"][0]["open_issues"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        mcp.call_err("resolve_account_issue", args("again")),
+        "issue"
+    );
 
     let (ok, _, stderr) = mcp.finish();
     assert!(ok);
-    for amount in ["1100.00", "1099", "1150.00", "1.00"] {
+    for amount in ["1100.00", "1099", "1.00"] {
+        assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
+    }
+}
+
+#[test]
+fn an_unmapped_heading_is_warned_then_ignored_or_mapped() {
+    let tmp = Tmp::new("heading");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("statements");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("statement-heading.pdf"), b"%PDF-1.4 synthetic\n").unwrap();
+
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let path = json!({ "path": root.to_str().unwrap() });
+
+    // The mapped section is offered; the unmapped heading is a warning.
+    let scan = mcp.call("scan_statements", path.clone());
+    assert_eq!(statuses(&scan), ["unmapped"]);
+    let file = &scan["files"][0];
+    assert!(file["error"].is_null(), "{file}");
+    let warning = &file["warnings"][0];
+    assert_eq!(warning["code"], "unmapped_heading");
+    assert_eq!(warning["heading_ref"], "afcu:share savings");
+    assert_eq!(warning["transactions"], 0);
+    assert_eq!(warning["zero_activity"], true);
+    assert!(warning["next_step"]
+        .as_str()
+        .unwrap()
+        .contains("ignore_heading"));
+    assert_eq!(scan["summary"]["unmapped_headings"], 1);
+    // The owner's extractor map was not written; the work dir is gone.
+    assert!(!data.join("local/accounts.toml").exists());
+    let leftovers = fs::read_dir(data.join("tmp"))
+        .map(|dir| dir.count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0);
+
+    mcp.call(
+        "create_account",
+        json!({
+            "entity": "example-household",
+            "name": "Example Checking 4321",
+            "kind": "checking",
+            "section": sections(&scan)[0]["section"],
+        }),
+    );
+    let imported = mcp.call("import_statements", path.clone());
+    assert_eq!(statuses(&imported), ["imported"]);
+    assert_eq!(
+        imported["files"][0]["warnings"][0]["heading_ref"],
+        "afcu:share savings"
+    );
+
+    // Ignored: no longer flagged.
+    let ignored = mcp.call(
+        "ignore_heading",
+        json!({ "heading_ref": "afcu:share savings" }),
+    );
+    assert_eq!(ignored["changed"], true);
+    assert_eq!(ignored["ignored_headings"], json!(["afcu:share savings"]));
+    let scan = mcp.call("scan_statements", path.clone());
+    assert!(scan["files"][0]["warnings"].is_null(), "{scan}");
+    assert_eq!(scan["files"][0]["ignored_headings"], 1);
+    assert_eq!(statuses(&scan), ["already_imported"]);
+
+    // Un-ignored: flagged again.
+    let unignored = mcp.call(
+        "ignore_heading",
+        json!({ "heading_ref": "afcu:share savings", "ignore": false }),
+    );
+    assert_eq!(unignored["changed"], true);
+    let scan = mcp.call("scan_statements", path.clone());
+    assert_eq!(scan["files"][0]["warnings"][0]["zero_activity"], true);
+
+    // Mapped: the section appears, ready for an account.
+    assert_eq!(
+        mcp.call_err(
+            "map_heading",
+            json!({ "heading_ref": "afcu:share savings", "key": "ya-unmapped-heading-0" })
+        ),
+        "key"
+    );
+    let mapped = mcp.call(
+        "map_heading",
+        json!({ "heading_ref": "afcu:share savings", "key": "savings" }),
+    );
+    assert_eq!(
+        mapped["mapped_heading"]["heading_ref"],
+        "afcu:share savings"
+    );
+    let map = fs::read_to_string(data.join("local/accounts.toml")).unwrap();
+    assert!(map.contains("[accounts.\"afcu:share savings\"]"), "{map}");
+    let scan = mcp.call("scan_statements", path);
+    assert!(scan["files"][0]["warnings"].is_null(), "{scan}");
+    assert_eq!(statuses(&scan), ["already_imported", "unmapped"]);
+
+    let (ok, _, stderr) = mcp.finish();
+    assert!(ok);
+    for amount in ["25.00", "300.00", "280.00"] {
         assert!(!stderr.contains(amount), "no amounts on stderr: {stderr}");
     }
 }

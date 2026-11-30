@@ -3,8 +3,9 @@
 //! PDF the extractor refused. Used by `ya mcp` (tool output to the owner's
 //! own agent, so amounts are included); never logged.
 
+use accounting_kernel::v2::{AccountIssue, IssueSync};
 use serde_json::{json, Value};
-use statement_adapter::{ChainDetail, UnsupportedDetail};
+use statement_adapter::{ChainDetail, ChainSide, UnmappedHeading, UnsupportedDetail};
 
 /// `-1234.5` style decimal for minor units (2 places).
 pub fn money(minor: i64) -> String {
@@ -13,71 +14,167 @@ pub fn money(minor: i64) -> String {
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
 }
 
-/// Card and loan balances are stored as amounts owed; deposits as held.
-fn balance_sign(statement_kind: &str) -> &'static str {
-    match statement_kind {
-        "card" | "loan" => "owed",
-        _ => "held",
-    }
+/// The shared fields of a chain break (a would-be issue or a stored one).
+struct Break<'a> {
+    prior_period_end: &'a str,
+    prior_closing_minor: i64,
+    period_start: &'a str,
+    opening_minor: i64,
+    opening_computed: bool,
+    gap: Option<&'a (String, String)>,
 }
 
-/// The structured `chain` problem: what is on file, what this statement
-/// says, the gap between them, why that blocks the import and what to do.
-pub fn chain_json(detail: &ChainDetail, statement_kind: &str) -> Value {
-    let period_start = detail.period_start.as_str();
-    let difference = detail.opening_minor - detail.prior_closing_minor;
-    let sign = balance_sign(statement_kind);
-    let prior = format!(
+fn break_json(item: &Break<'_>, owed: bool) -> Value {
+    let difference = item.opening_minor - item.prior_closing_minor;
+    let earlier = format!(
         "{} on {}",
-        money(detail.prior_closing_minor),
-        detail.prior_period_end
+        money(item.prior_closing_minor),
+        item.prior_period_end
     );
-    let opening = format!("{} on {}", money(detail.opening_minor), period_start);
-    let (reason, mut explanation, next_step) = match &detail.gap {
+    let later = format!("{} on {}", money(item.opening_minor), item.period_start);
+    let (reason, mut explanation, next_step) = match item.gap {
         Some((first, last)) => (
             "missing_statement",
             format!(
-                "This statement's opening balance ({opening}) does not match the closing balance of the last statement on file for this account ({prior}), and no imported statement covers {first} to {last}. Most likely the statement for that period has not been imported yet."
+                "The statement starting {} opens at {later}, not at the closing of the earlier statement on file ({earlier}), and no imported statement covers {first} to {last}. Most likely the statement for that period has not been imported yet.",
+                item.period_start
             ),
             format!(
-                "Ask the owner for this account's statement(s) covering {first} to {last}, scan and import them (oldest first), then import this file again. Do not change balances to force a match."
+                "Ask the owner for this account's statement(s) covering {first} to {last} and import them, in any order; once the balances tie the issue clears by itself. If the bank issued no statement for those dates, resolve_account_issue with the owner's note."
             ),
         ),
         None => (
             "balance_mismatch",
             format!(
-                "This statement starts right after the last statement on file for this account, but its opening balance ({opening}) is not that statement's closing balance ({prior}); they differ by {}.",
+                "The statements are back to back, but the later one opens at {later}, not at the earlier one's closing ({earlier}); they differ by {}.",
                 money(difference)
             ),
             format!(
-                "Show the owner both balances and ask them to check the statement on file (ending {}) against this one: the earlier import may be from a different or corrected statement, or this file may belong to a different account with the same last 4. Do not change balances to force a match.",
-                detail.prior_period_end
+                "Show the owner both balances and ask them to check the statement ending {} against the one starting {} (a corrected statement, a bank adjustment, or another account with the same last 4). The issue stays open until the owner explains it; then resolve_account_issue with their note. Never change balances to force a match.",
+                item.prior_period_end, item.period_start
             ),
         ),
     };
-    if detail.opening_computed {
-        explanation.push_str(" This statement prints no opening balance, so it was computed from the closing balance and the transactions; a mismatch can also mean the extractor missed transactions.");
+    if item.opening_computed {
+        explanation.push_str(" The later statement prints no opening balance, so it was computed from its closing balance and transactions; a mismatch can also mean the extractor missed transactions.");
     }
     json!({
         "reason": reason,
-        "blocks_import": true,
         "explanation": explanation,
         "next_step": next_step,
-        "balance_sign": sign,
-        "previous_statement": {
-            "period_end": detail.prior_period_end,
-            "closing_minor": detail.prior_closing_minor,
-            "closing": money(detail.prior_closing_minor),
+        "balance_sign": if owed { "owed" } else { "held" },
+        "earlier_statement": {
+            "period_end": item.prior_period_end,
+            "closing_minor": item.prior_closing_minor,
+            "closing": money(item.prior_closing_minor),
         },
-        "this_statement": {
-            "period_start": period_start,
-            "opening_minor": detail.opening_minor,
-            "opening": money(detail.opening_minor),
-            "opening_source": if detail.opening_computed { "computed" } else { "printed" },
+        "later_statement": {
+            "period_start": item.period_start,
+            "opening_minor": item.opening_minor,
+            "opening": money(item.opening_minor),
+            "opening_source": if item.opening_computed { "computed" } else { "printed" },
         },
         "difference_minor": difference,
         "difference": money(difference),
-        "missing_period": detail.gap.as_ref().map(|(start, end)| json!({ "start": start, "end": end })),
+        "missing_period": item.gap.map(|(start, end)| json!({ "start": start, "end": end })),
+    })
+}
+
+/// Card and loan statements store the amount owed.
+pub fn statement_owed(statement_kind: &str) -> bool {
+    matches!(statement_kind, "card" | "loan")
+}
+
+/// Credit card, loan and other liability accounts store the amount owed.
+pub fn account_owed(account_kind: &str) -> bool {
+    matches!(account_kind, "credit_card" | "loan" | "other_liability")
+}
+
+/// A break importing would record (scan and dry run). `side` says whether
+/// it is before this statement or after it (a later statement already on
+/// file). It does not block the import.
+pub fn chain_json(detail: &ChainDetail, owed: bool) -> Value {
+    let mut value = break_json(
+        &Break {
+            prior_period_end: &detail.prior_period_end,
+            prior_closing_minor: detail.prior_closing_minor,
+            period_start: &detail.period_start,
+            opening_minor: detail.opening_minor,
+            opening_computed: detail.opening_computed,
+            gap: detail.gap.as_ref(),
+        },
+        owed,
+    );
+    value["side"] = json!(match detail.side {
+        ChainSide::Before => "before",
+        ChainSide::After => "after",
+    });
+    value["blocks_import"] = json!(false);
+    value["records_issue"] = json!(true);
+    value
+}
+
+/// A stored account issue (ADR 0014).
+pub fn issue_json(issue: &AccountIssue, owed: bool) -> Value {
+    let mut value = break_json(
+        &Break {
+            prior_period_end: &issue.prior_period_end,
+            prior_closing_minor: issue.prior_closing_minor,
+            period_start: &issue.period_start,
+            opening_minor: issue.opening_minor,
+            opening_computed: issue.opening_computed,
+            gap: issue.gap.as_ref(),
+        },
+        owed,
+    );
+    value["issue_id"] = json!(issue.id);
+    value["financial_account_id"] = json!(issue.financial_account_id);
+    value["status"] = json!(issue.status);
+    value["detected_at"] = json!(issue.detected_at);
+    if let Some(closed) = &issue.closed_at {
+        value["closed_at"] = json!(closed);
+    }
+    if let Some(note) = &issue.resolution_note {
+        value["resolution_note"] = json!(note);
+    }
+    if issue.status != "open" {
+        value.as_object_mut().map(|map| map.remove("next_step"));
+    }
+    value
+}
+
+/// One account issue sync after an import: what opened, cleared, and is open.
+pub fn sync_json(sync: &IssueSync, owed: bool) -> Value {
+    let list = |issues: &[AccountIssue]| -> Vec<Value> {
+        issues.iter().map(|issue| issue_json(issue, owed)).collect()
+    };
+    json!({
+        "opened": list(&sync.opened),
+        "cleared": list(&sync.cleared),
+        "open": list(&sync.open),
+    })
+}
+
+/// A section whose heading the extractor's map does not have.
+pub fn heading_json(heading: &UnmappedHeading) -> Value {
+    let activity = match heading.zero_activity {
+        Some(true) => {
+            "It had no activity in this period (no transactions, opening equals closing)."
+        }
+        Some(false) => "It had activity in this period.",
+        None => "Its balances could not be read.",
+    };
+    json!({
+        "heading_ref": heading.heading_ref,
+        "heading": heading.product,
+        "statement_kind": heading.kind,
+        "period": { "start": heading.period_start, "end": heading.period_end },
+        "transactions": heading.transactions,
+        "zero_activity": heading.zero_activity,
+        "explanation": format!(
+            "This account section's heading is not in the extractor's map, so it was not imported; the file's other sections were. {activity}"
+        ),
+        "next_step": "Ask the owner whether they use this account. If yes, map_heading it (a stable key and the last 4), scan again, and create or map its account. If not, ignore_heading it so it is not flagged again (undo with ignore: false).",
     })
 }
 
@@ -153,6 +250,7 @@ mod tests {
     #[test]
     fn chain_gap_and_mismatch() {
         let mut detail = ChainDetail {
+            side: ChainSide::Before,
             prior_period_end: "2026-08-31".to_string(),
             prior_closing_minor: 100_000,
             period_start: "2026-10-01".to_string(),
@@ -160,22 +258,50 @@ mod tests {
             opening_computed: false,
             gap: Some(("2026-09-01".to_string(), "2026-09-30".to_string())),
         };
-        let gap = chain_json(&detail, "deposit");
+        let gap = chain_json(&detail, false);
         assert_eq!(gap["reason"], "missing_statement");
+        assert_eq!(gap["blocks_import"], false);
+        assert_eq!(gap["side"], "before");
         assert_eq!(gap["difference"], "250.00");
         assert_eq!(gap["missing_period"]["start"], "2026-09-01");
         assert!(gap["next_step"].as_str().unwrap().contains("2026-09-30"));
         detail.gap = None;
         detail.opening_computed = true;
-        let mismatch = chain_json(&detail, "card");
+        detail.side = ChainSide::After;
+        let mismatch = chain_json(&detail, true);
         assert_eq!(mismatch["reason"], "balance_mismatch");
+        assert_eq!(mismatch["side"], "after");
         assert_eq!(mismatch["balance_sign"], "owed");
-        assert_eq!(mismatch["this_statement"]["opening_source"], "computed");
+        assert_eq!(mismatch["later_statement"]["opening_source"], "computed");
         assert!(mismatch["missing_period"].is_null());
         assert!(mismatch["explanation"]
             .as_str()
             .unwrap()
             .contains("computed"));
+    }
+
+    #[test]
+    fn heading_activity() {
+        let heading = UnmappedHeading {
+            index: 1,
+            heading_ref: "example:share savings".to_string(),
+            kind: "deposit".to_string(),
+            product: "Share Savings".to_string(),
+            period_start: "2026-10-01".to_string(),
+            period_end: "2026-10-31".to_string(),
+            transactions: 0,
+            zero_activity: Some(true),
+        };
+        let value = heading_json(&heading);
+        assert_eq!(value["zero_activity"], true);
+        assert!(value["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("no activity"));
+        assert!(value["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("ignore_heading"));
     }
 
     #[test]

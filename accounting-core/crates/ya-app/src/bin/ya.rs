@@ -205,6 +205,12 @@ fn import(args: Vec<String>) -> ExitCode {
             eprintln!("file={} {message}", file.index);
             continue;
         }
+        for heading in &file.unmapped_headings {
+            eprintln!(
+                "file={} warning=unmapped_heading transactions={}: map it on the Extractor map page or ignore it",
+                file.index, heading.transactions
+            );
+        }
         for section in &file.sections {
             let entity = section
                 .entity
@@ -215,8 +221,21 @@ fn import(args: Vec<String>) -> ExitCode {
             match &section.status {
                 SectionStatus::Imported { .. } => {
                     imported += 1;
+                    // Counts only: issue amounts stay in ya serve and ya mcp.
+                    let issues = section
+                        .issues
+                        .as_ref()
+                        .map(|sync| {
+                            format!(
+                                " issues_opened={} issues_cleared={} issues_open={}",
+                                sync.opened.len(),
+                                sync.cleared.len(),
+                                sync.open.len()
+                            )
+                        })
+                        .unwrap_or_default();
                     println!(
-                        "file={} section={} account_key={key} entity={entity} imported",
+                        "file={} section={} account_key={key} entity={entity} imported{issues}",
                         file.index,
                         section.section + 1
                     );

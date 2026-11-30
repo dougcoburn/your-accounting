@@ -28,8 +28,10 @@ use crate::v2::types::{
 const SCHEMA_SQL: &str = include_str!("../../../../../docs/schema-v2.sql");
 /// Upgrades a migration-1 database to `SCHEMA_SQL` (user_version 2).
 const MIGRATION_2_SQL: &str = include_str!("../../../../../docs/schema-v2-migration-2.sql");
+/// Upgrades a migration-2 database to `SCHEMA_SQL` (user_version 3).
+const MIGRATION_3_SQL: &str = include_str!("../../../../../docs/schema-v2-migration-3.sql");
 /// The `PRAGMA user_version` that `SCHEMA_SQL` sets.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub use crate::v2::participant::Subject;
 
@@ -308,9 +310,9 @@ pub struct DoctorReport {
 
 /// One entity database. Reads stay available when writes are refused.
 pub struct Kernel {
-    conn: Connection,
-    clock: Box<dyn Clock>,
-    ids: Box<dyn IdSource>,
+    pub(crate) conn: Connection,
+    pub(crate) clock: Box<dyn Clock>,
+    pub(crate) ids: Box<dyn IdSource>,
     actor: String,
     writable: bool,
     write_open: bool,
@@ -1115,6 +1117,42 @@ impl Kernel {
             code: code.to_string(),
             already_present: false,
         })
+    }
+
+    /// Open a write for a side table (ADR 0014): no commit, no revision.
+    /// Refused like any write when foreign keys are off, another write is
+    /// open, or the database is frozen. The caller ends it with
+    /// `end_side_write`.
+    pub(crate) fn begin_side_write(&mut self) -> Result<(), Error> {
+        self.prepare_write()?;
+        match self.latest_freeze() {
+            Ok(Some(row)) if row.active == 1 => {
+                self.rollback();
+                Err(write_frozen(&row))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Commit a side write on success, roll it back otherwise.
+    pub(crate) fn end_side_write<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(err) => {
+                    self.rollback();
+                    Err(map_sql(err, SqlSite::Read))
+                }
+            },
+            Err(err) => {
+                self.rollback();
+                Err(err)
+            }
+        }
     }
 
     fn prepare_write(&mut self) -> Result<(), Error> {
@@ -2787,7 +2825,11 @@ fn ensure_schema(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> 
         .map_err(fault)?;
     match version {
         SCHEMA_VERSION => Ok(()),
-        1 => migrate_to_2(conn, clock),
+        1 => {
+            migrate_to_2(conn, clock)?;
+            migrate_to_3(conn, clock)
+        }
+        2 => migrate_to_3(conn, clock),
         // 0 or a newer schema than this binary knows: never write to it.
         _ => Err(Error::new(Code::StorageFault, &[], vec![])),
     }
@@ -2828,6 +2870,35 @@ fn migrate_to_2(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> {
     conn.execute_batch("PRAGMA legacy_alter_table = OFF;")
         .map_err(fault)?;
     applied
+}
+
+/// Apply docs/schema-v2-migration-3.sql (new tables only) in one
+/// transaction, check foreign keys, and record it in `schema_migrations`.
+/// Any failure rolls back and leaves the migration-2 database as it was.
+fn migrate_to_3(conn: &Connection, clock: &mut dyn Clock) -> Result<(), Error> {
+    let fault = |_| Error::new(Code::StorageFault, &["migration 3"], vec![]);
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(fault)?;
+    let body = (|| -> Result<(), Error> {
+        conn.execute_batch(MIGRATION_3_SQL).map_err(fault)?;
+        let broken: i64 = conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .map_err(fault)?;
+        if broken != 0 {
+            return Err(Error::new(Code::StorageFault, &["migration 3"], vec![]));
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+            [clock.now_utc()],
+        )
+        .map_err(fault)?;
+        conn.execute_batch("COMMIT").map_err(fault)
+    })();
+    if body.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    body
 }
 
 fn read_fk(conn: &Connection) -> Result<i64, Error> {

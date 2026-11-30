@@ -594,7 +594,7 @@ fn mortgage_opening_is_computed_and_pass_through_must_net_to_zero() {
 }
 
 #[test]
-fn a_card_chain_passes_and_a_mismatch_fails() {
+fn a_card_chain_passes_and_a_mismatch_imports_with_an_open_issue() {
     let tmp = Tmp::new("card");
     let mut kernel = open(tmp.path());
     let (revision, ids) = create_accounts(
@@ -634,20 +634,23 @@ fn a_card_chain_passes_and_a_mismatch_fails() {
             .expect("close"),
         Some(22_200)
     );
-    let err = import(
+    assert!(second.issues[0].as_ref().unwrap().open.is_empty());
+    // A different October statement: it replaces the stored closing and its
+    // opening does not continue September's. It imports anyway.
+    let third = import(
         &mut kernel,
         second.seq,
         &fixture("card-mismatch.json"),
         &rows,
     )
-    .expect_err("chain");
-    let text = err.to_string();
-    assert!(text.contains("account_key=5588"));
-    assert!(text.contains("column=chain"));
-    assert!(!text.contains("Example"));
-    assert!(!text.contains("1.00"));
-    assert!(!text.contains("11.00"));
-    assert_eq!(kernel.observation_count().expect("count"), 4);
+    .expect("imports with an issue");
+    let sync = third.issues[0].as_ref().expect("synced");
+    assert_eq!(sync.open.len(), 1);
+    let issue = &sync.open[0];
+    assert_eq!(issue.kind, "balance_mismatch");
+    assert_eq!(issue.prior_closing_minor, 21_200);
+    assert_eq!(issue.opening_minor, 100);
+    assert_eq!(issue.gap, None);
     assert_eq!(kernel.statement_count().expect("statements"), 2);
 }
 
@@ -786,7 +789,7 @@ fn a_non_usd_account_fails_the_file() {
 }
 
 #[test]
-fn chain_mismatch_and_a_duplicate_id_write_nothing() {
+fn a_chain_mismatch_imports_and_a_duplicate_id_writes_nothing() {
     let tmp = Tmp::new("bad");
     let mut kernel = open(tmp.path());
     let (revision, ids) = create_accounts(
@@ -800,29 +803,23 @@ fn chain_mismatch_and_a_duplicate_id_write_nothing() {
     );
     let rows = vec![checking(ids[0].clone())];
     let first = import(&mut kernel, revision, &fixture("september.json"), &rows).expect("sept");
-    let err = import(
+    let second = import(
         &mut kernel,
         first.seq,
         &fixture("chain-mismatch.json"),
         &rows,
     )
-    .expect_err("chain");
-    let text = err.to_string();
-    assert!(text.contains("account_key=1234"));
-    assert!(text.contains("period=2026-10-01..2026-10-31"));
-    assert!(text.contains("column=chain"));
-    assert!(!text.contains("Example"));
-    assert!(!text.contains("1.00"));
-    assert!(!text.contains("61.00"));
-    assert_eq!(kernel.observation_count().expect("count"), 1);
-    assert_eq!(kernel.statement_count().expect("statements"), 1);
-    let chain = err.chain_detail().expect("chain detail");
-    assert_eq!(chain.prior_period_end, "2026-09-30");
-    assert_eq!(chain.prior_closing_minor, 110_000);
-    assert_eq!(chain.period_start, "2026-10-01");
-    assert_eq!(chain.opening_minor, 100);
-    assert!(!chain.opening_computed);
-    assert_eq!(chain.gap, None);
+    .expect("a chain break does not block");
+    assert!(!second.noop);
+    assert_eq!(kernel.statement_count().expect("statements"), 2);
+    let issue = &second.issues[0].as_ref().expect("synced").open[0];
+    assert_eq!(issue.kind, "balance_mismatch");
+    assert_eq!(issue.prior_period_end, "2026-09-30");
+    assert_eq!(issue.prior_closing_minor, 110_000);
+    assert_eq!(issue.period_start, "2026-10-01");
+    assert_eq!(issue.opening_minor, 100);
+    assert!(!issue.opening_computed);
+    let first = second;
 
     let duplicate = r#"{
         "schema_version": "1.0.0",
@@ -859,7 +856,8 @@ fn chain_mismatch_and_a_duplicate_id_write_nothing() {
     let err = import(&mut kernel, first.seq, duplicate, &rows).expect_err("dup");
     assert!(err.to_string().contains("column=transaction_id"));
     assert!(!err.to_string().contains("Example Hardware"));
-    assert_eq!(kernel.observation_count().expect("count"), 1);
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+    assert_eq!(kernel.statement_count().expect("statements"), 2);
 }
 
 #[test]
@@ -1147,10 +1145,13 @@ fn november() -> String {
         .replace("2026-10-31", "2026-11-30")
         .replace("2026-10-", "2026-11-")
         .replace("2026-09-", "2026-11-")
+        // New transaction ids: November's activity is not October's.
+        .replace("55d5e10b", "75d5e10b")
+        .replace("cad99505", "ead99505")
 }
 
 #[test]
-fn a_chain_gap_reports_the_missing_period() {
+fn an_out_of_order_import_fills_a_gap_and_clears_the_issue() {
     let tmp = Tmp::new("gap");
     let mut kernel = open(tmp.path());
     let (revision, ids) = create_accounts(
@@ -1164,20 +1165,143 @@ fn a_chain_gap_reports_the_missing_period() {
     );
     let rows = vec![checking(ids[0].clone())];
     let first = import(&mut kernel, revision, &fixture("september.json"), &rows).expect("sept");
+    // November continues October (opening = October's closing), but October
+    // is not imported yet.
     let november = november()
-        .replace("1100.00", "1150.00")
-        .replace("1160.00", "1210.00");
-    let err = import(&mut kernel, first.seq, &november, &rows).expect_err("chain");
-    assert!(err.to_string().contains("column=chain"));
-    assert!(!err.to_string().contains("1150"));
-    let chain = err.chain_detail().expect("chain detail");
-    assert_eq!(chain.prior_period_end, "2026-09-30");
-    assert_eq!(chain.prior_closing_minor, 110_000);
-    assert_eq!(chain.period_start, "2026-11-01");
-    assert_eq!(chain.opening_minor, 115_000);
+        .replace("1160.00", "1220.00")
+        .replace("1100.00", "1160.00");
+    let second = import(&mut kernel, first.seq, &november, &rows).expect("nov imports");
+    let sync = second.issues[0].as_ref().expect("synced");
+    assert_eq!(sync.opened.len(), 1);
+    let issue = &sync.open[0];
+    assert_eq!(issue.kind, "missing_statement");
+    assert_eq!(issue.prior_period_end, "2026-09-30");
+    assert_eq!(issue.prior_closing_minor, 110_000);
+    assert_eq!(issue.period_start, "2026-11-01");
+    assert_eq!(issue.opening_minor, 116_000);
     assert_eq!(
-        chain.gap,
+        issue.gap,
         Some(("2026-10-01".to_string(), "2026-10-31".to_string()))
     );
-    assert_eq!(kernel.statement_count().expect("statements"), 1);
+    assert_eq!(kernel.statement_count().expect("statements"), 2);
+    // October arrives last: both neighbours tie, the gap issue clears.
+    let third = import(&mut kernel, second.seq, &fixture("october.json"), &rows).expect("oct");
+    let sync = third.issues[0].as_ref().expect("synced");
+    assert!(sync.open.is_empty(), "{sync:?}");
+    assert_eq!(sync.cleared.len(), 1);
+    assert_eq!(sync.cleared[0].status, "cleared");
+    assert!(sync.cleared[0].closed_at.is_some());
+    let all = kernel.account_issues(Some(&ids[0]), false).expect("issues");
+    assert_eq!(all.len(), 1, "a cleared issue is kept, not deleted");
+}
+
+#[test]
+fn a_mismatch_stays_open_until_the_owner_resolves_it() {
+    let tmp = Tmp::new("resolve");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    // The later statement first, then the earlier one: the break is found
+    // when September (the earlier neighbour) is imported.
+    let first = import(
+        &mut kernel,
+        revision,
+        &fixture("chain-mismatch.json"),
+        &rows,
+    )
+    .expect("oct");
+    assert!(first.issues[0].as_ref().unwrap().open.is_empty());
+    let second = import(&mut kernel, first.seq, &fixture("september.json"), &rows).expect("sept");
+    let open = &second.issues[0].as_ref().unwrap().open;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].kind, "balance_mismatch");
+    let id = open[0].id.clone();
+    // Re-importing does not duplicate or clear it.
+    let again = import(
+        &mut kernel,
+        second.seq,
+        &fixture("chain-mismatch.json"),
+        &rows,
+    )
+    .expect("again");
+    let sync = again.issues[0].as_ref().unwrap();
+    assert!(sync.opened.is_empty() && sync.cleared.is_empty());
+    assert_eq!(sync.open.len(), 1);
+    // Resolving needs a note.
+    assert!(kernel.resolve_account_issue(&id, "  ").is_err());
+    let resolved = kernel
+        .resolve_account_issue(&id, "bank corrected the October statement")
+        .expect("resolve");
+    assert_eq!(resolved.status, "resolved");
+    assert_eq!(
+        resolved.resolution_note.as_deref(),
+        Some("bank corrected the October statement")
+    );
+    assert!(kernel.resolve_account_issue(&id, "twice").is_err());
+    // The same break with the same balances is not reopened.
+    let later = import(
+        &mut kernel,
+        again.seq,
+        &fixture("chain-mismatch.json"),
+        &rows,
+    )
+    .expect("later");
+    assert!(later.issues[0].as_ref().unwrap().open.is_empty());
+    assert!(kernel
+        .account_issues(Some(&ids[0]), true)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_preview_reports_breaks_on_both_sides() {
+    let tmp = Tmp::new("preview");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[Book {
+            name: "Example Checking ...1234",
+            kind: FinancialKind::Checking,
+            last4: Some("1234"),
+            currency: "USD",
+        }],
+    );
+    let rows = vec![checking(ids[0].clone())];
+    import(
+        &mut kernel,
+        revision,
+        &fixture("chain-mismatch.json"),
+        &rows,
+    )
+    .expect("oct");
+    let bound = bindings(&rows);
+    let json = fixture("september.json");
+    let preview = statement_adapter::preview_statement_sections(
+        &kernel,
+        &ImportRequest {
+            json: &json,
+            feed_id: FEED,
+            feed_name: "Synthetic statements",
+            expected_revision: 0,
+            accounts: &bound,
+        },
+        None,
+    )
+    .expect("preview");
+    assert_eq!(preview.chain.len(), 1);
+    let after = &preview.chain[0];
+    assert_eq!(after.side, statement_adapter::ChainSide::After);
+    assert_eq!(after.prior_period_end, "2026-09-30");
+    assert_eq!(after.prior_closing_minor, 110_000);
+    assert_eq!(after.period_start, "2026-10-01");
+    assert_eq!(after.opening_minor, 100);
+    assert_eq!(after.gap, None);
 }
