@@ -2,7 +2,7 @@
 
 Status: Proposed (PR for the paystub parser, 2026-11-29). The owner chose to parse paystub PDFs; this records how.
 
-Numbering note: ADR 0014 is taken by the open statement-chain PR (#94); this ADR does not depend on it.
+Numbering note: ADR 0014 is the statement-chain record (#94, merged first); this ADR does not depend on it, and paystub evidence uses its own database, so it adds no entity schema migration.
 
 ## Context
 The paystub is the source of truth for a paycheck (U28, ADR 0012). The owner's stubs are ADP Workforce Now "Earnings Statement" PDFs with a text layer, one stub per page, newest first. Their sections are Earnings, W/H Taxes, Deductions, Net Pay, Net Pay Distribution (split deposits by last 4) and Employee Benefits, Allowances, and Other (employer-paid memo lines, including the employer HSA, which are not subtracted from net pay). Each has Current Period and Year To Date columns. Line labels are configured by the employer. The Roth 401k and employee HSA labels have not been seen on a real stub yet.

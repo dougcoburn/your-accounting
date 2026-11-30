@@ -11,10 +11,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use accounting_kernel::v2::Kernel;
+use accounting_kernel::v2::{IssueSync, Kernel};
 use statement_adapter::{
-    error_column, extract_statement_files, import_statement_sections, statement_accounts,
-    AccountBinding, ChainDetail, ConfigAccount, ImportConfig, ImportRequest, UnsupportedDetail,
+    error_column, extract_statement_files, import_statement_sections, is_placeholder_key,
+    statement_accounts, AccountBinding, ConfigAccount, ImportConfig, ImportRequest,
+    UnmappedHeading, UnsupportedDetail,
 };
 
 use crate::error::AppError;
@@ -54,8 +55,10 @@ pub struct SectionResult {
     /// The upload page does not offer to create an account for it.
     pub pass_through: bool,
     pub status: SectionStatus,
-    /// For a `chain` failure: the balances that did not connect.
-    pub chain: Option<ChainDetail>,
+    /// After an import (or a re-import that wrote nothing): the account
+    /// issues the re-sync opened and cleared, and every open one (ADR 0014).
+    /// `None` when not imported or the re-sync could not run.
+    pub issues: Option<IssueSync>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +70,11 @@ pub struct RoutedFile {
     pub error: Option<(String, String)>,
     /// Why the extractor refused the PDF, for an `unsupported` error.
     pub unsupported: Option<UnsupportedDetail>,
+    /// Sections whose heading the extractor's map lacks, not imported, minus
+    /// the ones the owner ignored.
+    pub unmapped_headings: Vec<UnmappedHeading>,
+    /// Sections skipped because the owner ignored their heading.
+    pub ignored_headings: u32,
     pub sections: Vec<SectionResult>,
 }
 
@@ -129,6 +137,7 @@ pub fn import_routed(
     let registry = Registry::open(data_dir)?;
     let entities = registry.list()?;
     let extracted = extract_statement_files(config, data_dir, paths, command)?;
+    let ignored = registry.ignored_headings()?;
     let mut kernels: HashMap<String, Result<(RegisteredEntity, Kernel), AppError>> = HashMap::new();
     let mut out = Vec::with_capacity(extracted.len());
     for file in extracted {
@@ -137,8 +146,17 @@ pub fn import_routed(
             path: file.path,
             error: None,
             unsupported: file.unsupported,
+            unmapped_headings: Vec::new(),
+            ignored_headings: 0,
             sections: Vec::new(),
         };
+        for heading in file.unmapped_headings {
+            if ignored.contains(&heading.heading_ref) {
+                routed.ignored_headings += 1;
+            } else {
+                routed.unmapped_headings.push(heading);
+            }
+        }
         let json = match file.json {
             Ok(json) => json,
             Err(error) => {
@@ -157,6 +175,9 @@ pub fn import_routed(
         };
         let pass_through = pass_through_sections(&json);
         for (section, account) in accounts.into_iter().enumerate() {
+            if is_placeholder_key(&account.key) {
+                continue;
+            }
             let mut result = SectionResult {
                 pass_through: pass_through.get(section).copied().unwrap_or(false),
                 section,
@@ -167,7 +188,7 @@ pub fn import_routed(
                 last4: account.last4.clone(),
                 entity: None,
                 status: SectionStatus::Unmapped,
-                chain: None,
+                issues: None,
             };
             let rows: Vec<&ConfigAccount> = config
                 .account
@@ -239,11 +260,11 @@ pub fn import_routed(
                         },
                         Some(&[section]),
                     )
-                    .map_err(|err| {
-                        result.chain = err.chain_detail().cloned();
-                        AppError::new(error_column(&err), err.to_string())
-                    })
+                    .map_err(|err| AppError::new(error_column(&err), err.to_string()))
                 });
+            if let Ok(report) = &outcome {
+                result.issues = report.issues.first().cloned().flatten();
+            }
             result.status = match outcome {
                 Ok(report) if report.noop => SectionStatus::Skipped,
                 Ok(report) => SectionStatus::Imported {
