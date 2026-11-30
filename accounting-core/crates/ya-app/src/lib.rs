@@ -27,6 +27,7 @@ pub mod multipart;
 pub mod registry;
 pub mod relocate;
 pub mod routing;
+pub mod scan_detail;
 pub mod service;
 pub mod web;
 

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use accounting_kernel::v2::Kernel;
 use statement_adapter::{
     error_column, extract_statement_files, import_statement_sections, statement_accounts,
-    AccountBinding, ConfigAccount, ImportConfig, ImportRequest,
+    AccountBinding, ChainDetail, ConfigAccount, ImportConfig, ImportRequest, UnsupportedDetail,
 };
 
 use crate::error::AppError;
@@ -54,6 +54,8 @@ pub struct SectionResult {
     /// The upload page does not offer to create an account for it.
     pub pass_through: bool,
     pub status: SectionStatus,
+    /// For a `chain` failure: the balances that did not connect.
+    pub chain: Option<ChainDetail>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +65,8 @@ pub struct RoutedFile {
     pub path: PathBuf,
     /// A file-level failure (extractor, unreadable JSON, schema): no sections.
     pub error: Option<(String, String)>,
+    /// Why the extractor refused the PDF, for an `unsupported` error.
+    pub unsupported: Option<UnsupportedDetail>,
     pub sections: Vec<SectionResult>,
 }
 
@@ -132,6 +136,7 @@ pub fn import_routed(
             index: file.index,
             path: file.path,
             error: None,
+            unsupported: file.unsupported,
             sections: Vec::new(),
         };
         let json = match file.json {
@@ -162,6 +167,7 @@ pub fn import_routed(
                 last4: account.last4.clone(),
                 entity: None,
                 status: SectionStatus::Unmapped,
+                chain: None,
             };
             let rows: Vec<&ConfigAccount> = config
                 .account
@@ -233,7 +239,10 @@ pub fn import_routed(
                         },
                         Some(&[section]),
                     )
-                    .map_err(|err| AppError::new(error_column(&err), err.to_string()))
+                    .map_err(|err| {
+                        result.chain = err.chain_detail().cloned();
+                        AppError::new(error_column(&err), err.to_string())
+                    })
                 });
             result.status = match outcome {
                 Ok(report) if report.noop => SectionStatus::Skipped,

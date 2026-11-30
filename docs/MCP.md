@@ -49,8 +49,12 @@ checkout and `/ABS/Statements` with the folder you keep statements in.
 - **Output.** Stdout carries JSON-RPC only. Stderr gets one startup line;
   requests are not logged. Tool results carry bank, product, statement kind,
   period, transaction counts, account names and ids, and the last 4 digits of
-  numbers; never a description, an amount, or a full number. File paths are
-  returned as given, so they are the handle the agent passes back.
+  numbers; never a transaction description or amount, or a full number. The
+  one exception is a `chain` problem, which shows the two balances that did
+  not connect so you can act on it; those amounts go only to your agent,
+  never to stderr or a log (error messages stay `account_key=.. period=..
+  column=chain`). File paths are returned as given, so they are the handle
+  the agent passes back.
 - **No network.** `ya mcp` opens no sockets; the only subprocess is the
   extractor (`bankstmt`) on PDFs.
 - `ya serve` and `ya mcp` can run at the same time on one data directory.
@@ -115,6 +119,66 @@ travel through the agent.
 The server also publishes the workflow below as its `instructions`, as the
 prompt `import_statements_workflow`, and as the resource
 `ya://docs/statement-workflow`.
+
+## Problems and what to do
+
+Every problem the owner has to act on carries `reason`, `explanation` and
+`next_step`.
+
+**`chain`** (`problem.chain` on a `would_fail` or `failed` section). A
+statement's opening balance must equal the closing balance of the latest
+statement already stored for that account that **ends before this one
+starts**. If not, that section is blocked: nothing from it is written, and
+the scan shows `would_fail`. Other sections and files still import.
+
+```json
+"problem": {
+  "column": "chain",
+  "message": "account_key=1234 period=2026-11-01..2026-11-30 column=chain",
+  "chain": {
+    "reason": "missing_statement",
+    "blocks_import": true,
+    "previous_statement": { "period_end": "2026-09-30", "closing": "11.00", "closing_minor": 1100 },
+    "this_statement": { "period_start": "2026-11-01", "opening": "11.50", "opening_minor": 1150, "opening_source": "printed" },
+    "difference": "0.50",
+    "difference_minor": 50,
+    "missing_period": { "start": "2026-10-01", "end": "2026-10-31" },
+    "balance_sign": "held",
+    "explanation": "…",
+    "next_step": "Ask the owner for this account's statement(s) covering 2026-10-01 to 2026-10-31, …"
+  }
+}
+```
+
+- `missing_statement`: there are uncovered days between the two periods
+  (`missing_period`). Import the missing statement(s) first, oldest first,
+  then this file again.
+- `balance_mismatch`: the periods are back to back but the balances differ.
+  Either the statement on file or this one is not the one you expect (a
+  corrected statement, or another account with the same last 4).
+- `opening_source: computed`: the statement printed no opening, so it was
+  computed from the closing and the transactions; a mismatch can also mean
+  missing transactions.
+- `balance_sign`: `owed` for card and loan statements (a positive balance is
+  what you owe), `held` for deposits.
+- A gap with matching balances is not a problem, and is not reported.
+  Overlapping periods are not checked here: a stored statement that ends on
+  or after this one's start is not "the previous one". A statement that is
+  already stored is not re-checked when an earlier one arrives later.
+
+**`unsupported`** (file `error`): the extractor refused the PDF. `reason`
+comes from the extractor's one-line error, classified without passing its
+text on (and never logged):
+
+| `reason` | Meaning | Next step |
+| --- | --- | --- |
+| `no_layout_matched` | No statement parser recognised it: not a bank, card or loan statement, or a bank/layout ya cannot read yet. | Ask what the file is. Not a statement (report, paystub, tax form): skip it; keep it outside ya as evidence if useful. A statement from a new bank: skip it for now; it needs a parser. |
+| `no_text_layer` | A scan or photo with no text. | Use the bank's own downloaded PDF. |
+| `unmapped_heading` | The statement prints an account heading the extractor's map lacks (`heading_ref`). | Add it on `ya serve`'s Extractor map page, then scan again. |
+| `ambiguous_layout`, `layout_not_implemented`, `parse_failed` | Parser problems (`layouts` lists the ids when known). | Skip the file and report it. |
+
+**`unsupported_format`** (QFX, OFX, QBO, CSV): not imported yet; use the PDF
+statement for the same period.
 
 ## Account rules the agent follows
 
