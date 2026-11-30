@@ -135,6 +135,13 @@ warnings with the heading, transaction count and, when the extracted data
 shows it, whether the section had zero activity (opening equals closing and
 no transactions).
 
+Warning only, nothing written: the placeholder sections are read leniently
+for the warning and then emptied (no rows; balances kept only when they read
+cleanly) in the extracted JSON, in memory and in the cached
+`<data>/extracted/` file, before the strict statement reader sees them.
+Otherwise a row the importer refuses in an idle section (for example a zero
+dividend, `column=amount`) failed the whole file, mapped sections included.
+
 The owner chooses per heading:
 - **map it**: `map_heading` (MCP) or the Extractor map page writes the entry
   to `<data>/local/accounts.toml`; the next scan shows the section;

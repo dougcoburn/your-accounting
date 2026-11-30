@@ -48,7 +48,12 @@ case "$pdf" in
       exit 3
     fi
     [ -n "$out" ] || exit 1
-    sed "s/@SAVINGS_KEY@/$key/" "$(dirname "$0")/heading-savings.json" > "$out"
+    case "$pdf" in
+      *heading-zero-row*) src=heading-savings-zero-row.json ;;
+      *heading-active*) src=heading-savings-active.json ;;
+      *) src=heading-savings.json ;;
+    esac
+    sed "s/@SAVINGS_KEY@/$key/" "$(dirname "$0")/$src" > "$out"
     exit 0 ;;
 esac
 dir=$(dirname "$pdf")

@@ -114,13 +114,14 @@ fn clean(line: &str) -> &str {
     line.trim_start_matches('\u{c}')
 }
 
-/// `-12.34`, `12.34`, `$1,234.56`, `(12.34)` -> hundredths.
+/// `-12.34`, `12.34`, `$1,234.56`, `(12.34)`, `12.34-` -> hundredths.
 pub fn amount(token: &str) -> Option<i64> {
     let (negative, body) = match token.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
         Some(inner) => (true, inner),
-        None => match token.strip_prefix('-') {
-            Some(inner) => (true, inner),
-            None => (false, token),
+        None => match (token.strip_prefix('-'), token.strip_suffix('-')) {
+            (Some(inner), _) => (true, inner),
+            (None, Some(inner)) => (true, inner),
+            (None, None) => (false, token),
         },
     };
     let body = body.strip_prefix('$').unwrap_or(body).replace(',', "");
@@ -196,17 +197,19 @@ fn row(line: &str) -> Row {
     }
     let mut last4 = None;
     if let Some(at) = text.find("A/C:") {
-        let digits: String = text[at + 4..]
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if (4..=4).contains(&digits.len()) {
-            last4 = Some(digits);
-        }
+        last4 = account_last4(&text[at + 4..]);
         text.truncate(at);
     }
-    let mut tokens: Vec<&str> = text.split_whitespace().collect();
+    // A lone `$` (a currency column printed apart from the amount) is not a
+    // label word; a trailing percent (a split's percent column) is not an
+    // amount and must not stop the amounts from being read.
+    let mut tokens: Vec<&str> = text
+        .split_whitespace()
+        .filter(|token| *token != "$")
+        .collect();
+    while tokens.last().is_some_and(|token| token.ends_with('%')) {
+        tokens.pop();
+    }
     let mut numbers = Vec::new();
     while let Some(value) = tokens.last().and_then(|token| amount(token)) {
         numbers.push(value);
@@ -220,6 +223,17 @@ fn row(line: &str) -> Row {
         memo_only,
         voucher,
     }
+}
+
+/// The last 4 digits after `A/C:`, masked or not: `1111`, `xxxx1111`,
+/// `****1111`, ` ...1111`. Fewer than 4 digits is no last 4.
+fn account_last4(rest: &str) -> Option<String> {
+    let token = rest
+        .split_whitespace()
+        .take(2)
+        .find(|token| token.bytes().any(|b| b.is_ascii_digit()))?;
+    let digits: Vec<char> = token.chars().filter(char::is_ascii_digit).collect();
+    (digits.len() >= 4).then(|| digits[digits.len() - 4..].iter().collect())
 }
 
 /// Split the employer-paid marker and a filing-status suffix off a label.
@@ -334,10 +348,22 @@ fn stub(page: usize, lines: &[&str]) -> Result<PrintedStub, PaystubError> {
     let mut out = Vec::new();
     let mut unreadable = 0;
     let mut seen_body = false;
+    // A row pdftotext wrapped: its label alone on one line and its amounts
+    // (with no label) on the next, in either order.
+    let mut pending_label: Option<String> = None;
+    let mut orphan: Option<Row> = None;
     for raw in lines {
         let line = raw.trim();
         if line.is_empty() || line.starts_with("**") {
             continue;
+        }
+        let header = matches!(
+            line,
+            "Earnings" | "W/H Taxes" | "Deductions" | "Net Pay Distribution"
+        ) || line.starts_with("Employee Benefits");
+        if header {
+            unreadable += u32::from(pending_label.take().is_some());
+            unreadable += u32::from(orphan.take().is_some());
         }
         match line {
             "Earnings" => {
@@ -366,7 +392,49 @@ fn stub(page: usize, lines: &[&str]) -> Result<PrintedStub, PaystubError> {
         if !seen_body || (line.contains("Current Period") && line.contains("Year To Date")) {
             continue;
         }
-        let parsed = row(line);
+        let mut parsed = row(line);
+        if parsed.numbers.is_empty() && parsed.label.is_empty() && parsed.last4.is_some() {
+            // `A/C:####` (a smaller font) pushed onto its own line.
+            match out.last_mut() {
+                Some(
+                    previous @ PrintedLine {
+                        section: Section::Distribution,
+                        account_last4: None,
+                        ..
+                    },
+                ) => {
+                    previous.account_last4 = parsed.last4;
+                }
+                _ => unreadable += 1,
+            }
+            continue;
+        }
+        if parsed.numbers.is_empty() && !parsed.label.is_empty() && section.is_some() {
+            if let Some(mut amounts) = orphan.take() {
+                amounts.label = parsed.label;
+                if amounts.last4.is_none() {
+                    amounts.last4 = parsed.last4;
+                }
+                parsed = amounts;
+            } else {
+                pending_label = Some(match pending_label.take() {
+                    Some(start) => format!("{start} {}", parsed.label),
+                    None => parsed.label,
+                });
+                continue;
+            }
+        } else if !parsed.numbers.is_empty() && parsed.label.is_empty() && section.is_some() {
+            match pending_label.take() {
+                Some(label) => parsed.label = label,
+                None => {
+                    unreadable += u32::from(orphan.replace(parsed).is_some());
+                    continue;
+                }
+            }
+        } else {
+            unreadable += u32::from(pending_label.take().is_some());
+            unreadable += u32::from(orphan.take().is_some());
+        }
         if parsed.label == "Gross Pay" {
             gross = totals(&parsed);
             continue;
@@ -397,6 +465,7 @@ fn stub(page: usize, lines: &[&str]) -> Result<PrintedStub, PaystubError> {
         };
         out.push(line);
     }
+    unreadable += u32::from(pending_label.is_some()) + u32::from(orphan.is_some());
     if gross.current_minor.is_none() {
         return Err(PaystubError::Header { field: "gross_pay" });
     }
@@ -481,6 +550,10 @@ mod tests {
         assert_eq!(amount("8000.00"), Some(800_000));
         assert_eq!(amount("-40.00"), Some(-4_000));
         assert_eq!(amount("$1,234.56"), Some(123_456));
+        assert_eq!(amount("12.34-"), Some(-1_234));
+        assert_eq!(account_last4("xxxx1111"), Some("1111".to_string()));
+        assert_eq!(account_last4(" ****2222 "), Some("2222".to_string()));
+        assert_eq!(account_last4("12"), None);
         assert_eq!(amount("(1.50)"), Some(-150));
         assert_eq!(amount("1002DD"), None);
         assert_eq!(amount("1"), None);

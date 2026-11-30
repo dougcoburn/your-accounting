@@ -16,12 +16,12 @@ The paystub is the source of truth for a paycheck (U28, ADR 0012). The owner's s
    - Matching ignores case, spacing, the employer-paid `*` and filing-status suffixes. Simple `*` globs are allowed, and exact keys win over globs.
    - Unknown labels are `unmapped_label` warnings and are never dropped. The line keeps counting in the checks, but the stub is not recipe-ready.
    - The map is a small TOML subset parsed in-crate, because the workspace has no TOML dependency.
-4. **Checks are issues.** These are checked for both current and year to date:
+4. **Checks are issues, on the Current Period column only** (the owner's rule):
    - the earnings lines add up to gross;
    - gross − W/H taxes − deductions = net (memo lines excluded);
-   - the deposit legs add up to net.
+   - the deposit legs (their Current Period amounts) add up to net.
 
-   Year-to-date continuity between neighbouring stubs is a warning.
+   Year To Date values are carried in the output for information and are never checked, within a stub or across stubs. Checking them reported `deposits_do_not_sum_to_net` on real stubs whose Year To Date distribution legs legitimately differ from Year To Date net pay, while this period's three legs (two fixed amounts and a remainder) tied to net. A distribution row with no Current Period amount is not a deposit leg (`ytd_only_distribution_row` warning). Wrapped rows, a detached `A/C:`, masked accounts and `$`/percent formats are read as one row.
 5. **Evidence, not postings.** Parsed stubs go to `<data>/paystubs.sqlite`, not into an entity database.
    - **Why not an entity database:** no entity is known for a paystub until U28 assigns the earner's books, and a kernel table would need a schema migration that collides with the open migration-3 PR.
    - **Append-only:** the store has no-update and no-delete triggers (the ADR 0002 spirit).

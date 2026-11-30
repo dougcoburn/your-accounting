@@ -453,11 +453,21 @@ pub fn extract_statement_files(
             fail("extractor", "column=extractor".to_string())
         } else {
             match extract_pdf(&executable, config.bankstmt_debug, data_dir, path) {
-                Ok((extracted, refs)) => match fs::read_to_string(extracted) {
-                    Ok(json) => {
-                        headings = crate::headings::unmapped_headings(&json, &refs);
-                        Ok(json)
-                    }
+                Ok((extracted, refs)) => match fs::read_to_string(&extracted) {
+                    Ok(json) if refs.is_empty() => Ok(json),
+                    // Unmapped headings are warnings only: their sections are
+                    // emptied before any strict read, in memory and in the
+                    // cached extraction that `ya serve` re-reads.
+                    Ok(json) => match crate::headings::quarantine(&json, &refs) {
+                        Some((emptied, found)) => {
+                            headings = found;
+                            match fs::write(&extracted, &emptied) {
+                                Ok(()) => Ok(emptied),
+                                Err(_) => fail("json", "column=json".to_string()),
+                            }
+                        }
+                        None => Ok(json),
+                    },
                     Err(_) => fail("json", "column=json".to_string()),
                 },
                 Err(ExtractError::MissingTool) => {

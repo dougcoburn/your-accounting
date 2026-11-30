@@ -172,19 +172,29 @@ statements. Design record: [ADR 0015](adr/0015-paystub-evidence.md).
   `other_deduction`), employer-paid memo lines (`hsa_employer`,
   `employer_401k`, `employer_paid`). Deposit legs are
   `net_pay_distribution` and Flex PTO hours are `accrual_hours` (not money).
-- **Checks** (current and year to date), reported as `issues` with
-  `expected`, `printed` and `difference`:
+- **Checks** use the **Current Period** column only, reported as `issues`
+  with `expected`, `printed` and `difference`. Year To Date values are
+  carried (`ytd_minor`, `ytd`) for information and are never checked: Year
+  To Date distribution legs can legitimately differ from Year To Date net
+  pay (a leg added or changed during the year, an earlier paper check).
   - `earnings_do_not_sum_to_gross`
   - `net_pay_mismatch`: Gross Pay - W/H taxes - deductions != Net Pay.
     Employer memo lines (including the employer HSA) are not subtracted.
-  - `deposits_do_not_sum_to_net`: the Net Pay Distribution legs != Net Pay.
+  - `deposits_do_not_sum_to_net`: the Net Pay Distribution legs (their
+    Current Period amounts) != Net Pay. Typically two fixed-amount legs
+    plus a remainder leg (`Direct Deposit Net Check`).
   - `amount_unreadable`: a line had no readable current amount.
 
   Warnings: `unmapped_label`, `unclassified_benefit_row` (a non-memo money
   row in the benefits section, kept out of the check), `deposit_without_last4`,
-  `no_deposit_legs`, `unreadable_rows`, and per file `ytd_gap` (an earlier
-  stub's year to date plus the later stub's current is not the later year to
-  date: a paycheck between them may be missing).
+  `ytd_only_distribution_row` (a distribution row with a Year To Date
+  amount but no Current Period amount: not a deposit leg of this paycheck),
+  `no_deposit_legs`, `unreadable_rows`.
+- **Robust rows.** A row pdftotext wrapped (label on one line, amounts on
+  the next, in either order), an `A/C:` pushed onto its own line, a masked
+  account (`A/C:xxxx1111`, `****1111`), `$` amounts with or without a space,
+  thousands separators, trailing minus signs and a trailing percent column
+  are all read as one row with this period's amount.
 - **Per stub** the result has `pay_date` (the effective date), `period`,
   `voucher`, `gross`, `net_pay`, `status`, `recipe_ready`, `issues`,
   `warnings`, `deposits` and, when the stub adds up and every label has a
@@ -324,7 +334,10 @@ for each one (`[accounts."<bank>:<heading>"]` in its map). A heading it has
 no key for no longer blocks the file: the file's other sections import, and
 the heading is reported with its `transactions` count and, when the
 statement shows it, `zero_activity` (opening equals closing and no
-transactions):
+transactions; rows with a zero or missing amount are not counted). Nothing
+is written for that section: its rows are dropped from the extracted data
+before anything validates it, so a row the importer would refuse (such as
+a zero dividend on an idle share savings) cannot fail the file:
 
 ```json
 "warnings": [{

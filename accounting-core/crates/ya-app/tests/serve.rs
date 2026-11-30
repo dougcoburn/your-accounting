@@ -874,6 +874,72 @@ fn upload_pdf_runs_the_extractor_and_maps_to_an_existing_account() {
     assert_eq!(bad.status, 400);
 }
 
+/// Upload an AFCU-style PDF whose savings heading is unmapped, map its
+/// checking section to an existing account, and return the page and the
+/// entity's observation count.
+fn upload_heading_statement(name: &str) -> (String, usize, i64) {
+    let tmp = Tmp::new(name);
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let created = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Example Checking"),
+            ("kind", "checking"),
+            ("last4", "4321"),
+        ],
+    );
+    assert_eq!(created.status, 303);
+    let pdf: &[u8] = b"%PDF-1.4 synthetic\n";
+    let response = upload(&app, &slug, &[(&format!("{name}.pdf"), pdf)]);
+    let html = response.body_text();
+    assert!(!html.contains("column=amount"), "{html}");
+    assert!(html.contains("unmapped heading"), "{html}");
+    let form = form_fields(&html, "/fix", "value=\"existing\"");
+    let registry = Registry::open(tmp.path()).expect("registry");
+    let id = registry
+        .open_checked(&slug)
+        .expect("open")
+        .1
+        .list_financial_accounts()
+        .expect("list")[0]
+        .id
+        .clone();
+    let mut pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let target = format!("{slug}|{id}");
+    pairs.push(("target", &target));
+    let html = post_form(&app, "/fix", &pairs).body_text();
+    assert!(html.contains(">imported<"), "{html}");
+    let accounts = registry
+        .open_checked(&slug)
+        .expect("open")
+        .1
+        .list_financial_accounts()
+        .expect("list")
+        .len();
+    (html, accounts, observations(tmp.path(), &slug))
+}
+
+#[test]
+fn an_uploaded_statement_with_an_unmapped_heading_imports_only_the_mapped_section() {
+    let (_, _, baseline) = upload_heading_statement("statement-heading");
+    for (name, transactions, activity) in [
+        ("statement-heading-zero-row", 0, ", no activity"),
+        ("statement-heading-active", 2, ""),
+    ] {
+        let (html, accounts, observed) = upload_heading_statement(name);
+        assert!(
+            html.contains(&format!(
+                "unmapped heading, {transactions} transaction(s){activity}<"
+            )),
+            "{html}"
+        );
+        assert_eq!(accounts, 1, "no account for the unmapped section");
+        assert_eq!(observed, baseline, "no rows for the unmapped section");
+    }
+}
+
 #[test]
 fn balance_mismatches_import_and_are_resolved_on_the_accounts_page() {
     let tmp = Tmp::new("chain");

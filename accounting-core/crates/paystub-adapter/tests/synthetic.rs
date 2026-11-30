@@ -139,6 +139,170 @@ fn both_stubs_parse_newest_first_and_add_up() {
     let earlier_recipe = earlier.recipe_input.as_ref().unwrap();
     assert_eq!(earlier_recipe.net_pay_minor, 4_855_00);
     assert_eq!(earlier_recipe.taxes[2].amount_minor, 500_00);
+    // The earlier stub's remainder leg is printed with `$` and a masked
+    // account: still this period's amount and last 4.
+    let legs: Vec<(Option<&str>, i64, Option<i64>)> = earlier_recipe
+        .deposits
+        .iter()
+        .map(|d| (d.account_last4.as_deref(), d.amount_minor, d.ytd_minor))
+        .collect();
+    assert_eq!(
+        legs,
+        [
+            (Some("1111"), 655_00, Some(3_855_00)),
+            (Some("2222"), 2_400_00, Some(24_000_00)),
+            (Some("3333"), 1_800_00, Some(18_000_00))
+        ]
+    );
+}
+
+/// Two fixed legs plus a remainder tie to Current Period net pay, while the
+/// Year To Date legs do not tie to Year To Date net pay (a leg changed or an
+/// earlier paper check). Checks use the Current Period column only, so both
+/// stubs pass; the Year To Date values are carried, never checked.
+#[test]
+fn deposits_tie_on_current_period_even_when_year_to_date_does_not() {
+    let doc = parse_document(&text(), &LabelMap::defaults()).unwrap();
+    for stub in &doc.stubs {
+        let recipe = stub.recipe_input.as_ref().expect("recipe-ready");
+        let current: i64 = recipe.deposits.iter().map(|d| d.amount_minor).sum();
+        assert_eq!(current, recipe.net_pay_minor, "current legs tie to net");
+        let ytd: i64 = recipe.deposits.iter().filter_map(|d| d.ytd_minor).sum();
+        let ytd_net = recipe.ytd.net_pay_minor.unwrap();
+        assert_ne!(ytd, ytd_net, "the fixture's YTD legs deliberately differ");
+        assert_eq!(ytd_net - ytd, 2_000_00);
+        assert!(stub.issues.is_empty(), "{:?}", stub.issues);
+        assert!(
+            stub.issues
+                .iter()
+                .chain(&stub.warnings)
+                .all(|f| f.column != Some("ytd")),
+            "no check reads Year To Date"
+        );
+    }
+    // A misprinted Year To Date anywhere is still never an issue.
+    let text = text()
+        .replacen("53410.00", "99999.00", 1)
+        .replacen("94400.00", "11111.00", 1)
+        .replacen("26400.00", "1.00", 1);
+    let doc = parse_document(&text, &LabelMap::defaults()).unwrap();
+    assert!(doc.warnings.is_empty());
+    assert!(doc
+        .stubs
+        .iter()
+        .all(|s| s.issues.is_empty() && s.recipe_ready()));
+}
+
+/// The later stub's distribution block replaced with `block`.
+fn with_distribution(block: &str) -> String {
+    let text = text();
+    let start = text.find("  Direct Deposit Net Check").unwrap();
+    let end = text[start..].find("\n\n").unwrap() + start;
+    format!("{}{}{}", &text[..start], block, &text[end..])
+}
+
+/// This period's legs (last 4, amount), issue codes and warning codes.
+type Legs = (
+    Vec<(Option<String>, i64)>,
+    Vec<&'static str>,
+    Vec<&'static str>,
+);
+
+fn current_legs(text: &str) -> Legs {
+    let doc = parse_document(text, &LabelMap::defaults()).unwrap();
+    let stub = &doc.stubs[0];
+    let legs = stub
+        .lines
+        .iter()
+        .filter(|l| l.line.section == Section::Distribution && l.line.current_minor.is_some())
+        .map(|l| (l.line.account_last4.clone(), l.line.current_minor.unwrap()))
+        .collect();
+    (
+        legs,
+        stub.issues.iter().map(|f| f.code).collect(),
+        stub.warnings.iter().map(|f| f.code).collect(),
+    )
+}
+
+fn expected_legs() -> Vec<(Option<String>, i64)> {
+    vec![
+        (Some("1111".to_string()), 1_355_00),
+        (Some("2222".to_string()), 2_400_00),
+        (Some("3333".to_string()), 1_800_00),
+    ]
+}
+
+#[test]
+fn a_wrapped_remainder_row_is_read_whole() {
+    // Label alone on one line, its amounts on the next.
+    let (legs, issues, warnings) = current_legs(&with_distribution(
+        "  Direct Deposit\n  Net Check\n                     1355.00     5210.00 A/C:1111\n  Direct Dep. Distribution 1      2400.00    26400.00 A/C:2222\n  Direct Dep. Distribution 2      1800.00    19800.00 A/C:3333",
+    ));
+    assert_eq!(legs, expected_legs());
+    assert!(
+        issues.is_empty() && warnings.is_empty(),
+        "{issues:?} {warnings:?}"
+    );
+    // Amounts first, label after.
+    let (legs, issues, warnings) = current_legs(&with_distribution(
+        "                     1355.00     5210.00 A/C:1111\n  Direct Deposit Net Check\n  Direct Dep. Distribution 1      2400.00    26400.00 A/C:2222\n  Direct Dep. Distribution 2      1800.00    19800.00 A/C:3333",
+    ));
+    assert_eq!(legs, expected_legs());
+    assert!(
+        issues.is_empty() && warnings.is_empty(),
+        "{issues:?} {warnings:?}"
+    );
+    // The small-font A/C pushed onto its own line.
+    let (legs, issues, warnings) = current_legs(&with_distribution(
+        "  Direct Deposit Net Check        1355.00     5210.00\n                                                   A/C:1111\n  Direct Dep. Distribution 1      2400.00    26400.00 A/C:2222\n  Direct Dep. Distribution 2      1800.00    19800.00 A/C:3333",
+    ));
+    assert_eq!(legs, expected_legs());
+    assert!(
+        issues.is_empty() && warnings.is_empty(),
+        "{issues:?} {warnings:?}"
+    );
+}
+
+#[test]
+fn remainder_label_and_amount_variants_still_tie() {
+    for remainder in [
+        "  Net Check                       1355.00     5210.00 A/C:1111",
+        "  Balance                       $1,355.00   $5,210.00 A/C:****1111",
+        "  Checking 2                    $ 1355.00   $ 5210.00 A/C: xxxx1111",
+        "  Direct Deposit Net Check        1355.00     5210.00   100% A/C:...1111",
+    ] {
+        let block = format!(
+            "{remainder}\n  Direct Dep. Distribution 1      2400.00    26400.00 A/C:2222\n  Direct Dep. Distribution 2      1800.00    19800.00 A/C:3333"
+        );
+        let (legs, issues, warnings) = current_legs(&with_distribution(&block));
+        assert_eq!(legs, expected_legs(), "{remainder}");
+        assert!(
+            issues.is_empty() && warnings.is_empty(),
+            "{remainder}: {issues:?} {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_year_to_date_only_distribution_row_is_not_a_leg() {
+    // An account that received deposits earlier in the year shows a Year To
+    // Date amount only. It is not part of this paycheck.
+    let (legs, issues, warnings) = current_legs(&with_distribution(
+        "  Direct Deposit Net Check        1355.00     5210.00 A/C:1111\n  Direct Dep. Distribution 1      2400.00    26400.00 A/C:2222\n  Direct Dep. Distribution 2      1800.00    19800.00 A/C:3333\n  Direct Dep. Distribution 3                  2000.00 A/C:4444",
+    ));
+    assert_eq!(legs, expected_legs());
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(warnings, ["ytd_only_distribution_row"]);
+}
+
+#[test]
+fn a_leg_read_from_the_wrong_column_fails_the_check() {
+    // If a fixed leg's Year To Date were taken as its current amount, the
+    // legs would not tie: the check catches it.
+    let (_, issues, _) = current_legs(&with_distribution(
+        "  Direct Deposit Net Check        1355.00     5210.00 A/C:1111\n  Direct Dep. Distribution 1     26400.00    26400.00 A/C:2222\n  Direct Dep. Distribution 2      1800.00    19800.00 A/C:3333",
+    ));
+    assert_eq!(issues, ["deposits_do_not_sum_to_net"]);
 }
 
 #[test]
@@ -210,19 +374,13 @@ fn failures_are_issues_not_silence() {
     assert_eq!(stub.issues[0].expected_minor, Some(5_555_00));
     assert_eq!(stub.issues[0].printed_minor, Some(5_550_00));
     assert!(!stub.recipe_ready());
-    // The earlier stub is unaffected; the YTD continuity check notices
-    // nothing because only the current column changed.
+    // The earlier stub is unaffected.
     assert!(doc.stubs[1].recipe_ready());
 
     // A deposit leg off by itself.
     let text = self::text().replacen("2400.00    26400.00", "2300.00    26400.00", 1);
     let doc = parse_document(&text, &LabelMap::defaults()).unwrap();
     assert_eq!(doc.stubs[0].issues[0].code, "deposits_do_not_sum_to_net");
-
-    // A missing stub between two in the file shows as a YTD gap warning.
-    let text = self::text().replacen("94400.00", "94500.00", 1);
-    let doc = parse_document(&text, &LabelMap::defaults()).unwrap();
-    assert!(doc.warnings.iter().any(|w| w.code == "ytd_gap"));
 }
 
 #[test]
