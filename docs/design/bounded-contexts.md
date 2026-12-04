@@ -1,6 +1,6 @@
 # Bounded contexts and context map
 
-**Status:** Accepted with [ADR 0010](../adr/0010-bounded-contexts-small-agent-context.md) (Doug, 2026-11-26). Amended by [ADR 0011](../adr/0011-kernel-stages-only-events-and-lines.md) (Doug, 2026-11-26): the kernel stages only events and their lines; observation import, evidence, refund links and tags are context-owned (§3.1, §3.2, §3.4, §3.8, §4, §6.2). Docs only. The normative sources are unchanged: [`KERNEL_INTERFACE_SPEC.md`](../KERNEL_INTERFACE_SPEC.md) ("KIS"), [`SPEC-v2-delta.md`](../SPEC-v2-delta.md) ("delta"), [`schema-v2.sql`](../schema-v2.sql), the ADRs, and [`GLOSSARY.md`](../../GLOSSARY.md). This page proposes how to cut them. It does not restate their rules.
+**Status:** Accepted with [ADR 0010](../adr/0010-bounded-contexts-small-agent-context.md) (Doug, 2026-11-26). Amended by [ADR 0011](../adr/0011-kernel-stages-only-events-and-lines.md) (Doug, 2026-11-26): the kernel stages only events and their lines; observation import, evidence, refund links and tags are context-owned (§3.1, §3.2, §3.4, §3.8, §4, §6.2). Amended by [ADR 0016](../adr/0016-source-evidence-context-docs-first.md) (Doug, 2026-12-04): a source-evidence context is carved out of observation import (§3.11, §3.2), and the interface pages exist under [`docs/contexts/`](../contexts/TERM-INDEX.md). Docs only. The normative sources are unchanged: [`KERNEL_INTERFACE_SPEC.md`](../KERNEL_INTERFACE_SPEC.md) ("KIS"), [`SPEC-v2-delta.md`](../SPEC-v2-delta.md) ("delta"), [`schema-v2.sql`](../schema-v2.sql), the ADRs, and [`GLOSSARY.md`](../../GLOSSARY.md). This page proposes how to cut them. It does not restate their rules.
 
 **Principle (Doug, 2026-11-26):** smaller context = smarter agent work. When the glossary terms and independent concepts needed for a change get numerous, split the design with DDD into bounded contexts with small interfaces. An interface should be understandable without its implementation.
 
@@ -74,21 +74,23 @@ Each context gets a one-page `docs/contexts/<name>/INTERFACE.md` (§7). Below is
 - **Purpose:** one entity database's books: reference rows, events and postings, corrections, the commit seal, the numbered invariants that are not owned below, and the write freeze.
 - **Interface:** `open(path, clock, ids)`, `begin_transaction(expected_revision)`, `append_event(event, postings)` (event and lines only, ADR 0011), `correct(target, replacement)`, `commit()`, `record_write_freeze` / `clear_write_freeze`, and the kernel half of a recipe write (§3.9: an event carrying `recipe_instance_id` and counterpart fields, where an identical retry is a no-op). It also exposes a **validator rule hook**, so a context can add a per-event commit rule without editing core rules (FX uses this), and the **context participant hook** (decided, ADR 0011 option (i); normative in KIS §3.14). Participants are registered at `open`. `stage(tx, kernel-staged ids, payload)` runs after each `append_event`/`correct`, and `validate(tx, staged set)` runs at `commit` before the seal. Both use a `ContextTx` scoped to the participant's own tables. Context link rows therefore commit in the kernel's transaction.
 - **Errors:** `Unbalanced`, `InsufficientPostings`, `NonLeafCategory`, `CategoryParentInvalid`, `LedgerKindMismatch`, `CurrencyMismatch`, the reversal and supersede family, `StaleRevision`, `MissingExpectedRevision`, `WriteLocked`, `CommitSealed`, `IdempotencyConflict`, `InvalidShape` (closed token list), the §4.2 bugchecks.
-- **Owns terms:** Posting, Ledger account, Account type, Category, Superseded, Party, Party id, Tracking mode (Black-box account folded in, 2026-11-28; cash only, 2026-11-29), Fixed asset, Other asset, Contra-expense, Income, Valuation snapshot, Book basis, Unrealized gain/loss (moved from FX, 2026-11-28).
+- **Owns terms:** Posting, Ledger account, Account type, Category, Superseded, Party, Party id, Tracking mode (Black-box account folded in, 2026-11-28; cash only, 2026-11-29), Fixed asset, Other asset, Contra-expense, Income, Valuation snapshot, Book basis, Unrealized gain/loss (moved from FX, 2026-11-28), Context participant, and since ADR 0014 Derived opening, Statement chain, Balance mismatch, Coverage gap (20 in all; [TERM-INDEX](../contexts/TERM-INDEX.md)).
+- **Statement chain review (ADR 0014, as merged):** `account_chain`, `sync_account_issues`, `resolve_account_issue` and the side tables `statement_movements` and `account_issues` live in the kernel crate (`v2/chain.rs`). Source evidence supplies the statement closing and the file's net movement. Chain review reads `statements` and `balance_assertions`, which §3.3 lists; it may move with them if the settlement module is built.
+- **Interface page:** [`docs/contexts/ledger-core/INTERFACE.md`](../contexts/ledger-core/INTERFACE.md).
 - **Load:** KIS §1, §2, §3.1–§3.4, §3.9, §3.11, §3.13, §4, §5, §8.4–§8.8, §8.14, §8.15. Delta §3 and §4. ADRs 0002, 0003, 0005, 0008. Tables: `entity`, `commits`, `kernel_state`, `parties`, `party_aliases`, `reference_renames`, `recipes`, `financial_accounts`, `ledger_accounts`, `accounting_events`, `event_counterpart_expectations`, `journal_postings`, `valuation_snapshots`. (`tags`, `posting_tags` and `refund_links` left the kernel with ADR 0011.)
 - **Must NOT need to know:** tags, observation/evidence/refund links (ADR 0011), feed formats, match hints, suggestion ranking, the registry, other entity databases, rate sources, viewer-relative presentation, or screens.
 - **Units:** U17 (done), U18, U19, U20, U35 (core part).
 
-### 3.2 Observation import and evidence (context in the same entity DB; ADR 0011)
+### 3.2 Observation import and evidence (context in the same entity DB; ADR 0011; narrowed by ADR 0016)
 
-- **Purpose:** store already-keyed feed facts and evidence bytes, idempotently; link observations and evidence to kernel events and lines by id; void observations.
-- **Interface:** `import_observations(feed_id, rows keyed by external id and financial account, with row_hash)` returns inserted, identical no-op, or a revision append (ADR 0012, Accepted 2026-11-27). `ImportConflict` is the unique-key race. `link_observation(posting_id, observation_id)` (INV-007 match, not voided), `void_observation(observation_id, reason)` (tombstones the observation and ends its live links; does not reverse kernel events), `put_evidence(bytes) -> hash`, and `link_evidence(document_id, event_id | observation_id)`. These are not kernel operations (ADR 0011). This context is a registered participant (KIS §3.14). It writes through its `ContextTx` in the kernel's transaction, re-links in `stage` on `correct`, and checks INV-007 on live links, not-voided, and observed-legs-reposted in `validate`. Origin (observed or expected) is derived from live links.
-- **Why evidence lives here, not in the application:** most evidence is produced by import (`import_runs.document_id` references `evidence_documents`), and the hash and orphan checks were already U22's. User-attached receipts use the same `put_evidence` / `link_evidence`.
-- **Errors:** `ImportConflict`, `CorroborationMismatch`, `VoidedObservation`, `ObservationAlreadyVoided`, `ObservationMismatch`, `ObservationDoubleConsumed`, `OrphanEvidence`, `EvidenceHashMismatch`. Tokens `void_reason`, `observation_direction`, `feed_kind`, `evidence_link_target`, `hash`.
-- **Owns terms:** Observation, Feed, Evidence, Void, Posted date, Origin, observation link, evidence (file) link.
-- **Load:** KIS §2.2, §3.5, §3.6, §8.7, §8.16. ADR 0011. Delta §2.5 and §3.4. ADR 0007 (the adapter boundary). ADR 0012 (accepted identity, revisions, and the weekly / statement cadence). Tables: `feeds`, `import_runs`, `observations`, `observation_voids`, `posting_observations`, `evidence_objects`, `evidence_documents`, `evidence_deletions`, `evidence_links`.
-- **Must NOT need to know:** recipes, settlement, Monarch CSV columns, or FX.
-- **Anti-corruption layer:** each feed adapter (the Monarch adapter, U23) translates its file into observation rows. Monarch vocabulary (Reviewed, Pending, `Id`) stops at the adapter. A QFX/OFX FITID is the same feed-id identity. Id-less matching and the month-end statement are the follow-up in ADR 0012 (Accepted 2026-11-27), not this unit. A provisional kernel event is U41. Explicit restore and voided-observation candidates are U42. U23 posts neither. A configured payroll-tracking name is stored on `cross_check_account_id` (ADR 0012) and is not posted; the paystub comparison is U28.
+- **Purpose:** the store of **already-keyed** observations, their revisions (ADR 0012), voids, links to kernel events and lines by id, and evidence bytes. It reads no file and knows no feed or document format. Extraction, the statement JSON contract, heading maps, opening and coverage inputs and paystub parsing moved to §3.11.
+- **Interface:** `ensure_feed`, `import_observations(ImportBatch)` (insert, identical no-op, or revision append), `link_observation` through the participant payload, `void_observation(observation_id, reason)`, `put_evidence(bytes) -> hash`, `link_evidence(document_id, event_id | observation_id)`. Not kernel operations (ADR 0011). This context is a registered participant (KIS §3.14). Page: [`docs/contexts/observation-import/INTERFACE.md`](../contexts/observation-import/INTERFACE.md).
+- **Why evidence bytes live here, not in the application:** `import_runs.document_id` references `evidence_documents`, and the hash and orphan checks were already U22's. User-attached receipts use the same `put_evidence` / `link_evidence`.
+- **Errors:** `ImportConflict` (the unique-key race only), `CorroborationMismatch`, `VoidedObservation`, `ObservationAlreadyVoided`, `ObservationMismatch`, `ObservationDoubleConsumed`, `OrphanEvidence`, `EvidenceHashMismatch`.
+- **Owns terms (7):** Observation, Feed, Evidence, Void, Origin, observation link, evidence (file) link. **Posted date** was listed here; #88 merged it into the shared Dates entry, so it is stored here but owned by §3.0 (ADR 0016).
+- **Inbound ACL:** every feed adapter or document reader hands over keyed rows only. The Monarch adapter (U23) is one. The statement path is the single handoff from §3.11. Monarch vocabulary (Reviewed, Pending, `Id`) and statement vocabulary (headings, sections, label roles) stop at that line.
+- **Load:** KIS §2.2, §3.5, §3.6, §3.14, §8.7, §8.16. ADRs 0007, 0011, 0012. Delta §2.5 and §3.4. Tables: `feeds`, `import_runs`, `observations`, `observation_revisions`, `observation_voids`, `posting_observations`, `cross_check_accounts`, `evidence_objects`, `evidence_documents`, `evidence_deletions`, `evidence_links`.
+- **Must NOT need to know:** recipes, settlement, Monarch CSV columns, statement JSON, headings, paystubs or FX.
 - **Units:** U22, U23 (adapter), U24.
 
 ### 3.3 Settlement and reconciliation (kernel-hosted module)
@@ -101,6 +103,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 - **Owns terms:** Reimbursement claim, Write-off, Expected movement, In-flight item, Date offset, and the claim rules INV-021 to INV-023 (ADR 0013 §4, 2026-11-28: event-level attribution, completion only at zero, no orphan residual), settlement kinds (`payment`, `forgiveness`; `offset` deferred), plus the ~3-month review prompt (default action: reimburse; forgiveness is a secondary manual option that pre-fills the category by direction).
 - **Load:** KIS §3.7, §3.8, §3.10, §8.3, §8.8, §8.10–§8.12. Delta §2.6 and §6. ADRs 0001 and 0006. Tables: `settlement_*`, `obligation*`, `statements`, `balance_assertions`.
 - **Must NOT need to know:** feed formats, the registry, or FX rates. FX Clearing rows are never settlement legs (ADR 0009).
+- **Note (ADR 0016):** statement chain review (ADR 0014) reads `statements` and `balance_assertions` but is hosted in ledger core today (§3.1). Settlement and reconciliation (U26, U32) is not built.
 
 ### 3.4 Recipes and matching (layer 2, `accounting-recipes` crate)
 
@@ -134,7 +137,7 @@ This context is not in the original candidate list. It is listed because U26, U3
 
 ### 3.7 Doctor and checks
 
-See §6. The kernel owns the runner and the finding shape. Contexts contribute checks.
+See §6. The kernel owns the runner and the finding shape. Contexts contribute checks. Page: [`docs/contexts/doctor/INTERFACE.md`](../contexts/doctor/INTERFACE.md).
 
 ### 3.8 Application shell: registry, CLI and JSON API (layer 3)
 
@@ -155,12 +158,24 @@ See §6. The kernel owns the runner and the finding shape. Contexts contribute c
 - **Owns terms:** Case (the review view of one settlement group; verdict states are sub-states of Interpreted; 2026-11-28).
 - **Load:** the JSON API page, and the prototype decisions in [MAP](MAP.md) and the month-1 plan. It does **not** load the KIS, the schema or the ADRs. Error codes reach it as codes plus messages, which the shell maps.
 
+### 3.11 Source evidence and document ingest (ADR 0016)
+
+- **Purpose:** turn source documents into validated, privacy-safe structured facts before anything is keyed: bank-statement PDFs and the extracted statement JSON, paystub PDFs, and later property-management PDFs and transaction CSVs. It writes no ledger rows. Page: [`docs/contexts/source-evidence/INTERFACE.md`](../contexts/source-evidence/INTERFACE.md).
+- **Interface:** one handoff, `ExtractedStatement` (with an optional `EvidenceDocument`) to observations and evidence puts. In code it is `import_statement_sections` in `statement-adapter`: `ensure_feed` and `import_observations` (§3.2), the section's closing, then after the commit the file's net movement and `sync_account_issues` (§3.1). Also: scan and preview, account binding `(bank, kind, key)`, heading maps (`map_heading`, `ignore_heading`, unmapped-heading warnings, ADR 0014 §8), and the paystub parser, label map and `PaycheckGrossToNet` (ADR 0015). Paystubs do not take the handoff: they stay in their own append-only store, outside every entity database, until U28.
+- **Not exercised on main:** `ImportBatch.document_id` is `None` for statement imports, and nothing calls `put_evidence` for a statement PDF. `EvidenceDocument` is the reserved shape.
+- **Owns terms (8):** Source evidence, Extracted statement, Heading map, Unmapped heading, Pass-through service (moved from §3.2), Paystub evidence, Label map, Current Period vs. YTD.
+- **Code today:** `tools/bankstmt`, crates `statement-adapter` and `paystub-adapter`, and the application-shell files named on the page. The `statement-adapter` crate also holds the handoff, so the seam is a doc seam first. No crate split (ADR 0016).
+- **Load:** ADR 0014 §1 and §8, ADR 0015, ADR 0012 "Statement feed (U45)", `tools/bankstmt/docs/output-contract.md`.
+- **Must NOT need to know:** observation storage internals, kernel schema, openings and chain rules, recipes (until U28), settlement, FX, screens.
+- **Units:** U45, U46, U47, U48, U49 (built); U50 and the U28 compiler (not built). See the plan.
+
 ## 4. Context map
 
 ```text
                      Shared kernel: Money, Ulid, Revision/Commit, dates, error envelope
                                          |
-   [Feed adapters] --ACL--> [Observation import & evidence] --links by event/line id (ADR 0011)--+
+   [Monarch adapter] --ACL--> [Observation import & evidence] --links by event/line id (ADR 0011)--+
+   [Source evidence: statements, paystubs] --ONE handoff--> [Observation import] and --closing, movement--> [Ledger core: chain review]
    [Application: tags] --------------------------------------links by line id------------------+
    [Recipes: refund links] ----------------------------------links by line id------------------+
                                                                                                 v
@@ -180,7 +195,9 @@ See §6. The kernel owns the runner and the finding shape. Contexts contribute c
 |---|---|---|
 | Shared kernel to all Rust contexts | Shared kernel | Money, ids and the commit protocol are used everywhere. Keep it tiny. |
 | Recipes to ledger core | Customer/supplier | Recipes emit ChangeSets. The kernel validates them and never interprets hints. |
-| Feed adapters to observation import | Anti-corruption layer | Feed vocabulary stops at the adapter (ADR 0007). |
+| Monarch adapter to observation import | Anti-corruption layer | Feed vocabulary stops at the adapter (ADR 0007). |
+| Source evidence to observation import and ledger core | Anti-corruption layer, one handoff (`ExtractedStatement` / `EvidenceDocument`) | Document and statement vocabulary stops at §3.11. Observation import sees keyed rows. Ledger core sees a closing and a movement. |
+| Source evidence to recipes (paystub; U28, not built) | Customer/supplier | `PaycheckGrossToNet` is the supplier's published language. |
 | Observation import, recipes (refund links), application (tags) to ledger core | Customer/supplier; conformist to event and line ids | Context tables in the same entity DB reference events and lines by id; the kernel knows no link semantics (ADR 0011). They commit in the kernel's transaction through the participant hook (ADR 0011 option (i), KIS §3.14). |
 | Cross-entity to ledger core | Published language (KIS §3.9) | One half is an ordinary event plus instance and counterpart fields. |
 | FX to ledger core | Partnership through a rule hook | ADR 0009 rule 3 is a kernel invariant, but its text and tests live with FX. |
@@ -242,6 +259,7 @@ Report     { findings, exit_status }
 | `doctor_fx_clearing_shape` | ADR 0009 | FX (kernel side) | single_db | bugcheck (`DoctorDrift`) | FX unit |
 | Rate plausibility | ADR 0009 | FX (application side, `RateSource`) | registry/port | warning or info, always exits 0 | FX unit |
 | Registry entry points to a missing file or a mismatched `entity` row | ADR 0004 | Application shell | registry | warning | U36 |
+| Statement chain: `balance_mismatch` issues, coverage gaps | ADR 0014 | Ledger core (chain review) | not a doctor check today; shown by `ya serve` and `ya mcp` | n/a | open (ADR 0016) |
 
 U21's acceptance ("planted drift detected") applies unchanged to the six ledger-core rows. The KIS §3.12 table can gain a "context" column when §3.12 is next edited. No rule changes.
 
@@ -253,9 +271,12 @@ U21's acceptance ("planted drift detected") applies unchanged to the six ledger-
 4. **Add a context column to the plan's unit table.** Fix the U31 wording (§2.2 notes).
 5. **After U22:** move each context's glossary entries into its page, leaving a shared core plus an index in `GLOSSARY.md` (decided, §8). Then decide whether to split the KIS file.
 
+**Status (ADR 0016):** step 1 is done for ledger-core, observation-import and doctor, plus source-evidence. [`docs/contexts/TERM-INDEX.md`](../contexts/TERM-INDEX.md) takes the place of `docs/contexts/README.md`. Steps 2 to 5 are not part of that PR.
+
 ## 8. Decided (Doug, 2026-11-26)
 
 1. **Split the docs now and the code later.** The per-context interface pages and the context map start now. Kernel code goes into modules, not crates, as U18 to U22 land.
 2. **U21 scope.** U21 builds the doctor check runner and registry interface, plus the six ledger-core checks in §6.2. Every other context adds its checks in its own unit, as in the "Lands in" column of §6.2. Warning and info findings never fail doctor.
 3. **Glossary home.** After U22, context-owned terms move into their context pages. `GLOSSARY.md` keeps a small shared core plus an index.
 4. **Delegation.** Architect defaults reversible choices and states them. Only one-way-door questions go to Doug, batched once per PR.
+5. **Source-evidence split (Doug, 2026-12-04, relayed by Captain).** Carve source evidence out of observation import as a docs-first context ([ADR 0016](../adr/0016-source-evidence-context-docs-first.md)). No crate split. Recipes and settlement are not split.
