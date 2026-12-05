@@ -10,7 +10,7 @@ _Avoid_: transaction (ambiguous with journal entry)
 A source of Observations (month 1: Monarch CSV export; manual offline extraction for accounts Monarch lacks; November, 2026-11-28: the statement extractor, for all accounts).
 
 **Evidence**:
-A document supporting an Observation or interpretation (later: saved bank statements). Not a feed in month 1.
+A document supporting an Observation or interpretation (later: saved bank statements). Not a feed in month 1. The stored bytes and links belong to observation import; the document before handoff is **Source evidence**.
 
 **Accounting entity** (user-facing synonym: Division):
 A set of books, stored in its own database. Month 1: Doug, Household, Dragonfly (business). Esther and Acme Corp are Parties. See ADR 0003.
@@ -244,12 +244,48 @@ A line whose occurred and posted dates fall on opposite sides of a statement cut
 **Case** (UI only; 2026-11-28):
 The review screen's view of one proposed settlement group. Not a kernel or recipe concept and not a Recipe-instance id (that id exists only on cross-entity halves). Its verdict states (Open, Specified, Corrected, Blocked, Accepted) are sub-states of the Interpreted review state; a committed, complete group is Reconciled. Only a group whose counterpart is missing is Blocked; other groups from the same observation (for example the paystub's other lines) can still commit (ADR 0006).
 
+**Source evidence** (ADR 0016):
+A source document (a statement PDF, a paystub PDF, later a property-manager document) together with the structured facts read from it, before anything is keyed as an Observation. The source-evidence context extracts, validates and hands over. It keeps no ledger rows. _Avoid_: "evidence" alone for this. **Evidence** is the stored bytes and links in observation import; source evidence is the document on its way there. _Synthetic_: a Checking A statement PDF is source evidence; its extracted JSON is an Extracted statement; each of its rows becomes an Observation.
+
+**Extracted statement** (the statement JSON contract; schema 1.0.0 and 1.1.0):
+The canonical bank-statement JSON the extractor writes for one PDF: one or more account sections, each with a period, balances (printed, or computed when none is printed) and its transactions. It is the only shape the statement feed reads. The reader is strict: a bad file is refused with an error naming the file, section index and field, never a value. A deposit closing is opening + credits − debits. A card or loan closing is the amount owed: opening − credits + debits. A pass-through section must net to zero. _Synthetic_: Checking A, October, opening 100.00, credits 50.00, debits 30.00, closing 120.00.
+
+**Heading map (map / ignore)**:
+The extractor's table from a printed account heading to an account key (`<data>/local/accounts.toml`). For each **Unmapped heading** the owner chooses: **map it** (`map_heading`, or the Extractor map page, writes the entry) or **ignore it** (`ignore_heading` remembers it in the data directory's registry, shared by every entity; `ignore: false` removes it). An ignored heading is not reported again. A scan or import never writes the map (ADR 0014 §8).
+
+**Unmapped heading**:
+A printed account heading the Heading map has no key for. It is a warning, never a failure: the file's mapped sections still import, and the unmapped section writes nothing. The warning shows the heading, its transaction count and, when readable, whether the section had no activity (opening equals closing, no transactions). _Synthetic_: a statement prints "Share Savings B" with no key; Checking A imports and Share Savings B is reported.
+
+**Derived opening** (ADR 0014):
+An account's opening balance is never stored. A statement's opening is its current closing minus the net movement its file showed. The account's opening is the opening of its earliest imported statement, so it moves back by itself when an older statement is imported. A statement stored before movements were cached derives its opening from its stored transactions dated inside the period. _Synthetic_: closing 120.00, file movement +20.00, opening 100.00.
+
+**Statement chain** (ADR 0014):
+An account's stored statements in period order. A statement's predecessor is the latest stored statement that ends before it starts. The chain never blocks an import. After every import the whole chain is rechecked, so statements may arrive in any order. Its review has two outcomes: a **Balance mismatch** or a **Coverage gap**.
+
+**Balance mismatch (7-day adjacency)** (ADR 0014):
+Two statements are **adjacent** when the later `period_start` is at most 7 days after the earlier `period_end` (back to back is 1; exactly 7 is adjacent, 8 is a gap). An adjacent pair whose later derived opening is not the earlier closing is a `balance_mismatch` **account issue**. It stays open until a recheck ties it or the owner resolves it with a note of 1 to 500 characters. A closed issue (`cleared` or `resolved`) is kept, never deleted. _Synthetic_: Checking A's October closes at 120.00 and its November statement starts on Nov 1 with a derived opening of 125.00: mismatch.
+
+**Coverage gap** (ADR 0014):
+Two statements more than 7 days apart. Information, not an issue: it needs no Resolve. It shows the uncovered dates (`period_end` + 1 to `period_start` − 1) and the net movement still to account for there (later derived opening minus earlier closing, which can be zero). It is computed on read, never stored, and disappears when statements fill it, in any order. _Synthetic_: Oct 31 close, Dec 5 start: Nov 1 to Dec 4 is a gap.
+
+**Paystub evidence** (ADR 0015):
+A paystub PDF parsed into stubs and kept in an append-only store in the data directory (`paystubs.sqlite`), not in an entity database. Identity is a hash of template, employer code, employee number, pay date and voucher. The same identity with new content appends a revision. Only printed dates, labels and amounts are stored. Nothing is posted: the paycheck recipe (U28) is not built.
+
+**Label map** (paystub; ADR 0015):
+The employer-specific table from a printed paystub line label to a recipe role (gross earnings, a tax, pre-tax 401k, Roth 401k, employee or employer HSA, a benefit). The owner's file is kept outside git and is tried before the committed generic default. Matching ignores case and spacing; simple `*` globs are allowed and exact keys win. An unknown label is an `unmapped_label` warning and is never dropped; the stub is then not recipe-ready. Roles are applied on every read, so remapping needs no re-import.
+
+**Current Period vs. YTD** (paystub columns; informational):
+Paystub checks use the Current Period column only: earnings add up to gross, gross − taxes − deductions = net, and the deposit legs add up to net. Year To Date is carried in the output for information and is never checked, within a stub or across stubs.
+
 ## Context placement notes (ADR 0010, ADR 0011)
 
 This is where terms belong. The definitions stay above until the move after U22 (ADR 0010, decided item 3).
 
 - **Line**: the same thing as **Posting** (a `journal_postings` row). The kernel stages an event and its lines only (ADR 0011).
-- **Observation link** (`posting_observations`), **Observation**, **Feed**, **Void**, **Evidence** and **evidence (file) link** (`evidence_links`), **Pass-through service**: observation import context. These are not kernel concepts.
+- **Observation link** (`posting_observations`), **Observation**, **Feed**, **Void**, **Origin**, **Evidence** and **evidence (file) link** (`evidence_links`): observation import context. These are not kernel concepts. **Occurred date** and **Posted date** are parts of the shared **Dates** entry (#88). Observation import stores them as columns and does not own them.
+- **Source evidence**, **Extracted statement**, **Heading map**, **Unmapped heading**, **Pass-through service**, **Paystub evidence**, **Label map**, **Current Period vs. YTD**: source-evidence context (ADR 0016; docs/contexts/source-evidence/INTERFACE.md). Pass-through service moved here from observation import because the statement reader is what detects it.
+- **Derived opening**, **Statement chain**, **Balance mismatch**, **Coverage gap**: ledger core. The code is `accounting-kernel` `v2/chain.rs` (ADR 0014); source evidence only supplies the closing and the file's net movement.
+- Every term's context is listed in docs/contexts/TERM-INDEX.md.
 - **Refund link** (`refund_links`, the INV-015 cap): recipes context. **Contra-expense**, the posting pattern, stays in ledger core.
 - **Household contributions**, **Owner contributions**, **Owner distributions**, **Household gift**, **Transfer**, **Black-box outflow / Black-box inflow** and the **Non-taxable** flag and **black-box** marker: recipes context (single-entity recipe shapes, category metadata). **Net settlement**: cross-entity recipes context; its INV-021 to INV-023 claim rules sit with settlement and reconciliation (bounded-contexts.md §3.3 to §3.5).
 - **Case**: UI only (bounded-contexts.md §3.10).
