@@ -23,10 +23,11 @@ An agent imports a window of months through `ya mcp`. The app suggests recipes a
 
 ## 3. The ordered slice
 
-U19 is the critical path: items 3 to 6 wait on it. Item 9's fixtures are needed from item 1.
+Item 0 is already underway. U19 is the critical path: items 3 to 6 wait on it. Item 9's fixtures are needed from item 1.
 
 | # | Item | Units (part in the slice) | Done when |
 |---|---|---|---|
+| 0 | **Read-only observation list in `ya serve`** for verifying imports. Doug approved it as a thin slice of U34 (Captain, 2026-12-06). **Already underway**, owned by Full-stack in a separate code PR; this plan does not touch it. Item 5 extends it. | U34 (thin slice) | Imported Observations are listable and countable per account and month, read-only |
 | 1 | **Monarch as a hint feed.** `ya-app` depends on `monarch-adapter`; feed kind `monarch_csv` (already allowed by the schema); MCP `import_monarch_hints` and a `ya serve` upload; a Monarch-account to account mapping (the form from #84). Hint rows are Observations of a hint feed: they never post and are never Worklist rows. The aligned synthetic pair (section 8) lands here. | U23 (reuse) | Synthetic Monarch CSV imports; re-import adds 0; no hint row appears in any Worklist count |
 | 2 | **Hint join** in observation import: a Monarch row joins a statement Observation on the mapped account, equal amount and direction, and Occurred date within a window (section 5). | new, observation-import | Joined, unjoined and unhinted counts; ties flagged, never guessed |
 | 3 | **Commit validator and settlement groups.** Atomic group commit with expected revision, exclusivity, zero residual per group, draft groups never post. Extends `append_event_with`, `correct_event_with`, `commit_inner` and the §3.14 participant hook. | U19, U26 | AT-013, AT-032, AT-004, AT-030, INV-006 green |
