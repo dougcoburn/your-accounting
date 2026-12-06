@@ -142,6 +142,42 @@ pub struct ObservationFact {
     pub payload_json: String,
 }
 
+/// One imported observation as shown on a read-only list. Current attributes
+/// only; no payload. `revision_count` is later snapshots, not including the
+/// first. `void_reason` is set when the observation was voided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationListRow {
+    pub id: String,
+    pub occurred_date: String,
+    pub posted_date: Option<String>,
+    pub financial_account_id: Option<String>,
+    pub account_name: Option<String>,
+    pub account_last4: Option<String>,
+    pub cross_check_role: Option<String>,
+    pub description: String,
+    pub direction: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub feed_kind: String,
+    pub revision_count: i64,
+    pub void_reason: Option<String>,
+}
+
+/// How many observations (current occurred date) fall in a calendar month.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationMonthCount {
+    pub month: String,
+    pub count: i64,
+}
+
+/// A page of [`list_observations`](Kernel::list_observations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationPage {
+    pub items: Vec<ObservationListRow>,
+    pub total: i64,
+    pub months: Vec<ObservationMonthCount>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewEntity {
     pub id: Option<String>,
@@ -353,6 +389,25 @@ fn financial_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FinancialA
         tracking_mode: row.get(4)?,
         institution: row.get(5)?,
         last4: row.get(6)?,
+    })
+}
+
+fn observation_list_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObservationListRow> {
+    Ok(ObservationListRow {
+        id: row.get(0)?,
+        occurred_date: row.get(1)?,
+        posted_date: row.get(2)?,
+        financial_account_id: row.get(3)?,
+        account_name: row.get(4)?,
+        account_last4: row.get(5)?,
+        cross_check_role: row.get(6)?,
+        description: row.get(7)?,
+        direction: row.get(8)?,
+        amount_minor: row.get(9)?,
+        currency: row.get(10)?,
+        feed_kind: row.get(11)?,
+        revision_count: row.get(12)?,
+        void_reason: row.get(13)?,
     })
 }
 
@@ -714,6 +769,126 @@ impl Kernel {
 
     pub fn observation_count(&self) -> Result<i64, Error> {
         self.scalar("SELECT count(*) FROM observations")
+    }
+
+    /// Imported observations for a read-only list: current attributes (the
+    /// latest revision, or the first snapshot), the feed kind, whether later
+    /// revisions exist, and a void reason when one was recorded. One row per
+    /// observation identity. Payloads are not returned.
+    ///
+    /// `financial_account_id` and `month` (`YYYY-MM`, on the current occurred
+    /// date) filter the rows. `month_counts` uses the account filter only, so
+    /// they stay useful as navigation when a month is selected. Newest first.
+    pub fn list_observations(
+        &self,
+        financial_account_id: Option<&str>,
+        month: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ObservationPage, Error> {
+        let total = self.observation_list_total(financial_account_id, month)?;
+        let months = self.observation_month_counts(financial_account_id)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT o.id,
+                        c.occurred_date,
+                        c.posted_date,
+                        o.financial_account_id,
+                        CASE
+                          WHEN o.financial_account_id IS NULL THEN NULL
+                          ELSE coalesce(
+                            (SELECT n.name FROM reference_current_names n
+                             WHERE n.target_kind = 'financial_account'
+                               AND n.target_id = o.financial_account_id),
+                            a.name
+                          )
+                        END,
+                        a.last4,
+                        x.role,
+                        c.description,
+                        c.direction,
+                        c.amount_minor,
+                        c.currency,
+                        f.kind,
+                        (SELECT count(*) FROM observation_revisions r
+                         WHERE r.observation_id = o.id),
+                        v.reason
+                 FROM observations o
+                 JOIN observation_current c ON c.id = o.id
+                 JOIN feeds f ON f.id = o.feed_id
+                 LEFT JOIN financial_accounts a ON a.id = o.financial_account_id
+                 LEFT JOIN cross_check_accounts x ON x.id = o.cross_check_account_id
+                 LEFT JOIN observation_voids v ON v.observation_id = o.id
+                 WHERE (?1 IS NULL OR o.financial_account_id = ?1)
+                   AND (?2 IS NULL OR substr(c.occurred_date, 1, 7) = ?2)
+                 ORDER BY c.occurred_date DESC, o.id DESC
+                 LIMIT ?3 OFFSET ?4",
+            )
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let rows = stmt
+            .query_map(
+                params![financial_account_id, month, limit, offset],
+                observation_list_row,
+            )
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|err| map_sql(err, SqlSite::Read))?);
+        }
+        Ok(ObservationPage {
+            items,
+            total,
+            months,
+        })
+    }
+
+    fn observation_list_total(
+        &self,
+        financial_account_id: Option<&str>,
+        month: Option<&str>,
+    ) -> Result<i64, Error> {
+        self.conn
+            .query_row(
+                "SELECT count(*)
+                 FROM observations o
+                 JOIN observation_current c ON c.id = o.id
+                 WHERE (?1 IS NULL OR o.financial_account_id = ?1)
+                   AND (?2 IS NULL OR substr(c.occurred_date, 1, 7) = ?2)",
+                params![financial_account_id, month],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sql(err, SqlSite::Read))
+    }
+
+    fn observation_month_counts(
+        &self,
+        financial_account_id: Option<&str>,
+    ) -> Result<Vec<ObservationMonthCount>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT substr(c.occurred_date, 1, 7), count(*)
+                 FROM observations o
+                 JOIN observation_current c ON c.id = o.id
+                 WHERE (?1 IS NULL OR o.financial_account_id = ?1)
+                 GROUP BY 1
+                 ORDER BY 1 DESC",
+            )
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let rows = stmt
+            .query_map(params![financial_account_id], |row| {
+                Ok(ObservationMonthCount {
+                    month: row.get(0)?,
+                    count: row.get(1)?,
+                })
+            })
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| map_sql(err, SqlSite::Read))?);
+        }
+        Ok(out)
     }
 
     pub fn observation_revision_count(&self, observation_id: &str) -> Result<i64, Error> {

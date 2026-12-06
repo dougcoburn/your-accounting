@@ -17,6 +17,8 @@
 //!   as a second document kind: detected from the text layer, no account
 //!   mapping, stored as append-only evidence in `<data>/paystubs.sqlite`.
 //!
+//! - [`transactions`]: the read-only imported-transaction list in `ya serve`.
+//!
 //! Nothing here logs statement or paystub text, descriptions, or amounts.
 
 pub mod accounts;
@@ -35,6 +37,7 @@ pub mod relocate;
 pub mod routing;
 pub mod scan_detail;
 pub mod service;
+pub mod transactions;
 pub mod web;
 
 pub use error::AppError;

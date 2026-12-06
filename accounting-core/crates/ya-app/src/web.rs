@@ -27,6 +27,7 @@ use crate::relocate::move_account;
 use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
 use crate::scan_detail::{account_owed, coverage_gap_json, issue_json, money};
 use crate::service::{Books, STATEMENT_KINDS};
+use crate::transactions::{self, TransactionFilter};
 
 pub struct App {
     pub data_dir: PathBuf,
@@ -145,6 +146,7 @@ impl App {
             (true, ["extractor-map"]) => self.save_extractor_map(request),
             (false, ["e", slug]) => Ok(Response::redirect(&format!("/e/{}/accounts", esc(slug)))),
             (false, ["e", slug, "accounts"]) => self.accounts_page(slug, None, &request.query),
+            (false, ["e", slug, "transactions"]) => self.transactions_page(slug, &request.query),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
             (true, ["e", slug, "accounts", id, "move"]) => self.move_account(slug, id, request),
@@ -203,9 +205,15 @@ impl App {
         out.push_str("<a href=\"/entities/new\">+ Add entity</a></nav>");
         if let Some(slug) = current {
             out.push_str(&format!(
-                "<a href=\"/e/{}/accounts\"{}>Accounts</a>",
+                "<a href=\"/e/{}/accounts\"{}>Accounts</a><a href=\"/e/{}/transactions\"{}>Transactions</a>",
                 esc(slug),
                 if tab == "accounts" {
+                    " class=\"on\""
+                } else {
+                    ""
+                },
+                esc(slug),
+                if tab == "transactions" {
                     " class=\"on\""
                 } else {
                     ""
@@ -386,6 +394,21 @@ business. Each entity gets its own database. You can add more entities later.</p
         Ok(Response::html(
             status,
             page("Accounts", &self.nav(Some(slug), "accounts"), &body),
+        ))
+    }
+
+    fn transactions_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        let filter = TransactionFilter::from_query(&parse_urlencoded(query));
+        let (listed, accounts) = transactions::load(&kernel, &filter)?;
+        drop(kernel);
+        Ok(Response::html(
+            200,
+            page(
+                "Transactions",
+                &self.nav(Some(slug), "transactions"),
+                &transactions::render(&entity.slug, &entity.name, &filter, &listed, &accounts),
+            ),
         ))
     }
 
@@ -1026,14 +1049,21 @@ fn accounts_table(
             .collect();
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            match &listing.opening {
-                Some(opening) => format!(
-                    "{}<br><span class=\"muted\" title=\"Derived from the earliest imported statement; moves back when an older one is imported\">opening {} on {}</span>",
-                    esc(&account.name),
-                    esc(&money(opening.opening_minor)),
-                    esc(&opening.period_start)
-                ),
-                None => esc(&account.name).to_string(),
+            {
+                let name = match &listing.opening {
+                    Some(opening) => format!(
+                        "{}<br><span class=\"muted\" title=\"Derived from the earliest imported statement; moves back when an older one is imported\">opening {} on {}</span>",
+                        esc(&account.name),
+                        esc(&money(opening.opening_minor)),
+                        esc(&opening.period_start)
+                    ),
+                    None => esc(&account.name).to_string(),
+                };
+                format!(
+                    "{}<br><span class=\"muted\">{}</span>",
+                    name,
+                    transactions::account_link(slug, &account.id)
+                )
             },
             esc(&account.kind),
             esc(&account.currency),

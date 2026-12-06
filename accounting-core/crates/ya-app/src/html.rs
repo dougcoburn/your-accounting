@@ -37,6 +37,8 @@ button.alt{background:#fff;color:#1f3a5f}
 .fix{margin:.6rem 0 .2rem;padding:.6rem .8rem;background:#fafbfc;border:1px dashed #c4cbd3;border-radius:6px}
 .row{display:flex;gap:1.2rem;flex-wrap:wrap}.row>form{flex:1 1 20rem}
 code{background:#eef0f3;padding:0 .25rem;border-radius:3px}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+form.filters{display:flex;gap:1rem;flex-wrap:wrap;align-items:end;margin:0 0 1rem}
 ";
 
 /// Full page. `nav` is already-escaped HTML.
