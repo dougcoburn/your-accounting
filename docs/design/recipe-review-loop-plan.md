@@ -1,14 +1,16 @@
 # Recipe review-and-commit loop: thin-slice plan (October 2025 first)
 
-Status: Plan, design first (2026-12-06). Scope and acceptance criteria are folded in from the Product Manager's scope message and from Doug's rulings of 2026-12-06 (relayed by Captain). This page changes no ADR, MAP entry or glossary term. It orders existing units and adds acceptance criteria. Context map: [bounded-contexts.md](bounded-contexts.md); unit rows: [MONTH1_IMPLEMENTATION_PLAN.md](../MONTH1_IMPLEMENTATION_PLAN.md).
+Status: Plan, design first (2026-12-06; updated 2026-12-07). Scope and acceptance criteria are folded in from the Product Manager's scope message and from Doug's rulings of 2026-12-06 and 2026-12-07 (relayed by Captain). This page changes no ADR, MAP entry or glossary term. It orders existing units and adds acceptance criteria. Context map: [bounded-contexts.md](bounded-contexts.md); unit rows: [MONTH1_IMPLEMENTATION_PLAN.md](../MONTH1_IMPLEMENTATION_PLAN.md).
 
 ## 1. The milestone
 
 An agent imports a window of months through `ya mcp`. The app suggests recipes and bundles Observations into settlement groups, using Monarch category and entity tags as **hints only** (ADR 0012; matching only suggests, ADR 0006). Doug checks the suggestions and commits in the `ya serve` review page. October 2025 comes first, checked against the recipe-review answer key. November onward must be faster each month.
 
-**Who moves a row.** Every Commit, Void and Correct is a user action in `ya serve` (recipe-review-ux goal 4 and non-goals: no auto-commit, even per rule; MAP: agent approval and MCP auth are deferred past month 1). The agent imports, reads counts and edits maps. It never suggests-and-applies, commits or voids.
+**Who moves a row.** Every Commit, Void and Correct is a user action in `ya serve` (recipe-review-ux goal 4 and non-goals: no auto-commit, even per rule; MAP: agent approval and MCP auth are deferred past month 1). The agent imports and reads counts. It never suggests-and-applies, commits or voids.
 
-**One amendment to read with the UX doc.** [recipe-review-ux.md](recipe-review-ux.md) goal 1 and S-1 say "zero chat with an AI agent". Doug's workflow adds an agent for import and for edits to recipes and maps. S-1 still holds for the review itself: no agent turn is needed between opening the page and the last Commit.
+**Workflow note (Doug, 2026-12-07).** "New recipes come through chat" is not a product feature and means nothing in the your-accounting code. When Doug hits a new edge case, he talks it over with Captain in chat to decide whether an existing recipe should change or a new one is needed. Any change that results ships as a normal PR that Doug merges. Paystub label maps and statement heading maps stay as already designed (ADR 0015 and the existing `ya serve` and `ya mcp` tools).
+
+**One amendment to read with the UX doc.** [recipe-review-ux.md](recipe-review-ux.md) goal 1 and S-1 say "zero chat with an AI agent". In this slice the agent is for import and for read-only counts. S-1 still holds for the review itself: no agent turn is needed between opening the page and the last Commit.
 
 ## 2. Baseline, checked against `origin/main` f30781d
 
@@ -117,7 +119,7 @@ Final. The PM's scope and acceptance criteria are folded in and checked against 
   "ungrouped": [ { "ref": "<row ref>", "expect": "unassigned" } ] }
 ```
 - `row ref` is the first 16 hex characters of SHA-256 of `ya-review-key/1`, a NUL byte, then the Monarch `Id` value. No descriptions, amounts or merchants appear in a key.
-- `expected_unmatched` is `null`, `pending`, `outside_period` or `no_statement` (an account with no statement feed, such as a payroll-tracking account). `no_statement` is added here; Captain confirms it.
+- `expected_unmatched` is `null`, `pending`, `outside_period` or `no_statement` (an account with no statement feed, such as a payroll-tracking account). Confirmed 2026-12-07.
 - `partial` is `null`, or `{ "direction": "prior" | "later" | "both", "slots": n }` for a group with members outside October.
 - `expect` for an ungrouped row is `unassigned` or `voided`.
 - `deferred: true` marks reimbursement, contribution and loan groups.
@@ -157,17 +159,16 @@ CI runs the gate on the October import, then imports November and re-runs G8.
 5. Void carries a reason and Restore is disabled until U42 (UX 4.9 default). Correct is the fix path. The UX "Pending Doug" item 1 stays open only for the timing of U42.
 6. The gate prints key group ordinals, never row refs.
 7. The paycheck's expected-slot rule is the existing ADR 0006 rule (section 6).
-8. `ya mcp` gets only `worklist_counts`. Recipe-type edits are code changes by a coding agent in a PR that Doug merges. Label and heading maps keep their existing tools.
+8. `ya mcp` gets only `worklist_counts` in this slice. Existing import, heading-map and paystub-label tools stay as already designed (ADR 0015, [MCP.md](../MCP.md)). Recipe changes ship as ordinary PRs that Doug merges (section 1). This plan adds no chat path that writes a recipe or a map.
 
-## 10. Open questions
+## 10. Settled items
 
-**For Doug (one real question):**
-1. **What does "new recipes come through chat" mean for the slice?** Options: (a) a coding agent adds or edits a recipe type in code through a PR, and chat edits the label and heading maps and, later, saved rules; (b) chat authors recipe types as data the app loads. **Recommend (a) for October.** U25 owns recipe versioning (AT-012), so the contract is hard to change after the first real commit. Choose (b) only after October proves the contract, with its own ADR then.
+There are no open questions for Doug. The workflow note is in section 1.
 
-**Needs confirmation, not a decision (Captain, PM):**
-- The key can be produced in the schema above from the 47-recipe review. The schema is mine; Captain adjusts it if the review differs. If the key is organised differently, G0 remains the bridge.
-- `no_statement` as an `expected_unmatched` value.
-- The Monarch-account to account mapping, and the September and November statements for the window, are Doug's local inputs. Neither goes in the repo. Back up `local-data` before the first real commit (LOCAL_SETUP).
+**Confirmed (2026-12-07):**
+- The answer-key schema in section 8 is the schema the gate uses.
+- `no_statement` is a valid `expected_unmatched` reason.
+- The September and November statements for the import window are available. Captain will supply the Monarch-account mapping before the real run. Neither the key nor the mapping is in the repo, and bots never read private data. Back up `local-data` before the first real commit ([LOCAL_SETUP.md](../LOCAL_SETUP.md)).
 
 **Noticed, not changed:** the recipe-review-ux Forgive wording needs a re-read before the claims slice (ADR 0013 changed it); ADR 0014 and 0015 still say Proposed; no age flag exists for non-claim Expected movements.
 
@@ -177,4 +178,4 @@ Reimbursement claims, Forgive, net-owed preview, and any cross-entity recipe or 
 
 ## 12. One-way doors
 
-None needs an ADR today. Two would, if reached: the hint role as a `feeds` column (migration 4, section 5), and chat-authored recipe data (question 1, option b). Each is recorded here so it is not decided by accident.
+None needs an ADR today. One would, if reached: the hint role as a `feeds` column (migration 4, section 5). It is recorded here so it is not decided by accident.
