@@ -803,6 +803,9 @@ fn scan_json(files: &[ScannedFile], ignored: u32) -> Value {
                     .map(|gap| coverage_gap_json(gap, statement_owed(&section.kind)))
                     .collect::<Vec<_>>());
             }
+            if let Some(note) = &scanned.mapping_note {
+                value["mapping_note"] = json!(note);
+            }
             value["status"] = json!(status);
             bump(status);
             sections.push(value);
@@ -939,6 +942,9 @@ fn import_json(files: &[Candidate], routed: &[RoutedFile], ignored: u32) -> Valu
                     if !sync.gaps.is_empty() {
                         bump("coverage_gaps");
                     }
+                }
+                if let Some(note) = &section.mapping_note {
+                    value["mapping_note"] = json!(note);
                 }
                 value["status"] = json!(status);
                 bump(status);

@@ -68,6 +68,7 @@ _SUMMARY_TERMS = {
     "availableforcash": "available_for_cash",
     "pastdueamount": "past_due_amount",
     "balanceoverthecreditaccessline": "balance_over_the_credit_access_line",
+    "revolvingcreditamount": "revolving_credit_amount",
 }
 _PERIOD_LABEL = "opening/closingdate"
 _ACCOUNT_LABEL = "accountnumber:"
@@ -169,6 +170,7 @@ class _Row:
     amount: Decimal  # signed as printed
     section: str
     lines: list[str] = field(default_factory=list)
+    name_x: float | None = None  # x0 of the last continuation line appended
 
 
 @dataclass
@@ -186,18 +188,31 @@ def _label(words: Sequence[Word]) -> str:
     return _n("".join(w.text for w in words))
 
 
+_BOX_WIDTH = 250.0
+
+
 def _summary_box(lines: Sequence[Line], raw: _Raw) -> None:
-    start = next((i for i, ln in enumerate(lines) if _n(ln.text) == "accountsummary"), None)
+    # The heading may share its line with text of the right-hand column.
+    start = next(
+        (
+            i
+            for i, ln in enumerate(lines)
+            if _label([w for w in ln.words if w.x0 < ln.x0 + _BOX_WIDTH]) == "accountsummary"
+        ),
+        None,
+    )
     if start is None:
         raise ParseError("account_summary", 0, "summary box not found")
     page = lines[start].page
     prev_top = lines[start].top
-    x_lim = lines[start].x0 + 250.0  # the box's own column only
+    x_lim = lines[start].x0 + _BOX_WIDTH  # the box's own column only
     for i in range(start + 1, len(lines)):
         ln = lines[i]
         words = [w for w in ln.words if w.x0 < x_lim and w.text not in _STRAY]
-        if ln.page != page or ln.top - prev_top > 20.0 or not words:
+        if ln.page != page or ln.top - prev_top > 20.0:
             break
+        if not words:
+            continue  # a line of the right-hand column only
         prev_top = ln.top
         label = _label(words)
         if label.startswith(_ACCOUNT_LABEL):
@@ -266,6 +281,12 @@ def _terms(lines: Sequence[Line], raw: _Raw) -> None:
 
 
 _CONT_MARGIN = 40.0
+_CARD_SUBTOTAL = "transactionsthiscycle(card"
+_CARD_SUBTOTAL_NOTE = "includingpaymentsreceived"
+_UNSECTIONED_TITLES = {
+    "payments_and_other_credits": "Payments and other credits",
+    "purchase": "Purchase",
+}
 
 
 @dataclass
@@ -278,11 +299,17 @@ class _Cols:
 def _activity(lines: Sequence[Line], raw: _Raw) -> None:
     start = next((i for i, ln in enumerate(lines) if _n(ln.text) == _ACTIVITY), None)
     if start is None:
-        raise ParseError("account_activity", 0, "activity heading not found")
+        # A month without activity prints no ACCOUNT ACTIVITY block at all; that is
+        # only valid when the summary box shows no movement.
+        moved = any(raw.summary.get(k) for k in CHASE_CARD_SUMMARY_KEYS[1:-1])
+        if moved or raw.summary.get("beginning_balance") != raw.summary.get("ending_balance"):
+            raise ParseError("account_activity", 0, "activity heading not found")
+        return
     cols: _Cols | None = None
     section: tuple[str, Direction] | None = None
     seen: set[str] = set()
     last: _Row | None = None
+    unsectioned = False
     for i in range(start + 1, len(lines)):
         ln = lines[i]
         key = _n(ln.text)
@@ -304,8 +331,18 @@ def _activity(lines: Sequence[Line], raw: _Raw) -> None:
         if md:
             if amount is None or len(ln.words) < 3:
                 raise ParseError("account_activity", i, "row without amount")
-            if section is None:
-                raise ParseError("account_activity", i, "row before section heading")
+            if section is None or unsectioned:
+                # Business cards list rows under per-card subtotals, without
+                # section headings; the summary box books them by sign.
+                if section is not None and not unsectioned:
+                    raise ParseError("account_activity", i, "row before section heading")
+                key_name = "paymentsandothercredits" if amount < 0 else "purchase"
+                name, direction = SECTIONS[key_name]
+                if name not in seen:
+                    seen.add(name)
+                    raw.sections.append((name, _UNSECTIONED_TITLES[name], direction))
+                unsectioned = True
+                section = (name, direction)
             name, direction = section
             if (amount < 0) != (direction == "credit") and amount != 0:
                 raise ParseError(name, i, "sign does not match section")
@@ -313,7 +350,16 @@ def _activity(lines: Sequence[Line], raw: _Raw) -> None:
             last.lines.append(" ".join(w.text for w in ln.words[1:-1]))
             raw.rows.append(last)
             continue
+        if unsectioned and (key.startswith(_CARD_SUBTOTAL) or key == _CARD_SUBTOTAL_NOTE):
+            # "TRANSACTIONS THIS CYCLE (CARD nnnn) $x" closes one card's rows; the
+            # cardholder name printed just above it is not part of the last row.
+            if last is not None and last.lines and last.name_x == first.x0:
+                last.lines.pop()
+            last = None
+            continue
         if amount is None and key in SECTIONS:
+            if unsectioned:
+                raise ParseError("account_activity", i, "section heading after unsectioned rows")
             name, direction = SECTIONS[key]
             if name in seen:
                 raise ParseError(name, i, "repeated section heading")
@@ -328,6 +374,7 @@ def _activity(lines: Sequence[Line], raw: _Raw) -> None:
             if last is None:
                 raise ParseError("account_activity", i, "continuation before first row")
             last.lines.append(ln.text)
+            last.name_x = first.x0
             continue
         total_label = _label(ln.words[:-1]) if amount is not None else ""
         if total_label in _SECTION_TOTALS:
@@ -354,8 +401,9 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
     raw = _Raw()
     _summary_box(lines, raw)
     _terms(lines, raw)
-    for key in _DUE_TERMS.values():  # required on Chase cards (exit 3 when missing)
-        if key not in raw.terms:
+    owed = raw.summary.get("ending_balance", Decimal(0)) > 0
+    for key in _DUE_TERMS.values():  # required when a balance is owed (exit 3 when missing)
+        if key not in raw.terms and owed:
             raise ParseError("payment_terms", 0, f"{key} not found")
     _activity(lines, raw)
     assert raw.period is not None and raw.last4 is not None
@@ -369,6 +417,7 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
             section=r.section,
         )
         for r in raw.rows
+        if r.amount != 0  # a printed 0.00 row moves no money
     )
     lines_out = tuple(
         SummaryLine(

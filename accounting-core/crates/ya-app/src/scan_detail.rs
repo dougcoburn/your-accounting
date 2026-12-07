@@ -299,6 +299,13 @@ pub fn unsupported_json(detail: Option<&UnsupportedDetail>) -> Value {
             "The PDF has no text layer (a scan or photo), so it cannot be read.".to_string(),
             format!("Ask the owner for the bank's own downloaded PDF for that period. {NOT_A_STATEMENT}"),
         ),
+        "not_a_statement" => (
+            format!(
+                "This PDF is a known report that is not an account statement ({}), so it moves no balances and was not imported.",
+                layouts.join(", ")
+            ),
+            "Nothing to import: keep it outside ya as supporting evidence. No parser work is needed.".to_string(),
+        ),
         "no_layout_matched" => (
             "No statement parser recognised this PDF. Either it is not a bank, card or loan statement, or it is a statement from a bank or layout ya cannot read yet.".to_string(),
             format!("Ask the owner what the file is. {NOT_A_STATEMENT} If it is a statement from a bank or layout ya does not read yet, skip it for now and note that it needs a parser."),
@@ -333,6 +340,14 @@ pub fn unsupported_json(detail: Option<&UnsupportedDetail>) -> Value {
     }
     if let Some(heading) = detail.and_then(|d| d.heading_ref.as_deref()) {
         value["heading_ref"] = json!(heading);
+    }
+    if let Some((first, last)) = detail.and_then(|d| d.printed_dates.as_ref()) {
+        value["printed_dates"] = json!({ "first": first, "last": last });
+        if let Some(text) = value["explanation"].as_str() {
+            value["explanation"] = json!(format!(
+                "{text} Dates printed on its first page run from {first} to {last}."
+            ));
+        }
     }
     value
 }
@@ -430,9 +445,25 @@ mod tests {
             reason: "no_layout_matched",
             layouts: Vec::new(),
             heading_ref: None,
+            printed_dates: None,
         };
         let value = unsupported_json(Some(&detail));
         assert!(value["next_step"].as_str().unwrap().contains("paystub"));
         assert!(value.get("layouts").is_none());
+        assert!(value.get("printed_dates").is_none());
+
+        let report = UnsupportedDetail {
+            reason: "not_a_statement",
+            layouts: vec!["example.year_summary".to_string()],
+            heading_ref: None,
+            printed_dates: Some(("2025-01-01".to_string(), "2025-12-31".to_string())),
+        };
+        let value = unsupported_json(Some(&report));
+        assert_eq!(value["reason"], "not_a_statement");
+        assert_eq!(value["layouts"][0], "example.year_summary");
+        assert_eq!(value["printed_dates"]["last"], "2025-12-31");
+        let text = value["explanation"].as_str().unwrap();
+        assert!(text.contains("not an account statement"));
+        assert!(text.contains("from 2025-01-01 to 2025-12-31"));
     }
 }

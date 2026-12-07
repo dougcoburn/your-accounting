@@ -2,7 +2,8 @@
 
 Layout ``healthequity.hsa``. Header: "Account Number: N", "Period: MM/DD/YY
 through MM/DD/YY". One ledger: "Beginning Balance", rows ``MM/DD/YYYY DESCRIPTION
-AMOUNT BALANCE`` (withdrawals in parentheses), "Ending Balance". The interest-tier
+AMOUNT BALANCE`` (withdrawals in parentheses; the month-end interest credit
+prints with no description), "Ending Balance". The interest-tier
 and fee tables printed between rows are informational (every line with "%" or a
 "Total" label); the running balance must chain row to row.
 """
@@ -62,7 +63,7 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
             acct.ending = value
             break
         day = mdy(words[0].text)
-        if day is not None and len(words) >= 4:
+        if day is not None and len(words) >= 3:
             amount = money(words[-2].text)
             balance = money(words[-1].text)
             if amount is None or balance is None:
@@ -72,6 +73,9 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
             if not start <= day <= end:
                 raise ParseError("ledger", i, "row date outside period")
             desc = " ".join(w.text for w in words[1:-2])
+            if not desc:
+                # The monthly interest credit prints with an empty description.
+                desc = "Interest" if amount > 0 and day == end else "(no description printed)"
             acct.add(
                 section,
                 day,

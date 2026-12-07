@@ -126,6 +126,7 @@ def citi() -> Fixture:
                 [("09/06/25-10/07/25", 40.0)],
                 [(f"{_ACCT_NUMBER_LC} ending in: 2222", 40.0)],
                 [("Minimum payment due", 40.0), ("$41.00", 200.0), ("Account Summary", 300.0)],
+                [("New balance as of 10/07/25:", 40.0), ("$70.00", 200.0)],
                 [("Previous balance", 300.0), ("$500.00", 480.0)],
                 [("Payments", 300.0), ("-$500.00", 480.0)],
                 [("Credits", 300.0), ("-$10.00", 480.0)],
@@ -447,6 +448,57 @@ def mrcooper() -> Fixture:
     )
 
 
+def rocket() -> Fixture:
+    return [
+        *_stack(
+            0,
+            40.0,
+            [
+                [("Mortgage Loan statement", 400.0)],
+                [("RETURN SERVICE ONLY", 40.0), ("Loan number", 360.0)],
+                [("SAMPLE SERVICING ADDRESS", 40.0), ("0000777777", 360.0)],
+                [("Statement date", 360.0)],
+                [("10/02/2025", 360.0)],
+                [("Interest bearing principal balance: $150,000.00", 40.0)],
+                [("Interest rate 6.000%", 40.0)],
+                [("Escrow balance: $2,000.00", 40.0)],
+                [("Rocket Mortgage", 40.0)],
+            ],
+        ),
+        *_stack(
+            1,
+            40.0,
+            [
+                [("Loan activity from 09/03/2025 to 10/02/2025", 40.0)],
+                [
+                    ("Date", 54.0),
+                    ("Description", 91.0),
+                    ("Total", 275.0),
+                    ("Principal", 332.0),
+                    ("Interest", 399.0),
+                    ("Escrow", 465.0),
+                    ("Other", 532.0),
+                ],
+                [
+                    ("10/01/2025", 41.0),
+                    ("Payment", 91.0),
+                    ("$1,500.00", 266.0),
+                    ("$250.00", 334.0),
+                    ("$900.00", 396.0),
+                    ("$350.00", 464.0),
+                ],
+                [
+                    ("09/10/2025", 41.0),
+                    ("Disbursement-Insurance", 91.0),
+                    ("$100.00", 270.0),
+                    ("$100.00", 464.0),
+                ],
+                [("Phone: sample", 71.0)],
+            ],
+        ),
+    ]
+
+
 def kasteel() -> Fixture:
     return _stack(
         0,
@@ -501,5 +553,6 @@ FIXTURES: dict[str, Callable[[], Fixture]] = {
     "fidelity.investment_report": fidelity,
     "phh.mortgage": phh,
     "mrcooper.mortgage": mrcooper,
+    "mrcooper.rocket": rocket,
     "kasteel.owner_statement": kasteel,
 }

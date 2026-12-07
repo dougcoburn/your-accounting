@@ -53,6 +53,8 @@ SECTIONS = {
     "interestcharged": "Interest Charged",
 }
 _DIAMOND = "\u29eb"
+# Legend printed right of some section headings (after the diamond glyph).
+_LEGEND = "-payovertimeand/orcashadvanceactivity"
 _CLOSING = re.compile(r"closingdate(\d{2}/\d{2}/\d{2})")
 _ENDING = re.compile(r"accountending([\d-]{5,})")
 _DAYS = re.compile(r"daysinbillingperiod:(\d{1,2})")
@@ -128,6 +130,7 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
         raise ParseError("transactions", 0, "detail heading not found")
     section: str | None = None
     last_row = False
+    in_summary = False  # a "Summary" box (per-cardmember subtotals) before the detail rows
     for i in range(start + 1, len(lines)):
         ln = lines[i]
         words = _clean(ln.words)
@@ -136,8 +139,18 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
         key = norm(" ".join(w.text for w in words))
         if _END.match(key):
             break
+        if key == "summary":
+            in_summary = True
+            last_row = False
+            continue
+        if in_summary:
+            if key.startswith(("totalnewcharges", "totalpaymentsandcredits")):
+                in_summary = False
+            continue
         value, used = tail_amount(words)
         label = norm(" ".join(w.text for w in words[: len(words) - used]))
+        if value is None and label.endswith(_LEGEND) and label[: -len(_LEGEND)] in SECTIONS:
+            label = key = label[: -len(_LEGEND)]  # "Fees ⧫ - Pay Over Time ... activity"
         if value is not None and label in SECTIONS:  # never: headings carry no amount
             raise ParseError("transactions", i, "amount on a section heading")
         if (

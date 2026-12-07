@@ -179,6 +179,8 @@ class AccountBuilder:
         check_number: str | None = None,
         effective_date: date | None = None,
     ) -> None:
+        if amount == 0:
+            return  # a printed 0.00 row (e.g. a waived fee) moves no money
         lines = tuple(" ".join(s.split()) for s in description if s.split())
         if not lines:
             lines = ("(no description)",)

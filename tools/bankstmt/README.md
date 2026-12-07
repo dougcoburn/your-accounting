@@ -35,6 +35,7 @@ JSON. Local only: no remote, no network, no OCR.
 | `fidelity.investment_report` | Fidelity investment report (core position ledger per account; total value in terms) | M5 | built, unverified |
 | `phh.mortgage` | PHH mortgage (loan principal + escrow; openings derived) | M5 | built, unverified |
 | `mrcooper.mortgage` | Mr. Cooper mortgage (loan principal + escrow; openings derived) | M5 | built, unverified |
+| `mrcooper.rocket` | The same loan after servicing moved to Rocket Mortgage (bank id stays `mrcooper` so mappings carry over) | M5 | built, unverified |
 | `kasteel.owner_statement` | Property-manager owner statement (owner cash ledger) | M5 | built, unverified |
 
 M5 layouts live one module per institution format under `src/bankstmt/parsers/`

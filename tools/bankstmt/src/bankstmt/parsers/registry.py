@@ -22,6 +22,7 @@ from bankstmt.parsers import (
     mrcooper_mortgage,
     paypal_account,
     phh_mortgage,
+    rocket_mortgage,
 )
 
 MODULES: tuple[ModuleType, ...] = (
@@ -34,6 +35,7 @@ MODULES: tuple[ModuleType, ...] = (
     paypal_account,
     phh_mortgage,
     mrcooper_mortgage,
+    rocket_mortgage,
     kasteel_owner,
 )
 BY_LAYOUT: dict[str, ModuleType] = {m.LAYOUT_ID: m for m in MODULES}
