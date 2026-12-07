@@ -64,6 +64,8 @@ The registry starts with **no entities**. The first page asks for the name of yo
 
 For the selected entity: list its financial accounts and create new ones (name, kind, currency USD, tracking mode, institution, last 4). Creating a transparent account also creates its backing ledger account (checking, savings, cash and store credit → asset `cash`; credit card → liability `card`; loan → liability `loan`; brokerage, retirement, HSA → asset `investment`; real estate and vehicle → asset `fixed_asset`, property whose value is tracked over time from estimates; gift card and other asset → asset `other_asset`). Black box is for cash accounts only; brokerage, HSA and every other kind are transparent. A black-box account gets no ledger account (ADR 0005: it has no tracking asset). An account created under the earlier rules (a black-box brokerage account, a gift card backed by `cash`, or an other-asset account backed by `cash` or `fixed_asset`) is kept as created and flagged in its row; it cannot be moved to another entity. Last 4 is the only part of a number that is stored or shown.
 
+**Transactions** (in the header, or **Imported transactions** on an account row) lists that entity's imported observations, filterable by account and by month (`/e/<slug>/transactions?account=<id>&month=YYYY-MM`). It is read-only: occurred and posted dates, account and last 4, description, amount, source (statement or Monarch), and whether the row is current, revised, or voided. There is no edit, void or recipe action.
+
 The same page writes the statement map, `local-data/accounts.toml`: each row maps `(bank, kind, key)` to a financial account and names the entity it routes to:
 
 ```toml

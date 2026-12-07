@@ -5,8 +5,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use accounting_kernel::v2::{ImportBatch, NewFeed, ObservationInput};
 use statement_adapter::load_config;
 use ya_app::accounts::{create_account, display_key, AccountForm};
 use ya_app::extractor_map::{map_path, ExtractorMap};
@@ -2053,4 +2055,373 @@ fn an_uploaded_paystub_is_stored_without_an_account_mapping() {
     // Uploading it again stores nothing new.
     let again = upload(&app, &slug, &[("june-paystub.pdf", &pdf)]).body_text();
     assert!(again.contains(">already_imported<"), "{again}");
+}
+
+// ----- read-only imported transactions ------------------------------------
+
+fn hash_of(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+struct Row<'a> {
+    account: &'a str,
+    external_id: &'a str,
+    occurred: &'a str,
+    posted: Option<&'a str>,
+    direction: &'a str,
+    amount_minor: i64,
+    description: &'a str,
+    n: u8,
+}
+
+fn observation(row: Row<'_>) -> ObservationInput {
+    ObservationInput {
+        id: None,
+        external_id: row.external_id.to_string(),
+        financial_account_id: row.account.to_string(),
+        cross_check_account_id: None,
+        occurred_date: row.occurred.to_string(),
+        posted_date: row.posted.map(str::to_string),
+        direction: row.direction.to_string(),
+        amount_minor: row.amount_minor,
+        currency: "USD".to_string(),
+        description: row.description.to_string(),
+        row_hash: hash_of(row.n),
+        payload_json: r#"{"source":"synthetic"}"#.to_string(),
+        corroborates_id: None,
+    }
+}
+
+/// Two accounts and a mix of statement and Monarch rows, including one
+/// revision and one void. Returns the checking and card account ids.
+fn seed_transactions(dir: &Path, slug: &str) -> (String, String) {
+    let (_, mut kernel) = Registry::open(dir)
+        .expect("registry")
+        .open_checked(slug)
+        .expect("open");
+    let accounts = kernel.list_financial_accounts().expect("accounts");
+    let checking = accounts
+        .iter()
+        .find(|account| account.last4.as_deref() == Some("4321"))
+        .expect("checking")
+        .id
+        .clone();
+    let card = accounts
+        .iter()
+        .find(|account| account.last4.as_deref() == Some("5555"))
+        .expect("card")
+        .id
+        .clone();
+    let revision = kernel.revision().expect("revision");
+    let mut tx = kernel.begin_transaction(Some(revision)).expect("begin");
+    let statements = tx
+        .ensure_feed(NewFeed {
+            id: None,
+            kind: "bankstmt_json".to_string(),
+            name: "Statements".to_string(),
+        })
+        .expect("statements feed");
+    let monarch = tx
+        .ensure_feed(NewFeed {
+            id: None,
+            kind: "monarch_csv".to_string(),
+            name: "Monarch".to_string(),
+        })
+        .expect("monarch feed");
+    let imported = tx
+        .import_observations(ImportBatch {
+            feed_id: statements.clone(),
+            importer_id: "ya-serve-test".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![
+                observation(Row {
+                    account: &checking,
+                    external_id: "grocer-oct",
+                    occurred: "2025-10-09",
+                    posted: Some("2025-10-10"),
+                    direction: "outflow",
+                    amount_minor: 1_234,
+                    description: "Example Grocer",
+                    n: 1,
+                }),
+                observation(Row {
+                    account: &checking,
+                    external_id: "hostile-jul",
+                    occurred: "2025-07-02",
+                    posted: None,
+                    direction: "outflow",
+                    amount_minor: 999,
+                    description: "<script>alert(1)</script>Acme & Co",
+                    n: 2,
+                }),
+                observation(Row {
+                    account: &checking,
+                    external_id: "utility-may",
+                    occurred: "2025-05-15",
+                    posted: Some("2025-05-16"),
+                    direction: "outflow",
+                    amount_minor: 4_000,
+                    description: "Example Utility",
+                    n: 3,
+                }),
+                observation(Row {
+                    account: &card,
+                    external_id: "duplicate-jun",
+                    occurred: "2025-06-20",
+                    posted: None,
+                    direction: "outflow",
+                    amount_minor: 1_500,
+                    description: "Example Duplicate",
+                    n: 4,
+                }),
+            ],
+        })
+        .expect("import statements");
+    let void_id = imported.observation_ids[3].clone();
+    tx.import_observations(ImportBatch {
+        feed_id: monarch,
+        importer_id: "ya-serve-test".to_string(),
+        importer_version: "1".to_string(),
+        document_id: None,
+        rows: vec![observation(Row {
+            account: &card,
+            external_id: "payroll-jun",
+            occurred: "2025-06-14",
+            posted: Some("2025-06-14"),
+            direction: "inflow",
+            amount_minor: 8_750,
+            description: "Example Payroll",
+            n: 5,
+        })],
+    })
+    .expect("import monarch");
+    tx.commit().expect("commit first import");
+    // A later pull of the utility row changes the amount; the first snapshot stays.
+    let revision = kernel.revision().expect("revision");
+    let mut tx = kernel
+        .begin_transaction(Some(revision))
+        .expect("begin revise");
+    tx.import_observations(ImportBatch {
+        feed_id: statements,
+        importer_id: "ya-serve-test".to_string(),
+        importer_version: "1".to_string(),
+        document_id: None,
+        rows: vec![observation(Row {
+            account: &checking,
+            external_id: "utility-may",
+            occurred: "2025-05-15",
+            posted: Some("2025-05-16"),
+            direction: "outflow",
+            amount_minor: 4_500,
+            description: "Example Utility",
+            n: 13,
+        })],
+    })
+    .expect("revise");
+    tx.void_observation(&void_id, "duplicate").expect("void");
+    tx.commit().expect("commit");
+    (checking, card)
+}
+
+fn setup_transaction_books() -> (Tmp, App, String, String, String) {
+    let tmp = Tmp::new("txns");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    for (name, kind, last4) in [
+        ("Example Checking", "checking", "4321"),
+        ("Example Card", "credit_card", "5555"),
+    ] {
+        let created = post_form(
+            &app,
+            &format!("/e/{slug}/accounts"),
+            &[("name", name), ("kind", kind), ("last4", last4)],
+        );
+        assert_eq!(created.status, 303, "{}", created.body_text());
+    }
+    let (checking, card) = seed_transactions(tmp.path(), &slug);
+    (tmp, app, slug, checking, card)
+}
+
+#[test]
+fn the_transactions_page_filters_by_account_and_month_and_shows_sources_and_state() {
+    let (_tmp, app, slug, checking, card) = setup_transaction_books();
+
+    let accounts = get(&app, &format!("/e/{slug}/accounts")).body_text();
+    assert!(
+        accounts.contains(&format!("/e/{slug}/transactions?account={checking}")),
+        "{accounts}"
+    );
+    assert!(
+        accounts.contains(&format!("/e/{slug}/transactions?account={card}")),
+        "{accounts}"
+    );
+    assert!(accounts.contains("Imported transactions"), "{accounts}");
+
+    let all = get(&app, &format!("/e/{slug}/transactions"));
+    assert_eq!(all.status, 200);
+    let html = all.body_text();
+    assert!(html.contains("Imported transactions"), "{html}");
+    assert!(html.contains("Example Grocer"), "{html}");
+    assert!(html.contains("12.34"), "{html}");
+    assert!(html.contains("2025-10-09"), "{html}");
+    assert!(html.contains("2025-10-10"), "{html}");
+    assert!(html.contains("Example Checking (…4321)"), "{html}");
+    assert!(html.contains(">statement<"), "{html}");
+    assert!(html.contains("Example Payroll"), "{html}");
+    assert!(html.contains("87.50"), "{html}");
+    assert!(html.contains(">Monarch<"), "{html}");
+    assert!(html.contains("Example Card (…5555)"), "{html}");
+    assert!(html.contains("45.00"), "{html}");
+    assert!(!html.contains("40.00"), "{html}");
+    assert!(html.contains("Revised"), "{html}");
+    assert!(html.contains("current of 2 snapshots"), "{html}");
+    assert!(html.contains("Voided"), "{html}");
+    assert!(html.contains("duplicate"), "{html}");
+    assert!(html.contains("Current"), "{html}");
+    for (month, count) in [
+        ("2025-10", 1),
+        ("2025-07", 1),
+        ("2025-06", 2),
+        ("2025-05", 1),
+    ] {
+        assert!(
+            html.contains(&format!("{month} ({count})")),
+            "missing {month} ({count}) in {html}"
+        );
+        assert!(
+            html.contains(&format!("/e/{slug}/transactions?month={month}")),
+            "{month} link: {html}"
+        );
+    }
+    assert!(html.contains("Showing 1–5 of 5."), "{html}");
+    assert!(
+        html.contains("&lt;script&gt;alert(1)&lt;/script&gt;Acme &amp; Co"),
+        "{html}"
+    );
+    assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+
+    let checking_page =
+        get(&app, &format!("/e/{slug}/transactions?account={checking}")).body_text();
+    assert!(checking_page.contains("Example Grocer"), "{checking_page}");
+    assert!(checking_page.contains("Example Utility"), "{checking_page}");
+    assert!(
+        !checking_page.contains("Example Payroll"),
+        "{checking_page}"
+    );
+    assert!(
+        !checking_page.contains("Example Duplicate"),
+        "{checking_page}"
+    );
+    assert!(checking_page.contains("2025-10 (1)"), "{checking_page}");
+    assert!(checking_page.contains("2025-05 (1)"), "{checking_page}");
+    assert!(
+        !checking_page.contains("2025-06 ("),
+        "checking has no June rows: {checking_page}"
+    );
+
+    let june = get(&app, &format!("/e/{slug}/transactions?month=2025-06")).body_text();
+    assert!(june.contains("Example Payroll"), "{june}");
+    assert!(june.contains("Example Duplicate"), "{june}");
+    assert!(!june.contains("Example Grocer"), "{june}");
+    assert!(june.contains("Showing 1–2 of 2."), "{june}");
+    assert!(june.contains("2025-10 (1)"), "{june}");
+
+    let both = get(
+        &app,
+        &format!("/e/{slug}/transactions?account={card}&month=2025-06"),
+    )
+    .body_text();
+    assert!(both.contains("Example Payroll"), "{both}");
+    assert!(both.contains("Example Duplicate"), "{both}");
+    assert!(!both.contains("Example Grocer"), "{both}");
+    assert!(both.contains("class=\"on\""), "{both}");
+
+    let post = app.handle(&request(
+        "POST",
+        &format!("/e/{slug}/transactions"),
+        Some("application/x-www-form-urlencoded"),
+        Vec::new(),
+    ));
+    assert_eq!(post.status, 404, "{}", post.body_text());
+    let mut bad = request("GET", &format!("/e/{slug}/transactions"), None, Vec::new());
+    bad.headers[0].1 = "evil.example:5170".to_string();
+    assert_eq!(app.handle(&bad).status, 403);
+    let mut missing = request("GET", &format!("/e/{slug}/transactions"), None, Vec::new());
+    missing.headers.clear();
+    assert_eq!(app.handle(&missing).status, 403);
+}
+
+#[test]
+fn the_transactions_page_does_not_log_descriptions_or_amounts() {
+    let (tmp, _, slug, _, _) = setup_transaction_books();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ya"))
+        .args(["serve", "--port", "0"])
+        .env("YA_DATA_DIR", tmp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ya serve");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let started = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let port = loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "ya serve did not print its port"
+        );
+        let mut chunk = [0u8; 256];
+        let n = stdout.read(&mut chunk).expect("read");
+        if n == 0 {
+            let _ = child.kill();
+            panic!("ya serve stdout closed before a port was printed");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(rest) = text.split("http://127.0.0.1:").nth(1) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                break digits.parse::<u16>().expect("port");
+            }
+        }
+    };
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    write!(
+        stream,
+        "GET /e/{slug}/transactions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains("Example Grocer"), "{reply}");
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for secret in [
+        "Example Grocer",
+        "Example Payroll",
+        "Example Utility",
+        "Example Duplicate",
+        "alert(1)",
+        "12.34",
+        "87.50",
+        "45.00",
+        "15.00",
+        "40.00",
+        "9.99",
+    ] {
+        assert!(
+            !stderr.contains(secret),
+            "description or amount on stderr: {stderr}"
+        );
+        if let Some(listen) = stdout.lines().find(|line| line.contains("ya serve: open")) {
+            assert!(
+                !listen.contains(secret),
+                "amount on the listen line: {stdout}"
+            );
+        }
+    }
 }

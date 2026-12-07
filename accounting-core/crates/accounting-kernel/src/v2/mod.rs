@@ -40,8 +40,9 @@ pub use participant::{
 pub use store::{
     CommitInfo, CommitResult, CounterpartExpectation, DoctorReport, EntityRow, FinancialAccountRow,
     FreezeOutcome, Kernel, LedgerAccountRow, LiveObservation, NewEntity, NewEvent,
-    NewFinancialAccount, NewLedgerAccount, NewParty, NewPosting, ObservationFact, PartyRow,
-    PriorClosing, StatementClosing, Subject, Transaction, SCHEMA_VERSION,
+    NewFinancialAccount, NewLedgerAccount, NewParty, NewPosting, ObservationFact,
+    ObservationListRow, ObservationMonthCount, ObservationPage, PartyRow, PriorClosing,
+    StatementClosing, Subject, Transaction, SCHEMA_VERSION,
 };
 pub use types::{
     AccountType, Clock, FinancialKind, FixedClock, IdSource, LedgerKind, PartyLabel, ReferenceKind,
