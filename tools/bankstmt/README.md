@@ -130,7 +130,18 @@ bank_id = "<routing number>"  # OFX BANKID
 key = "afcu-savings-01"      # stable account_key; feeds transaction IDs
 last4 = "0001"               # optional, emitted as number_last4
 bank_id = "<routing number>"  # optional; needed to export this account to OFX
+
+# Optional: one membership only. The membership's printed last 4 goes between
+# the bank and the heading. It wins over the plain heading above, so two
+# memberships that print the same heading get separate accounts.
+[accounts."afcu:0002:example share savings"]
+key = "afcu-savings-02"
+last4 = "0002"
 ```
+
+The membership is the masked membership number on page 1 ("Account Number:
+XXXXXX0002", last 4). When it cannot be read, or that membership has no entry,
+the plain heading is used.
 
 - An AFCU heading missing from the map exits 3 with "add this account to
   local/accounts.toml". If the bank renames an account, add the new heading

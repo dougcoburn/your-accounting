@@ -1598,3 +1598,34 @@ fn stale_mapping_entity_follows_the_account() {
         .unwrap()
         .contains("no entity has that account"));
 }
+
+#[test]
+fn membership_keyed_heading_ref_is_written_as_given() {
+    // AFCU: "<bank>:<membership last 4>:<heading>" maps one membership's
+    // heading only; the extractor prefers it over the plain heading.
+    let tmp = Tmp::new("member-heading");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("statements");
+    for dir in [&data, &root] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let mapped = mcp.call(
+        "map_heading",
+        json!({
+            "heading_ref": "afcu:1111:Share   Savings",
+            "key": "share-savings-1111",
+            "last4": "1111",
+        }),
+    );
+    assert_eq!(
+        mapped["mapped_heading"]["heading_ref"],
+        "afcu:1111:share savings"
+    );
+    let map = fs::read_to_string(data.join("local/accounts.toml")).unwrap();
+    assert!(
+        map.contains("[accounts.\"afcu:1111:share savings\"]"),
+        "{map}"
+    );
+}

@@ -862,6 +862,22 @@ def _terms(b: RawBlock) -> tuple[tuple[str, str], ...] | None:
     return tuple(sorted(merged.items()))
 
 
+_MEMBER = re.compile(r"accountnumber:x*(\d{4})")
+
+
+def membership_last4(lines: Sequence[Line]) -> str | None:
+    """Last 4 of the masked membership number on page 1 ("Account Number:
+    XXXXXX1234"); None when absent or not exactly one."""
+    found = {
+        m.group(1)
+        for ln in lines
+        if ln.page == 0
+        for m in [_MEMBER.search("".join(ln.text.split()).lower())]
+        if m
+    }
+    return found.pop() if len(found) == 1 else None
+
+
 def parse_lines(
     lines: Sequence[Line], accounts: Mapping[str, AccountSettings] | None = None
 ) -> Statement:
@@ -879,10 +895,12 @@ def parse_lines(
     fails = _crosscheck(raw, pairs)
     if fails:
         raise ReconciliationError(fails)
+    member = membership_last4(lines)
     out: list[AccountStatement] = []
     for bi, b in enumerate(raw.blocks):
         assert b.columns is not None
-        st = lookup_heading(settings, BANK, b.title)  # unmapped -> UnmappedHeadingError (exit 3)
+        # unmapped -> UnmappedHeadingError (exit 3)
+        st = lookup_heading(settings, BANK, b.title, member)
         assert st.key is not None
         txns = _transactions(b, extract_rows(b))
         out.append(
