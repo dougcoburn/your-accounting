@@ -2299,6 +2299,7 @@ fn the_transactions_page_filters_by_account_and_month_and_shows_sources_and_stat
         html.contains("Worklist: 4 unreviewed, 0 interpreted, 0 reconciled."),
         "{html}"
     );
+    assert!(html.contains(&format!("/e/{slug}/worklist")), "{html}");
     assert!(
         html.contains("&lt;script&gt;alert(1)&lt;/script&gt;Acme &amp; Co"),
         "{html}"
@@ -2715,4 +2716,68 @@ Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Review
         "{after}"
     );
     assert!(after.contains("Fern Market"), "{after}");
+}
+
+#[test]
+fn worklist_json_counts_states_and_leaves_out_row_text() {
+    let (_tmp, app, slug, _checking, _card) = setup_transaction_books();
+    let page = get(&app, &format!("/e/{slug}/worklist"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("As of: commit"), "{html}");
+    assert!(
+        html.contains(
+            "Observations 5 = Unassigned 0 · Suggested 4 · Interpreted 0 · Reconciled 0 · Voided 1"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("Interpreted 0 = Draft 0 · Needs answer 0 · Blocked 0 · Ready 0"),
+        "{html}"
+    );
+    assert!(!html.contains("Example Grocer"), "{html}");
+    assert!(!html.contains("alert"), "{html}");
+
+    let json = get(&app, &format!("/e/{slug}/worklist.json"));
+    assert_eq!(json.status, 200);
+    assert_eq!(
+        json.header("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    let body = json.body_text();
+    let report: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let strip = &report["strip"];
+    let population = strip["population"].as_i64().expect("population");
+    let lanes = strip["unassigned"].as_i64().unwrap()
+        + strip["suggested"].as_i64().unwrap()
+        + strip["interpreted"].as_i64().unwrap()
+        + strip["reconciled"].as_i64().unwrap()
+        + strip["voided"].as_i64().unwrap();
+    let subs = strip["draft"].as_i64().unwrap()
+        + strip["needs_answer"].as_i64().unwrap()
+        + strip["blocked"].as_i64().unwrap()
+        + strip["ready"].as_i64().unwrap();
+    assert_eq!(lanes, population);
+    assert_eq!(subs, strip["interpreted"].as_i64().unwrap());
+    assert_eq!(strip["suggested"], 4);
+    assert_eq!(strip["voided"], 1);
+    assert_eq!(report["groups"]["open_partial_groups"], 0);
+    assert_eq!(report["as_of"]["rules_version"], "1");
+    assert_eq!(report["rows"].as_array().expect("rows").len(), 5);
+    for secret in [
+        "Example Grocer",
+        "Example Utility",
+        "alert",
+        "12.34",
+        "1234",
+        "8750",
+    ] {
+        assert!(!body.contains(secret), "{secret} in {body}");
+    }
+
+    let october = get(&app, &format!("/e/{slug}/worklist.json?month=2025-10"));
+    let october: serde_json::Value = serde_json::from_str(&october.body_text()).expect("october");
+    assert_eq!(october["strip"]["population"], 1);
+    assert_eq!(october["strip"]["suggested"], 1);
+    assert_eq!(october["month"], "2025-10");
 }

@@ -10,11 +10,13 @@ mod tags;
 
 pub use import::{
     hint_join, match_observations, observation_links, register_hint_feed_check, worklist_counts,
-    AmbiguousHintTie, EvidenceRecord, EvidenceTarget, HintFeedPostingCheck, HintJoin,
-    HintJoinCounts, ImportBatch, ImportOutcome, JoinedHint, MatchObservation, NewEvidence, NewFeed,
-    ObservationImport, ObservationInput, ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED,
-    CHECK_EVIDENCE_HASH, CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED,
-    HINT_JOIN_WINDOW_DAYS, PARTICIPANT_ID as OBSERVATION_IMPORT_ID,
+    worklist_facts, AmbiguousHintTie, DraftParticipant, EvidenceRecord, EvidenceTarget,
+    HintFeedPostingCheck, HintJoin, HintJoinCounts, ImportBatch, ImportOutcome, JoinedHint,
+    MatchObservation, NewEvidence, NewFeed, ObservationImport, ObservationInput, ObservationLink,
+    ReconciledGroupRow, ReconciledLink, WorklistCounts, WorklistFacts, WorklistObservation,
+    WorklistStamp, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH, CHECK_HINT_FEED_POSTED,
+    CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED, HINT_JOIN_WINDOW_DAYS,
+    PARTICIPANT_ID as OBSERVATION_IMPORT_ID,
 };
 pub(crate) use import::{observation_links_any, observed_legs, ObservedLeg};
 

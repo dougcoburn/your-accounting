@@ -288,6 +288,262 @@ fn read_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
 
+/// One non-hint observation for the worklist strip, live or voided.
+///
+/// `review_state` is `None` when the observation is voided (it is off
+/// `observation_review_state`). No description, amount, or external id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorklistObservation {
+    pub id: String,
+    pub occurred_date: String,
+    pub voided: bool,
+    pub review_state: Option<String>,
+}
+
+/// One member of a current draft group. An expected slot has no observation.
+/// `expected_json` is not loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftParticipant {
+    pub group_id: String,
+    pub recipe_id: String,
+    pub recipe_version: String,
+    pub role: String,
+    pub observation_id: Option<String>,
+    pub expected: bool,
+    pub amount_minor: Option<i64>,
+    pub direction: Option<String>,
+    pub currency: Option<String>,
+    pub occurred_date: Option<String>,
+}
+
+/// A current reconciled group. Members are loaded separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledGroupRow {
+    pub group_id: String,
+    pub recipe_id: String,
+}
+
+/// A live observation link on a current reconciled group's posting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledLink {
+    pub group_id: String,
+    pub observation_id: String,
+    pub occurred_date: String,
+}
+
+/// Books stamp for the strip. The rules version is not stored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorklistStamp {
+    pub commit_seq: i64,
+    pub recorded_at: Option<String>,
+    pub import_runs: i64,
+}
+
+/// Rows the worklist classifies. Hint feeds are omitted. Corroborating rows
+/// are omitted. Voided rows stay, so the strip can still add up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorklistFacts {
+    pub observations: Vec<WorklistObservation>,
+    pub draft_participants: Vec<DraftParticipant>,
+    pub reconciled_groups: Vec<ReconciledGroupRow>,
+    pub reconciled_links: Vec<ReconciledLink>,
+    pub stamp: WorklistStamp,
+}
+
+/// Load the observation and settlement rows the worklist classifies.
+///
+/// An id in `hint_feed_ids` that is not a ULID is ignored. An empty list
+/// keeps every non-corroborating observation. This read writes nothing.
+pub fn worklist_facts(kernel: &Kernel, hint_feed_ids: &[String]) -> Result<WorklistFacts, Error> {
+    let ids: Vec<&str> = hint_feed_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_ulid(id))
+        .collect();
+    Ok(WorklistFacts {
+        observations: load_worklist_observations(kernel, &ids)?,
+        draft_participants: load_draft_participants(kernel)?,
+        reconciled_groups: load_reconciled_groups(kernel)?,
+        reconciled_links: load_reconciled_links(kernel)?,
+        stamp: load_worklist_stamp(kernel)?,
+    })
+}
+
+fn load_worklist_observations(
+    kernel: &Kernel,
+    hint_ids: &[&str],
+) -> Result<Vec<WorklistObservation>, Error> {
+    let skip = if hint_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " AND o.feed_id NOT IN ({})",
+            vec!["?"; hint_ids.len()].join(", ")
+        )
+    };
+    let sql = format!(
+        "SELECT o.id, c.occurred_date,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id
+                ) THEN 1 ELSE 0 END,
+                (SELECT s.review_state FROM observation_review_state s
+                  WHERE s.observation_id = o.id)
+         FROM observations o
+         JOIN observation_current c ON c.id = o.id
+         WHERE o.corroborates_id IS NULL
+           {skip}
+         ORDER BY c.occurred_date, o.id"
+    );
+    let mut stmt = kernel.connection().prepare(&sql).map_err(read_err)?;
+    let rows = if hint_ids.is_empty() {
+        stmt.query_map([], read_worklist_observation)
+            .map_err(read_err)?
+    } else {
+        stmt.query_map(
+            params_from_iter(hint_ids.iter().copied()),
+            read_worklist_observation,
+        )
+        .map_err(read_err)?
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    Ok(out)
+}
+
+fn read_worklist_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorklistObservation> {
+    let voided: i64 = row.get(2)?;
+    Ok(WorklistObservation {
+        id: row.get(0)?,
+        occurred_date: row.get(1)?,
+        voided: voided != 0,
+        review_state: row.get(3)?,
+    })
+}
+
+fn load_draft_participants(kernel: &Kernel) -> Result<Vec<DraftParticipant>, Error> {
+    let mut stmt = kernel
+        .connection()
+        .prepare(
+            "SELECT g.group_id, sg.recipe_id, sg.recipe_version, dp.role, dp.observation_id,
+                    CASE WHEN dp.expected_json IS NOT NULL THEN 1 ELSE 0 END,
+                    c.amount_minor, c.direction, c.currency, c.occurred_date
+             FROM settlement_group_current g
+             JOIN settlement_groups sg ON sg.id = g.group_id
+             JOIN settlement_group_states s ON s.group_id = g.group_id AND s.seq = g.seq
+             JOIN settlement_draft_participants dp ON dp.group_state_id = s.id
+             LEFT JOIN observation_current c ON c.id = dp.observation_id
+             WHERE g.state = 'draft'
+             ORDER BY g.group_id, dp.role, dp.observation_id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([], read_draft_participant)
+        .map_err(read_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    Ok(out)
+}
+
+fn read_draft_participant(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftParticipant> {
+    let expected: i64 = row.get(5)?;
+    Ok(DraftParticipant {
+        group_id: row.get(0)?,
+        recipe_id: row.get(1)?,
+        recipe_version: row.get(2)?,
+        role: row.get(3)?,
+        observation_id: row.get(4)?,
+        expected: expected != 0,
+        amount_minor: row.get(6)?,
+        direction: row.get(7)?,
+        currency: row.get(8)?,
+        occurred_date: row.get(9)?,
+    })
+}
+
+fn load_reconciled_groups(kernel: &Kernel) -> Result<Vec<ReconciledGroupRow>, Error> {
+    let mut stmt = kernel
+        .connection()
+        .prepare(
+            "SELECT g.group_id, sg.recipe_id
+             FROM settlement_group_current g
+             JOIN settlement_groups sg ON sg.id = g.group_id
+             WHERE g.state = 'reconciled'
+             ORDER BY g.group_id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ReconciledGroupRow {
+                group_id: row.get(0)?,
+                recipe_id: row.get(1)?,
+            })
+        })
+        .map_err(read_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    Ok(out)
+}
+
+fn load_reconciled_links(kernel: &Kernel) -> Result<Vec<ReconciledLink>, Error> {
+    let mut stmt = kernel
+        .connection()
+        .prepare(
+            "SELECT DISTINCT g.group_id, po.observation_id, c.occurred_date
+             FROM settlement_group_current g
+             JOIN settlement_postings sp ON sp.group_id = g.group_id
+             JOIN journal_postings p ON p.id = sp.posting_id
+             JOIN accounting_events e ON e.id = p.event_id
+             JOIN posting_observations po ON po.posting_id = p.id
+             JOIN observation_current c ON c.id = po.observation_id
+             WHERE g.state = 'reconciled'
+               AND e.superseded_by IS NULL
+               AND e.reverses_id IS NULL
+             ORDER BY g.group_id, po.observation_id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ReconciledLink {
+                group_id: row.get(0)?,
+                observation_id: row.get(1)?,
+                occurred_date: row.get(2)?,
+            })
+        })
+        .map_err(read_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    Ok(out)
+}
+
+fn load_worklist_stamp(kernel: &Kernel) -> Result<WorklistStamp, Error> {
+    let (commit_seq, recorded_at) = match kernel.connection().query_row(
+        "SELECT seq, recorded_at FROM commits ORDER BY seq DESC LIMIT 1",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ) {
+        Ok((seq, recorded_at)) => (seq, Some(recorded_at)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => (0, None),
+        Err(err) => return Err(read_err(err)),
+    };
+    let import_runs: i64 = kernel
+        .connection()
+        .query_row("SELECT count(*) FROM import_runs", [], |row| row.get(0))
+        .map_err(read_err)?;
+    Ok(WorklistStamp {
+        commit_seq,
+        recorded_at,
+        import_runs,
+    })
+}
+
 /// One live observation a recipe may match. No description and no payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchObservation {

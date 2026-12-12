@@ -4965,3 +4965,164 @@ fn atomic_group_commit_seals_one_revision() {
         .expect("expected");
     assert_eq!(expected, 1);
 }
+
+#[test]
+fn u34_worklist_facts_skip_hint_rows_and_the_strip_sums_after_each_change() {
+    let tmp = Tmp::new("u34");
+    let mut kernel = open_import(&tmp.db());
+    let books = chart(&mut kernel);
+    let hint = uid("FED2");
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: Some(uid("FED1")),
+            kind: "manual".to_string(),
+            name: "Synthetic".to_string(),
+        })
+        .expect("statements");
+    tx.ensure_feed(NewFeed {
+        id: Some(hint.clone()),
+        kind: "monarch_csv".to_string(),
+        name: "Hints".to_string(),
+    })
+    .expect("hints");
+    let statement = tx
+        .import_observations(ImportBatch {
+            feed_id: feed,
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![
+                sample_row(&books.card_fin, "RB01"),
+                sample_row(&books.card_fin, "RB02"),
+            ],
+        })
+        .expect("statements");
+    let kept = statement.observation_ids[0].clone();
+    let voided = statement.observation_ids[1].clone();
+    let hinted = tx
+        .import_observations(ImportBatch {
+            feed_id: hint.clone(),
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![sample_row(&books.card_fin, "RB03")],
+        })
+        .expect("hint");
+    tx.commit().expect("import");
+
+    let mut counts = classify_worklist(&kernel, &hint);
+    assert!(counts.holds(2), "{counts:?}");
+    assert_eq!(counts.unassigned, 2);
+    assert_eq!(counts.voided, 0);
+    assert!(!worklist_ids(&kernel, &hint).contains(&hinted.observation_ids[0]));
+    assert_eq!(
+        worklist_facts(&kernel, std::slice::from_ref(&hint))
+            .expect("facts")
+            .stamp
+            .import_runs,
+        2
+    );
+
+    let rev = kernel.revision().expect("rev");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    tx.void_observation(&voided, "duplicate").expect("void");
+    tx.commit().expect("void");
+    counts = classify_worklist(&kernel, &hint);
+    assert!(counts.holds(2), "{counts:?}");
+    assert_eq!(counts.unassigned, 1);
+    assert_eq!(counts.voided, 1);
+
+    let rev = kernel.revision().expect("rev");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    tx.draft_group(DraftGroup {
+        id: None,
+        recipe_id: "u17_probe".to_string(),
+        recipe_version: "1".to_string(),
+        recipe_instance_id: None,
+        members: vec![
+            GroupMember::Observation {
+                role: "outflow".to_string(),
+                observation_id: kept,
+            },
+            GroupMember::Expected {
+                role: "inflow".to_string(),
+                expected_json: r#"{"slot":"inflow"}"#.to_string(),
+            },
+        ],
+    })
+    .expect("draft");
+    tx.commit().expect("draft");
+    counts = classify_worklist(&kernel, &hint);
+    assert!(counts.holds(2), "{counts:?}");
+    assert_eq!(counts.blocked, 1);
+    assert_eq!(counts.interpreted, 1);
+    assert_eq!(counts.voided, 1);
+    assert_eq!(counts.unassigned, 0);
+    let facts = worklist_facts(&kernel, &[hint]).expect("facts");
+    assert!(facts.draft_participants.iter().any(|row| row.expected));
+    assert!(facts
+        .draft_participants
+        .iter()
+        .all(|row| row.role == "outflow" || row.role == "inflow"));
+    assert_eq!(facts.stamp.commit_seq, kernel.revision().expect("rev"));
+}
+
+fn worklist_ids(kernel: &Kernel, hint: &str) -> Vec<String> {
+    worklist_facts(kernel, &[hint.to_string()])
+        .expect("facts")
+        .observations
+        .into_iter()
+        .map(|row| row.id)
+        .collect()
+}
+
+fn classify_worklist(kernel: &Kernel, hint: &str) -> StripCounts {
+    let facts = worklist_facts(kernel, &[hint.to_string()]).expect("facts");
+    let mut by_group: std::collections::BTreeMap<String, (u32, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for row in &facts.draft_participants {
+        let entry = by_group
+            .entry(row.group_id.clone())
+            .or_insert((0, Vec::new()));
+        if row.expected {
+            entry.0 += 1;
+        }
+        if let Some(id) = &row.observation_id {
+            entry.1.push(id.clone());
+        }
+    }
+    let places: Vec<StripPlace> = facts
+        .observations
+        .iter()
+        .filter_map(|row| {
+            let drafts = if row.review_state.as_deref() == Some("interpreted") {
+                by_group
+                    .values()
+                    .filter(|(_, ids)| ids.iter().any(|id| id == &row.id))
+                    .map(|(expected, _)| GroupFacts {
+                        expected_slots: *expected,
+                        slot_unfilled: false,
+                        residual_nonzero: false,
+                        unanswered_question: false,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            place(&ObservationFacts {
+                hint: false,
+                voided: row.voided,
+                review_state: parse_review_state(
+                    row.review_state.as_deref().unwrap_or("unreviewed"),
+                )
+                .unwrap_or(ReviewState::Unreviewed),
+                in_suggestion: false,
+                drafts,
+            })
+        })
+        .collect();
+    let counts = tally(&places);
+    assert!(counts.holds(places.len()), "{counts:?}");
+    counts
+}

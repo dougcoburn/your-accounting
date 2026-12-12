@@ -2,7 +2,7 @@
 
 **Status:** Accepted with [ADR 0016](../adr/0016-source-evidence-context-docs-first.md). Definitions stay in [GLOSSARY.md](../../GLOSSARY.md), one per term. This index says which context owns each term, so a change loads one context page and only the glossary entries it needs. ADR 0010 decided item 3 (move definitions into the context pages after U22) is unchanged and not done here. This index is what `GLOSSARY.md` would keep after that move.
 
-Context pages: [ledger-core](ledger-core/INTERFACE.md), [observation-import](observation-import/INTERFACE.md), [settlement](settlement/INTERFACE.md), [recipes](recipes/INTERFACE.md), [doctor](doctor/INTERFACE.md), [source-evidence](source-evidence/INTERFACE.md). Other contexts are in [bounded-contexts.md §3](../design/bounded-contexts.md) and get a page when their first unit is briefed.
+Context pages: [ledger-core](ledger-core/INTERFACE.md), [observation-import](observation-import/INTERFACE.md), [settlement](settlement/INTERFACE.md), [recipes](recipes/INTERFACE.md), [doctor](doctor/INTERFACE.md), [source-evidence](source-evidence/INTERFACE.md), [read-models](read-models/INTERFACE.md). Other contexts are in [bounded-contexts.md §3](../design/bounded-contexts.md) and get a page when their first unit is briefed.
 
 ## Owned terms per context, against the split trigger
 
@@ -20,7 +20,7 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 | cross-entity recipes | 5 | no |
 | FX | 9 | no |
 | application shell | 3 | no |
-| read models | 2 | no |
+| read models | 3 | no |
 | UI | 1 | no |
 
 Observed before this PR: observation-import listed 8 terms yet carried the statement, opening, coverage, heading, paystub and surface concepts too, so the term count understated its load (ADR 0016). Ledger-core grew by four chain terms and now carries the highest count.
@@ -74,6 +74,7 @@ Retired entries are kept so old references resolve.
 | In-flight item | settlement |  |
 | Income | ledger-core |  |
 | Intercompany account; half amount | cross-entity |  |
+| Interpreted sub-state | read-models | Draft, Needs answer, Blocked, Ready. Not a new Review state. |
 | Investment income | recipes |  |
 | Label map | source-evidence | New. |
 | Ledger account | ledger-core |  |
@@ -107,7 +108,7 @@ Retired entries are kept so old references resolve.
 | Refund link | recipes | `refund_links`, INV-015 cap. |
 | Registry | shell |  |
 | Reimbursement claim | settlement | Claim rules INV-021 to INV-023. |
-| Review state | read-models | Derived per line. |
+| Review state | read-models | Derived per line. Unreviewed splits into Suggested and Unassigned. Voided stays on the strip and is not a state. |
 | Settlement group | settlement | Draft, reconcile, dissolve. Code: `v2/settlement.rs`. |
 | Settlement kinds | settlement | `payment`, `forgiveness`; `offset` deferred. |
 | Source evidence | source-evidence | New (ADR 0016). |
@@ -122,7 +123,7 @@ Retired entries are kept so old references resolve.
 | Valuation snapshot | ledger-core |  |
 | Visibility | shell | Viewer-relative presentation (ADR 0003). |
 | Void | observation-import | Tombstone; no kernel reversal. |
-| Worklist | read-models | Hint-feed observations are not rows. |
+| Worklist | read-models | Hint-feed and corroborating observations are not rows. Voided rows stay so the strip sums. |
 | Write-off | settlement | Booking by direction is a cross-entity recipe shape. |
 
 ## Rules

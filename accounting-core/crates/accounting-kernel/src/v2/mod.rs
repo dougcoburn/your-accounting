@@ -17,6 +17,7 @@ mod contexts;
 mod doctor;
 mod error;
 mod participant;
+mod review;
 mod settlement;
 mod sqlmap;
 mod store;
@@ -29,11 +30,13 @@ pub use chain::{
 };
 pub use contexts::{
     hint_join, match_observations, observation_links, register_hint_feed_check, worklist_counts,
-    AmbiguousHintTie, EvidenceRecord, EvidenceTarget, HintFeedPostingCheck, HintJoin,
-    HintJoinCounts, ImportBatch, ImportOutcome, JoinedHint, MatchObservation, NewEvidence, NewFeed,
-    ObservationImport, ObservationInput, ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED,
-    CHECK_EVIDENCE_HASH, CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE,
-    CHECK_UNSEALED as CHECK_IMPORT_UNSEALED, HINT_JOIN_WINDOW_DAYS, OBSERVATION_IMPORT_ID,
+    worklist_facts, AmbiguousHintTie, DraftParticipant, EvidenceRecord, EvidenceTarget,
+    HintFeedPostingCheck, HintJoin, HintJoinCounts, ImportBatch, ImportOutcome, JoinedHint,
+    MatchObservation, NewEvidence, NewFeed, ObservationImport, ObservationInput, ObservationLink,
+    ReconciledGroupRow, ReconciledLink, WorklistCounts, WorklistFacts, WorklistObservation,
+    WorklistStamp, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH, CHECK_HINT_FEED_POSTED,
+    CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED as CHECK_IMPORT_UNSEALED, HINT_JOIN_WINDOW_DAYS,
+    OBSERVATION_IMPORT_ID,
 };
 pub use doctor::{
     exit_status, DoctorCheck, DoctorRunner, Finding, Scope, Severity, CHECK_FOREIGN_KEYS,
@@ -43,6 +46,10 @@ pub use error::{Class, Code, Error};
 pub use participant::{
     CommitStagedSet, ContextParticipant, ContextTx, KernelStaged, ParticipantPayload,
     ParticipantPayloads, StageOp, StageOutcome, StagedContextRow, StagedKernelEvent,
+};
+pub use review::{
+    group_strip, parse_review_state, place, stricter, substate, tally, GroupFacts, GroupStrip,
+    InterpretedSubState, ObservationFacts, ReviewState, StripCounts, StripPlace, WindowedGroup,
 };
 pub use settlement::{DraftGroup, GroupMember, ReconcileGroup};
 pub use store::{

@@ -29,6 +29,7 @@ use crate::routing::{import_routed, RoutedFile, SectionResult, SectionStatus};
 use crate::scan_detail::{account_owed, coverage_gap_json, issue_json, money};
 use crate::service::{Books, STATEMENT_KINDS};
 use crate::transactions::{self, TransactionFilter};
+use crate::worklist;
 
 pub struct App {
     pub data_dir: PathBuf,
@@ -148,6 +149,8 @@ impl App {
             (false, ["e", slug]) => Ok(Response::redirect(&format!("/e/{}/accounts", esc(slug)))),
             (false, ["e", slug, "accounts"]) => self.accounts_page(slug, None, &request.query),
             (false, ["e", slug, "transactions"]) => self.transactions_page(slug, &request.query),
+            (false, ["e", slug, "worklist"]) => self.worklist_page(slug, &request.query),
+            (false, ["e", slug, "worklist.json"]) => self.worklist_json(slug, &request.query),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
             (true, ["e", slug, "hint-mappings"]) => self.map_hint(slug, request),
@@ -218,6 +221,15 @@ impl App {
                 },
                 esc(slug),
                 if tab == "transactions" {
+                    " class=\"on\""
+                } else {
+                    ""
+                }
+            ));
+            out.push_str(&format!(
+                "<a href=\"/e/{}/worklist\"{}>Worklist</a>",
+                esc(slug),
+                if tab == "worklist" {
                     " class=\"on\""
                 } else {
                     ""
@@ -415,16 +427,7 @@ business. Each entity gets its own database. You can add more entities later.</p
         let (entity, kernel) = self.entity_kernel(slug)?;
         let filter = TransactionFilter::from_query(&parse_urlencoded(query));
         let (listed, accounts) = transactions::load(&kernel, &filter)?;
-        let hint_feed = self
-            .books()
-            .config()
-            .ok()
-            .flatten()
-            .and_then(|config| config.hint_feed_id);
-        let counts = accounting_kernel::v2::worklist_counts(
-            &kernel,
-            &hint_feed.into_iter().collect::<Vec<_>>(),
-        )?;
+        let counts = accounting_kernel::v2::worklist_counts(&kernel, &self.hint_feed_ids())?;
         drop(kernel);
         Ok(Response::html(
             200,
@@ -441,6 +444,49 @@ business. Each entity gets its own database. You can add more entities later.</p
                 ),
             ),
         ))
+    }
+
+    fn worklist_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let (entity, report) = self.worklist_report(slug, query)?;
+        Ok(Response::html(
+            200,
+            page(
+                "Worklist",
+                &self.nav(Some(slug), "worklist"),
+                &worklist::render(&entity.slug, &entity.name, &report),
+            ),
+        ))
+    }
+
+    fn worklist_json(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let (_, report) = self.worklist_report(slug, query)?;
+        let body = serde_json::to_string(&worklist::to_json(&report))
+            .unwrap_or_else(|_| "{\"code\":\"worklist\"}".to_string());
+        Ok(Response::json(200, body))
+    }
+
+    fn worklist_report(
+        &self,
+        slug: &str,
+        query: &str,
+    ) -> Result<(RegisteredEntity, worklist::WorklistReport), AppError> {
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        let month = parse_urlencoded(query)
+            .into_iter()
+            .find(|(key, _)| key == "month")
+            .map(|(_, value)| value);
+        let report = worklist::load(&kernel, &self.hint_feed_ids(), month.as_deref())?;
+        Ok((entity, report))
+    }
+
+    fn hint_feed_ids(&self) -> Vec<String> {
+        self.books()
+            .config()
+            .ok()
+            .flatten()
+            .and_then(|config| config.hint_feed_id)
+            .into_iter()
+            .collect()
     }
 
     fn create_account(&self, slug: &str, request: &Request) -> Result<Response, AppError> {

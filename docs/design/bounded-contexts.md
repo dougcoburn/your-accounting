@@ -148,9 +148,10 @@ See §6. The kernel owns the runner and the finding shape. Contexts contribute c
 
 ### 3.9 Read models and reporting (downstream, conformist)
 
-- **Purpose:** the register and worklist (U34), the trial balance, per-currency month-end, and FX group listings.
-- **Owns terms:** Worklist, Review state (derived per line), plus (from ADR 0009) the report-only meaning of Net exchanged.
-- **Load:** schema views `register_events`, `observation_review_state`, `trial_balance`, `account_balances`, `settlement_group_current`, and later `fx_clearing_groups`.
+- **Purpose:** the register and worklist (U34), the trial balance, per-currency month-end, and FX group listings. Page: [`docs/contexts/read-models/INTERFACE.md`](../contexts/read-models/INTERFACE.md).
+- **Owns terms:** Worklist, Review state (derived per line), Interpreted sub-state (Draft, Needs answer, Blocked, Ready), plus (from ADR 0009) the report-only meaning of Net exchanged.
+- **Built:** the worklist strip (observation counts, Interpreted sub-states, settlement-group counts, as-of stamp) and `GET /e/{slug}/worklist.json`. `register_events` and `posting_origin` already exist. The register screen is the later review page (U37).
+- **Load:** schema views `register_events`, `observation_review_state`, `posting_origin`, `trial_balance`, `account_balances`, `settlement_group_current`, and later `fx_clearing_groups`.
 
 ### 3.10 UI (U37)
 
