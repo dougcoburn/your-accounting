@@ -22,6 +22,9 @@
 //! - [`correct`]: Correct and Void (U35). Correct is reversal plus replacement.
 //!   Void writes a tombstone. Restore is disabled until U42.
 //!
+//! - [review_gate]: ya review-gate, the counts-only acceptance gate
+//!   against a ya-review-key/1 answer key (slice 9).
+//!
 //! Nothing here logs statement or paystub text, descriptions, or amounts.
 
 pub mod accounts;
@@ -41,6 +44,7 @@ pub mod paystubs;
 pub mod registry;
 pub mod relocate;
 pub mod review;
+pub mod review_gate; // slice 9: ya review-gate
 pub mod review_page;
 pub mod routing;
 pub mod rules; // slice 8: minimal saved rules

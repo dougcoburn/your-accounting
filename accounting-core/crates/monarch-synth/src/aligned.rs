@@ -650,7 +650,8 @@ fn txn_id(n: u32) -> String {
     let mut out = String::new();
     for (index, ch) in body.chars().enumerate() {
         out.push(ch);
-        out.push((b'a' + u8::try_from(index).unwrap_or(0)) as char);
+        // Hex letters only, so the id stays a statement transaction id.
+        out.push((b'a' + u8::try_from(index % 6).unwrap_or(0)) as char);
     }
     out.push_str("e1f2a3b4c5d6e7f8");
     assert_eq!(out.len(), 32);
@@ -769,7 +770,7 @@ October counts: monarch rows 12, statement lines 10, grouped 9, ungrouped 1, exp
 \n\
 paystubs/mapped.txt is recipe-ready and has three deposit legs.\n\
 paystubs/unmapped.txt has one unmapped deduction label, so it is not recipe-ready.\n\
-g04 is an ambiguous tie the key does not accept. The gate that would fail it is a later slice.\n"
+g04 is an ambiguous tie the key does not accept, so ya review-gate fails G0 for it.\n"
     )
 }
 
