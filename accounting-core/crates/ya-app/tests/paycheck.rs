@@ -532,7 +532,7 @@ fn overrides_and_saved_defaults_complete_401k_and_hsa_before_commit() {
         recipe_instance_ids(&k, "paycheck").expect("instances"),
         vec![key[2..].to_string()]
     );
-    let after = ya_app::review::load(&k, &[], &ya_app::paycheck::Paychecks::default(), None)
+    let after = ya_app::review::load(&k, &[], &ya_app::paycheck::ReviewInputs::default(), None)
         .expect("board");
     assert!(
         !after

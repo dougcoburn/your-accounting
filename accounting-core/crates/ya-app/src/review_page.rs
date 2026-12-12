@@ -9,8 +9,9 @@ use crate::html::{esc, hidden, option};
 use crate::paycheck::{valid_slot, Choices, SlotChoice};
 use crate::review::{
     category_type, next_step, run_plan, GroupKind, NextStep, Preview, ReviewBoard, ReviewGroup,
-    ReviewMember,
+    ReviewMember, RuleRow,
 };
+use crate::rules::Scope;
 use crate::scan_detail::money;
 use crate::worklist::is_month;
 
@@ -159,6 +160,79 @@ fn slots_form(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleForm {
+    pub key: String,
+    pub month: Option<String>,
+}
+
+/// Make a rule: the committed group's key and the month to return to.
+pub fn parse_rule_form(form: &Form) -> Result<RuleForm, &'static str> {
+    Ok(RuleForm {
+        key: clean_token(field(form, "key")).ok_or("bad_form")?,
+        month: clean_month(field(form, "month")),
+    })
+}
+
+/// The Rules list (UX Q3, minimal): scope, condition, effect, source group,
+/// hit count, last used, and what each rule proposes now. Edit, disable and
+/// delete are later work (plan section 11).
+pub fn render_rules(
+    slug: &str,
+    division: &str,
+    rows: &[RuleRow],
+    month: Option<&str>,
+    notice: Option<&str>,
+) -> String {
+    let mut body = format!("<h1>{} \u{b7} Saved rules</h1>", esc(division));
+    body.push_str(&notice_html(notice));
+    body.push_str(
+        "<p class=\"muted\">A saved rule only pre-fills a suggestion of the same recipe type in the same scope. It never commits. Make one from a committed group's page.</p>",
+    );
+    if rows.is_empty() {
+        body.push_str("<p class=\"muted\">No saved rules yet.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Rule</th><th>Recipe type</th><th>Scope</th><th>Condition</th><th>Effect</th><th>Made from</th><th class=\"num\">Hits</th><th>Last used</th><th class=\"num\">Proposing now</th></tr></thead><tbody>");
+        for row in rows {
+            let rule = &row.rule;
+            let condition = match rule.scope {
+                Scope::Account { .. } => format!("account {}", row.accounts.join("")),
+                Scope::AccountPair { .. } => format!("from {}", row.accounts.join(" to ")),
+            };
+            let proposing = if row.conflicting > 0 {
+                format!("{} ({} in conflict)", row.proposing, row.conflicting)
+            } else {
+                row.proposing.to_string()
+            };
+            body.push_str(&format!(
+                "<tr id=\"rule-{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"{}\">{}</a></td><td class=\"num\">{}</td><td>{}</td><td class=\"num\">{}</td></tr>",
+                esc(&rule.id),
+                esc(&rule.id),
+                esc(&rule.recipe_id),
+                esc(rule.scope.kind()),
+                esc(&condition),
+                esc(&row
+                    .category_name
+                    .as_ref()
+                    .map(|name| format!("category {name}"))
+                    .unwrap_or_else(|| "propose the recipe type".to_string())),
+                group_href(slug, &format!("r.{}", rule.source_group_id), month),
+                esc(&rule.source_group_id),
+                rule.hits,
+                esc(rule.last_used_at.as_deref().unwrap_or("\u{2014}")),
+                esc(&proposing)
+            ));
+        }
+        body.push_str("</tbody></table>");
+    }
+    body.push_str(&format!(
+        "<p><a href=\"/e/{}/review{}\">Back to the review page</a></p>",
+        esc(slug),
+        back_query(month, &[])
+    ));
+    body
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoidForm {
     pub key: Option<String>,
     pub observation_id: String,
@@ -281,6 +355,13 @@ pub fn notice_text(code: &str) -> &'static str {
             "The paystub's Current Period figures do not add up."
         }
         "too_many_deposits" => "This paystub has more deposit legs than a paycheck can match.",
+        "rule_saved" => "Rule saved. It pre-fills matching suggestions; it never commits.",
+        "rule_exists" => "That rule is already saved.",
+        "rule_category" => "This group has no category to remember.",
+        "rule_scope" => "This group has no account or account-pair scope for a rule yet.",
+        "rule_recipe" => "This recipe type takes no saved rule (paychecks use recipe defaults).",
+        "rule_not_committed" => "A rule comes from a committed group.",
+        "rule_conflict" => "Saved rules disagree on this group, so nothing is pre-filled. Pick the category yourself.",
         "defaults_saved" => "Paycheck defaults saved. Later paychecks use them.",
         "bad_override" => "Pick an account or category from the list.",
         "account_unresolved" => "A paycheck line has no account yet. Pick one under Paycheck accounts.",
@@ -346,6 +427,7 @@ fn notice_html(code: Option<&str>) -> String {
                     | "run_done"
                     | "paycheck_ready"
                     | "defaults_saved"
+                    | "rule_saved"
             );
             format!(
                 "<div class=\"notice{}\">{}</div>",
@@ -426,6 +508,11 @@ pub fn render_board(
         "<p class=\"muted\">Suggestions are not commits. Nothing is written until you click Commit. \
 Hint-feed rows are not listed.</p>",
     );
+    body.push_str(&format!(
+        "<p><a href=\"/e/{}/rules{}\">Saved rules</a></p>",
+        esc(slug),
+        back_query(month, &[])
+    ));
     body.push_str(&format!(
         "<form method=\"get\" action=\"/e/{}/review\" class=\"filters\">\
 <label><span>Month</span><input type=\"month\" name=\"month\" value=\"{}\"></label><button>Show</button></form>",
@@ -564,6 +651,38 @@ pub fn render_group(
         .as_str()),
         esc(&why_text(group))
     ));
+    if !group.rule_ids.is_empty() {
+        let links: Vec<String> = group
+            .rule_ids
+            .iter()
+            .map(|id| {
+                format!(
+                    "<a href=\"/e/{}/rules#rule-{}\">{}</a>",
+                    esc(slug),
+                    esc(id),
+                    esc(id)
+                )
+            })
+            .collect();
+        body.push_str(&format!(
+            "<p>{}: {}</p>",
+            if group.flags.contains(&"rule_conflict") {
+                "Saved rules in conflict"
+            } else {
+                "Proposed by saved rule"
+            },
+            links.join(", ")
+        ));
+    }
+    if group.kind == GroupKind::Reconciled && group.recipe_id != "paycheck" {
+        body.push_str(&format!(
+            "<form method=\"post\" action=\"/e/{}/review/rules\">{}{}<button class=\"alt\">Make a rule</button> <span class=\"muted\">Next time, propose this recipe type in the same account scope{}.</span></form>",
+            esc(slug),
+            hidden("key", &group.key),
+            hidden("month", month.unwrap_or("")),
+            if category_type(&group.recipe_id).is_some() { " with this category" } else { "" }
+        ));
+    }
     body.push_str("<section><h2>Slots</h2><table><thead><tr><th>Slot</th><th>Occurred</th><th>Account</th><th>Direction</th><th class=\"num\">Amount</th><th>Void</th></tr></thead><tbody>");
     let slot = if group.kind == GroupKind::Suggested {
         "Suggested"
