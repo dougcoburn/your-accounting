@@ -287,6 +287,7 @@ fn an_october_rule_proposes_november_at_t1() {
     let card_group = reconciled_key(&app, &slug, "card_purchase", 0);
     let detail = get(&app, &format!("/e/{slug}/review/group?key={card_group}"));
     assert!(detail.contains("Make a rule"));
+    assert!(detail.contains("name=\"scope\" value=\"account_merchant\" checked"));
     assert!(detail.contains("with this category"));
     let made = post(
         &app,
@@ -315,8 +316,9 @@ fn an_october_rule_proposes_november_at_t1() {
     let rules = get(&app, &format!("/e/{slug}/rules?done=rule_saved"));
     assert_safe(&rules);
     assert!(rules.contains("Rule saved."));
-    assert!(rules.contains("<td>card_purchase</td><td>account</td><td>account Pebble Card</td><td>category Groceries &lt;b&gt;</td>"));
-    assert!(rules.contains("<td>transfer</td><td>account_pair</td><td>from Pebble &lt;Checking&gt; to Pebble Savings</td><td>propose the recipe type</td>"));
+    assert!(rules.contains("<td>card_purchase</td><td>account_merchant</td><td>Account Pebble Card \u{b7} merchant hash "));
+    assert!(rules.contains("<td>category Groceries &lt;b&gt;</td>"));
+    assert!(rules.contains("<td>transfer</td><td>account_pair</td><td>From Pebble &lt;Checking&gt; to Pebble Savings</td><td>propose the recipe type</td>"));
     assert_eq!(
         rules
             .matches("<td class=\"num\">0</td><td>\u{2014}</td>")
@@ -506,4 +508,451 @@ fn rule_routes_keep_the_guards_and_refuse_what_is_not_committed() {
     let page = get(&app, &format!("/e/{slug}/rules?done=%3Cscript%3E"));
     assert_safe(&page);
     assert!(page.contains("No saved rules yet."));
+}
+
+/// The committed group of this recipe type whose page shows this amount.
+fn reconciled_with(app: &App, slug: &str, recipe: &str, amount: &str) -> String {
+    let board = get(app, &format!("/e/{slug}/review"));
+    let mut keys: Vec<String> = board
+        .split("key=r.")
+        .skip(1)
+        .map(|rest| format!("r.{}", &rest[..26]))
+        .collect();
+    keys.dedup();
+    keys.into_iter()
+        .find(|key| {
+            let page = get(app, &format!("/e/{slug}/review/group?key={key}"));
+            page.contains(&format!("<h1>{recipe} \u{b7} Acme Corp</h1>")) && page.contains(amount)
+        })
+        .expect("reconciled group")
+}
+
+fn make_rule(app: &App, slug: &str, key: &str, scope: Option<&str>) -> Response {
+    let mut form = vec![("key", key)];
+    if let Some(scope) = scope {
+        form.push(("scope", scope));
+    }
+    post(app, &format!("/e/{slug}/review/rules"), &form)
+}
+
+/// Import one card purchase with its own description; returns its group key.
+fn card_purchase(
+    dir: &Path,
+    slug: &str,
+    card: &str,
+    external: &str,
+    amount: i64,
+    date: &str,
+    description: &str,
+) -> String {
+    let mut observation = row(card, external, "outflow", amount, date);
+    observation.description = description.to_string();
+    let ids = import(dir, slug, external, vec![observation]);
+    format!("s.card_purchase.{}", ids[0])
+}
+
+/// Registry bytes, lowercased: nothing from a description may be in there.
+fn registry_text(dir: &Path) -> String {
+    let bytes = fs::read(dir.join("registry.sqlite")).expect("registry file");
+    String::from_utf8_lossy(&bytes).to_lowercase()
+}
+
+fn assert_no_raw(dir: &Path, pages: &[&str]) {
+    let registry = registry_text(dir);
+    for secret in ["grocer", "fuel", "cafe", "alert(1)", "acme market"] {
+        assert!(!registry.contains(secret), "{secret} in registry.sqlite");
+        for page in pages {
+            assert!(!page.to_lowercase().contains(secret), "{secret} on a page");
+        }
+    }
+}
+
+#[test]
+fn two_merchants_on_one_card_get_their_own_category_at_t1() {
+    let tmp = Tmp::new("merchants");
+    let dir = tmp.0.as_path();
+    let b = setup(dir);
+    let slug = b.slug.clone();
+    let app = App::new(dir, PORT);
+    let grocer = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-g",
+        2_200,
+        "2025-10-14",
+        "Acme Grocer #12 <script>alert(1)",
+    );
+    let fuel = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-f",
+        4_100,
+        "2025-10-15",
+        "ACME FUEL 77",
+    );
+    let groceries = add_category(&app, dir, &slug, &grocer, "Food");
+    commit(&app, dir, &slug, &grocer, &groceries);
+    let fuel_cat = add_category(&app, dir, &slug, &fuel, "Auto <i>");
+    commit(&app, dir, &slug, &fuel, &fuel_cat);
+
+    // The committed group offers both scopes, narrowest checked first.
+    let g = reconciled_with(&app, &slug, "card_purchase", "22.00 USD");
+    let detail = get(&app, &format!("/e/{slug}/review/group?key={g}"));
+    assert_safe(&detail);
+    assert!(detail.contains("name=\"scope\" value=\"account_merchant\" checked"));
+    assert!(detail.contains("This account + same merchant/description"));
+    assert!(detail.contains("name=\"scope\" value=\"account\""));
+    assert!(detail.contains("Whole account"));
+    assert!(
+        !detail.to_lowercase().contains("grocer"),
+        "no description on the page"
+    );
+    assert!(location(&make_rule(&app, &slug, &g, None)).contains("done=rule_saved"));
+    let f = reconciled_with(&app, &slug, "card_purchase", "41.00 USD");
+    assert!(
+        location(&make_rule(&app, &slug, &f, Some("account_merchant"))).contains("done=rule_saved")
+    );
+    assert_eq!(rule_count(dir, &b.entity_id), 2, "two merchants, two ids");
+
+    // November: case and spacing differ, the merchant is the same.
+    let n_grocer = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "nov-g",
+        1_900,
+        "2025-11-03",
+        "acme   GROCER #12 <script>alert(1)",
+    );
+    let n_fuel = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "nov-f",
+        3_300,
+        "2025-11-04",
+        " Acme Fuel 77 ",
+    );
+    let n_cafe = card_purchase(dir, &slug, &b.card, "nov-c", 800, "2025-11-05", "Acme Cafe");
+    let g_page = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={n_grocer}&month=2025-11"),
+    );
+    assert!(
+        g_page.contains("Tier T1")
+            && g_page.contains("Why: direction, account_kind, saved_rule, category")
+    );
+    assert!(g_page.contains("Food</td>") && !g_page.contains("rule_conflict"));
+    let f_page = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={n_fuel}&month=2025-11"),
+    );
+    assert!(f_page.contains("Tier T1") && f_page.contains("Auto &lt;i&gt;</td>"));
+    assert!(!f_page.contains("Food</td>"));
+    let c_page = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={n_cafe}&month=2025-11"),
+    );
+    assert!(c_page.contains("Tier T3") && c_page.contains("Pick a category first."));
+
+    let board = get(&app, &format!("/e/{slug}/review?month=2025-11"));
+    let rules = get(&app, &format!("/e/{slug}/rules"));
+    assert!(rules.contains("Account Pebble Card \u{b7} merchant hash "));
+    assert_eq!(rules.matches("<td>account_merchant</td>").count(), 2);
+    assert_safe(&rules);
+    let stored = Books::new(dir.to_path_buf())
+        .registry()
+        .expect("registry")
+        .saved_rules(&b.entity_id)
+        .expect("rules");
+    for rule in &stored {
+        let hash = rule.scope.merchant_hash().expect("merchant scope");
+        assert_eq!(hash.len(), 64);
+        assert!(rules.contains(&hash[..8]), "short hash on the list");
+        assert!(!rules.contains(hash), "only the short prefix is shown");
+    }
+    assert_no_raw(dir, &[&board, &rules, &g_page, &f_page, &c_page, &detail]);
+}
+
+#[test]
+fn a_narrower_merchant_rule_overrides_a_broader_account_rule() {
+    let tmp = Tmp::new("override");
+    let dir = tmp.0.as_path();
+    let b = setup(dir);
+    let slug = b.slug.clone();
+    let app = App::new(dir, PORT);
+    let first = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-a",
+        2_200,
+        "2025-10-14",
+        "Acme Grocer",
+    );
+    let second = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-b",
+        4_100,
+        "2025-10-15",
+        "Acme Fuel",
+    );
+    let dining = add_category(&app, dir, &slug, &first, "Dining");
+    commit(&app, dir, &slug, &first, &dining);
+    let fuel_cat = add_category(&app, dir, &slug, &second, "Auto");
+    commit(&app, dir, &slug, &second, &fuel_cat);
+    let a = reconciled_with(&app, &slug, "card_purchase", "22.00 USD");
+    assert!(location(&make_rule(&app, &slug, &a, Some("account"))).contains("done=rule_saved"));
+    let f = reconciled_with(&app, &slug, "card_purchase", "41.00 USD");
+    assert!(location(&make_rule(&app, &slug, &f, None)).contains("done=rule_saved"));
+
+    let n_fuel = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "nov-f",
+        3_300,
+        "2025-11-04",
+        "ACME FUEL",
+    );
+    let n_other = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "nov-x",
+        800,
+        "2025-11-05",
+        "Acme Bakery",
+    );
+    let fuel_page = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={n_fuel}&month=2025-11"),
+    );
+    assert!(fuel_page.contains("Tier T1") && fuel_page.contains("Auto</td>"));
+    assert!(
+        !fuel_page.contains("rule_conflict"),
+        "narrower wins, no conflict"
+    );
+    assert!(!fuel_page.contains("Dining</td>"));
+    assert!(fuel_page.contains("Proposed by saved rule"));
+    let other_page = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={n_other}&month=2025-11"),
+    );
+    assert!(
+        other_page.contains("Tier T1") && other_page.contains("Dining</td>"),
+        "falls back to the whole-account rule"
+    );
+    let rules = get(&app, &format!("/e/{slug}/rules"));
+    assert!(rules.contains("<td>account</td><td>Account Pebble Card</td>"));
+    assert!(rules.contains("<td>account_merchant</td>"));
+    assert_no_raw(dir, &[&rules, &fuel_page, &other_page]);
+}
+
+#[test]
+fn same_specificity_rules_that_disagree_conflict_and_stay_t3() {
+    let tmp = Tmp::new("sameconflict");
+    let dir = tmp.0.as_path();
+    let b = setup(dir);
+    let slug = b.slug.clone();
+    let app = App::new(dir, PORT);
+    let first = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-a",
+        2_200,
+        "2025-10-14",
+        "Acme Grocer",
+    );
+    let second = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-b",
+        900,
+        "2025-10-20",
+        "ACME  GROCER",
+    );
+    let groceries = add_category(&app, dir, &slug, &first, "Food");
+    commit(&app, dir, &slug, &first, &groceries);
+    let dining = add_category(&app, dir, &slug, &second, "Dining");
+    commit(&app, dir, &slug, &second, &dining);
+    for amount in ["22.00 USD", "9.00 USD"] {
+        let key = reconciled_with(&app, &slug, "card_purchase", amount);
+        assert!(location(&make_rule(&app, &slug, &key, None)).contains("done=rule_saved"));
+    }
+    let nov = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "nov-a",
+        1_800,
+        "2025-11-14",
+        "acme grocer",
+    );
+    let detail = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={nov}&month=2025-11"),
+    );
+    assert!(detail.contains("rule_conflict") && detail.contains("Tier T3"));
+    assert!(detail.contains("Pick a category first.") && !detail.contains("/review/commit"));
+    // A different merchant is not caught by the conflict.
+    let other = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "nov-b",
+        700,
+        "2025-11-15",
+        "Acme Bakery",
+    );
+    let other_page = get(
+        &app,
+        &format!("/e/{slug}/review/group?key={other}&month=2025-11"),
+    );
+    assert!(!other_page.contains("rule_conflict") && other_page.contains("Tier T3"));
+    let rules = get(&app, &format!("/e/{slug}/rules"));
+    assert_eq!(rules.matches("0 (1 in conflict)").count(), 2);
+}
+
+#[test]
+fn an_existing_registry_with_the_old_saved_rules_table_upgrades() {
+    let tmp = Tmp::new("upgrade");
+    let dir = tmp.0.as_path();
+    let old_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    {
+        let conn = rusqlite::Connection::open(dir.join("registry.sqlite")).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE saved_rules (
+                id                 TEXT PRIMARY KEY CHECK (length(id) = 26),
+                entity_id          TEXT NOT NULL CHECK (length(entity_id) > 0),
+                recipe_id          TEXT NOT NULL CHECK (length(recipe_id) > 0),
+                scope_kind         TEXT NOT NULL CHECK (scope_kind IN ('account', 'account_pair')),
+                account_id         TEXT NOT NULL CHECK (length(account_id) > 0),
+                counter_account_id TEXT,
+                category_id        TEXT,
+                source_group_id    TEXT NOT NULL CHECK (length(source_group_id) > 0),
+                created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                hits               INTEGER NOT NULL DEFAULT 0 CHECK (hits >= 0),
+                last_used_at       TEXT,
+                CHECK ((scope_kind = 'account') = (counter_account_id IS NULL))
+            );
+            INSERT INTO saved_rules (id, entity_id, recipe_id, scope_kind, account_id, category_id, source_group_id, hits)
+            VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', 'E1', 'card_purchase', 'account', 'ACCT', 'CAT', 'GRP', 3);",
+        )
+        .expect("old schema");
+    }
+    let registry = ya_app::registry::Registry::open(dir).expect("upgrade");
+    // Opening again is a no-op.
+    drop(ya_app::registry::Registry::open(dir).expect("reopen"));
+    let rules = registry.saved_rules("E1").expect("rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, old_id);
+    assert_eq!(rules[0].hits, 3, "counts survive");
+    assert_eq!(
+        rules[0].scope,
+        ya_app::rules::Scope::Account {
+            account_id: "ACCT".into()
+        },
+        "an old rule stays an account rule"
+    );
+    let merchant = ya_app::rules::merchant_hash("Acme Grocer").expect("hash");
+    let new_rule = ya_app::rules::SavedRule {
+        id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+        recipe_id: "card_purchase".into(),
+        scope: ya_app::rules::Scope::AccountMerchant {
+            account_id: "ACCT".into(),
+            merchant_hash: merchant.clone(),
+        },
+        category_id: Some("CAT2".into()),
+        source_group_id: "GRP2".into(),
+        created_at: String::new(),
+        hits: 0,
+        last_used_at: None,
+    };
+    assert!(registry.insert_saved_rule("E1", &new_rule).expect("insert"));
+    let again = registry.saved_rules("E1").expect("rules");
+    assert_eq!(again.len(), 2);
+    assert!(again
+        .iter()
+        .any(|r| r.scope.merchant_hash() == Some(merchant.as_str())));
+    assert!(
+        !registry_text(dir).contains("grocer"),
+        "only the hash is stored"
+    );
+    // The new column refuses a merchant hash on a pair rule or a short hash.
+    let conn = rusqlite::Connection::open(dir.join("registry.sqlite")).expect("open");
+    let bad = conn.execute(
+        "INSERT INTO saved_rules (id, entity_id, recipe_id, scope_kind, account_id, counter_account_id, source_group_id, merchant_hash)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAX', 'E1', 'transfer', 'account_pair', 'A', 'B', 'G', 'short')",
+        [],
+    );
+    assert!(bad.is_err());
+}
+
+#[test]
+fn the_scope_choice_is_validated_and_the_rules_routes_keep_the_guards() {
+    let tmp = Tmp::new("scopeguard");
+    let dir = tmp.0.as_path();
+    let b = setup(dir);
+    let slug = b.slug.clone();
+    let app = App::new(dir, PORT);
+    let key = card_purchase(
+        dir,
+        &slug,
+        &b.card,
+        "oct-a",
+        2_200,
+        "2025-10-14",
+        "Acme <b>Grocer</b>",
+    );
+    let category = add_category(&app, dir, &slug, &key, "Food");
+    commit(&app, dir, &slug, &key, &category);
+    let group = reconciled_with(&app, &slug, "card_purchase", "22.00 USD");
+    for scope in ["account_pair", "nonsense", "<x>"] {
+        let refused = make_rule(&app, &slug, &group, Some(scope));
+        let to = location(&refused);
+        assert!(
+            to.contains("done=rule_scope")
+                || to.ends_with("done=bad_form")
+                || to.contains("done=rule_scope"),
+            "{scope}: {to}"
+        );
+    }
+    assert_eq!(rule_count(dir, &b.entity_id), 0);
+    let form = body(&[("key", &group), ("scope", "account")]);
+    let evil = app.handle(&request(
+        "POST",
+        &format!("/e/{slug}/review/rules"),
+        &form,
+        Some("http://evil.example"),
+    ));
+    assert_eq!(evil.status, 403);
+    let mut foreign = request("POST", &format!("/e/{slug}/review/rules"), &form, None);
+    foreign.headers[0].1 = "evil.example:80".to_string();
+    assert_eq!(app.handle(&foreign).status, 403);
+    assert_eq!(rule_count(dir, &b.entity_id), 0);
+    assert!(location(&make_rule(&app, &slug, &group, Some("account"))).contains("done=rule_saved"));
+    let stored = Books::new(dir.to_path_buf())
+        .registry()
+        .expect("registry")
+        .saved_rules(&b.entity_id)
+        .expect("rules");
+    assert_eq!(
+        stored[0].scope.kind(),
+        "account",
+        "the whole-account choice is honored"
+    );
+    let page = get(&app, &format!("/e/{slug}/review/group?key={group}"));
+    assert_safe(&page);
+    assert!(
+        !page.contains("<b>Grocer"),
+        "descriptions are not on the page"
+    );
+    assert_no_raw(dir, &[&page, &get(&app, &format!("/e/{slug}/rules"))]);
 }

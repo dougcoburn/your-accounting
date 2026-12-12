@@ -52,7 +52,7 @@ From the repository root:
 
 Then open <http://127.0.0.1:5170/>. You do not need any other command.
 
-`./scripts/local.sh` installs `bankstmt` from `./tools/bankstmt` with `uv tool install --reinstall` (safe to repeat), builds the `ya` binary, and creates `local-data/inbox/`, `local-data/extracted/`, `local-data/db/`, `local-data/evidence/`, and an empty entity registry, `local-data/registry.sqlite`. The registry also keeps per-entity app preferences: paycheck recipe defaults and saved rules (ids and hit counts only, no transaction text). Back it up together with `local-data/db/`.
+`./scripts/local.sh` installs `bankstmt` from `./tools/bankstmt` with `uv tool install --reinstall` (safe to repeat), builds the `ya` binary, and creates `local-data/inbox/`, `local-data/extracted/`, `local-data/db/`, `local-data/evidence/`, and an empty entity registry, `local-data/registry.sqlite`. The registry also keeps per-entity app preferences: paycheck recipe defaults and saved rules (ids, hit counts and a one-way merchant hash, no transaction text). Back it up together with `local-data/db/`.
 
 `ya serve` listens on 127.0.0.1 only (`--port N` picks another port; the default is 5170). It answers only requests addressed to `127.0.0.1:<port>` or `localhost:<port>`, refuses cross-site form posts, makes no outbound connections, uses no JavaScript or CDN, and does not log requests, statement text, descriptions, or amounts. Stop it with Ctrl-C.
 

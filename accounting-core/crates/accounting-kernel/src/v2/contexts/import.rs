@@ -957,6 +957,36 @@ pub fn match_observations(
     Ok(out)
 }
 
+/// Descriptions of live observations by id, for the one caller that turns them
+/// into a one-way merchant hash (ya_app::rules::merchant_hash) and drops them.
+/// The text is never logged, stored or shown: hash it at once. Unknown ids are
+/// skipped; non-ULID ids are ignored.
+pub fn observation_descriptions(
+    kernel: &Kernel,
+    observation_ids: &[String],
+) -> Result<Vec<(String, String)>, Error> {
+    let ids: Vec<&str> = observation_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_ulid(id))
+        .collect();
+    let mut out = Vec::new();
+    for chunk in ids.chunks(400) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("SELECT id, description FROM observation_current WHERE id IN ({marks})");
+        let mut stmt = kernel.connection().prepare(&sql).map_err(read_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter().copied()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(read_err)?;
+        for row in rows {
+            out.push(row.map_err(read_err)?);
+        }
+    }
+    Ok(out)
+}
+
 fn read_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<MatchObservation> {
     Ok(MatchObservation {
         id: row.get(0)?,

@@ -11,7 +11,7 @@ use crate::review::{
     category_type, next_step, run_plan, GroupKind, NextStep, Preview, ReviewBoard, ReviewGroup,
     ReviewMember, RuleRow,
 };
-use crate::rules::Scope;
+use crate::rules::{Scope, SHORT_HASH};
 use crate::scan_detail::money;
 use crate::worklist::is_month;
 
@@ -163,6 +163,8 @@ fn slots_form(
 pub struct RuleForm {
     pub key: String,
     pub month: Option<String>,
+    /// The chosen scope code; None means the narrowest.
+    pub scope: Option<String>,
 }
 
 /// Make a rule: the committed group's key and the month to return to.
@@ -170,6 +172,10 @@ pub fn parse_rule_form(form: &Form) -> Result<RuleForm, &'static str> {
     Ok(RuleForm {
         key: clean_token(field(form, "key")).ok_or("bad_form")?,
         month: clean_month(field(form, "month")),
+        scope: match field(form, "scope").trim() {
+            "" => None,
+            raw => Some(clean_token(raw).ok_or("rule_scope")?),
+        },
     })
 }
 
@@ -194,9 +200,14 @@ pub fn render_rules(
         body.push_str("<table><thead><tr><th>Rule</th><th>Recipe type</th><th>Scope</th><th>Condition</th><th>Effect</th><th>Made from</th><th class=\"num\">Hits</th><th>Last used</th><th class=\"num\">Proposing now</th></tr></thead><tbody>");
         for row in rows {
             let rule = &row.rule;
-            let condition = match rule.scope {
-                Scope::Account { .. } => format!("account {}", row.accounts.join("")),
-                Scope::AccountPair { .. } => format!("from {}", row.accounts.join(" to ")),
+            let condition = match &rule.scope {
+                Scope::Account { .. } => format!("Account {}", row.accounts.join("")),
+                Scope::AccountMerchant { merchant_hash, .. } => format!(
+                    "Account {} \u{b7} merchant hash {}",
+                    row.accounts.join(""),
+                    &merchant_hash[..merchant_hash.len().min(SHORT_HASH)]
+                ),
+                Scope::AccountPair { .. } => format!("From {}", row.accounts.join(" to ")),
             };
             let proposing = if row.conflicting > 0 {
                 format!("{} ({} in conflict)", row.proposing, row.conflicting)
@@ -358,7 +369,7 @@ pub fn notice_text(code: &str) -> &'static str {
         "rule_saved" => "Rule saved. It pre-fills matching suggestions; it never commits.",
         "rule_exists" => "That rule is already saved.",
         "rule_category" => "This group has no category to remember.",
-        "rule_scope" => "This group has no account or account-pair scope for a rule yet.",
+        "rule_scope" => "That scope does not fit this group. Pick one from the list.",
         "rule_recipe" => "This recipe type takes no saved rule (paychecks use recipe defaults).",
         "rule_not_committed" => "A rule comes from a committed group.",
         "rule_conflict" => "Saved rules disagree on this group, so nothing is pre-filled. Pick the category yourself.",
@@ -630,6 +641,7 @@ pub fn render_group(
     categories: &[(String, String)],
     category: Option<&str>,
     slots: &[SlotChoice],
+    rule_scopes: &[(&str, &str)],
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -675,13 +687,31 @@ pub fn render_group(
         ));
     }
     if group.kind == GroupKind::Reconciled && group.recipe_id != "paycheck" {
-        body.push_str(&format!(
-            "<form method=\"post\" action=\"/e/{}/review/rules\">{}{}<button class=\"alt\">Make a rule</button> <span class=\"muted\">Next time, propose this recipe type in the same account scope{}.</span></form>",
-            esc(slug),
-            hidden("key", &group.key),
-            hidden("month", month.unwrap_or("")),
-            if category_type(&group.recipe_id).is_some() { " with this category" } else { "" }
-        ));
+        if rule_scopes.is_empty() {
+            body.push_str("<p class=\"muted\">No saved-rule scope fits this group yet.</p>");
+        } else {
+            let mut choices = String::new();
+            if rule_scopes.len() > 1 {
+                choices.push_str("<fieldset><legend>Rule scope</legend>");
+                for (index, (code, label)) in rule_scopes.iter().enumerate() {
+                    choices.push_str(&format!(
+                        "<label><input type=\"radio\" name=\"scope\" value=\"{}\"{}> {}</label> ",
+                        esc(code),
+                        if index == 0 { " checked" } else { "" },
+                        esc(label)
+                    ));
+                }
+                choices.push_str("</fieldset>");
+            }
+            body.push_str(&format!(
+                "<form method=\"post\" action=\"/e/{}/review/rules\">{}{}{}<button class=\"alt\">Make a rule</button> <span class=\"muted\">Next time, propose this recipe type in the chosen scope{}. A merchant is remembered as a hash, never as text.</span></form>",
+                esc(slug),
+                hidden("key", &group.key),
+                hidden("month", month.unwrap_or("")),
+                choices,
+                if category_type(&group.recipe_id).is_some() { " with this category" } else { "" }
+            ));
+        }
     }
     body.push_str("<section><h2>Slots</h2><table><thead><tr><th>Slot</th><th>Occurred</th><th>Account</th><th>Direction</th><th class=\"num\">Amount</th><th>Void</th></tr></thead><tbody>");
     let slot = if group.kind == GroupKind::Suggested {
