@@ -967,6 +967,36 @@ impl Kernel {
         feed_id: &str,
         cross_check_account_id: &str,
     ) -> Result<Vec<LiveObservation>, Error> {
+        self.live_cross_check_observations(feed_id, cross_check_account_id, None)
+    }
+
+    /// Live observations on a cross-check account whose current payload label
+    /// equals `label`. `label_path` is a JSON path (`json_extract`) chosen by
+    /// the caller. Surrounding spaces are ignored. Payloads are not returned.
+    pub fn live_observations_for_cross_check_label(
+        &self,
+        feed_id: &str,
+        cross_check_account_id: &str,
+        label_path: &str,
+        label: &str,
+    ) -> Result<Vec<LiveObservation>, Error> {
+        self.live_cross_check_observations(
+            feed_id,
+            cross_check_account_id,
+            Some((label_path, label)),
+        )
+    }
+
+    fn live_cross_check_observations(
+        &self,
+        feed_id: &str,
+        cross_check_account_id: &str,
+        label: Option<(&str, &str)>,
+    ) -> Result<Vec<LiveObservation>, Error> {
+        let (label_path, label_value): (Option<&str>, Option<&str>) = match label {
+            Some((path, value)) => (Some(path), Some(value)),
+            None => (None, None),
+        };
         let mut stmt = self
             .conn
             .prepare(
@@ -974,6 +1004,10 @@ impl Kernel {
                  FROM observations o
                  JOIN observation_current c ON c.id = o.id
                  WHERE o.feed_id = ?1 AND o.cross_check_account_id = ?2
+                   AND (
+                     ?3 IS NULL
+                     OR trim(json_extract(c.payload_json, ?3)) = ?4
+                   )
                    AND NOT EXISTS (
                      SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id
                    )
@@ -981,13 +1015,16 @@ impl Kernel {
             )
             .map_err(|err| map_sql(err, SqlSite::Read))?;
         let rows = stmt
-            .query_map(params![feed_id, cross_check_account_id], |row| {
-                Ok(LiveObservation {
-                    id: row.get(0)?,
-                    external_id: row.get(1)?,
-                    occurred_date: row.get(2)?,
-                })
-            })
+            .query_map(
+                params![feed_id, cross_check_account_id, label_path, label_value],
+                |row| {
+                    Ok(LiveObservation {
+                        id: row.get(0)?,
+                        external_id: row.get(1)?,
+                        occurred_date: row.get(2)?,
+                    })
+                },
+            )
             .map_err(|err| map_sql(err, SqlSite::Read))?;
         let mut out = Vec::new();
         for row in rows {
