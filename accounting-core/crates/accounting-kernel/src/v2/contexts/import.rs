@@ -288,6 +288,89 @@ fn read_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
 
+/// One live observation a recipe may match. No description and no payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchObservation {
+    pub id: String,
+    pub external_id: String,
+    pub financial_account_id: String,
+    pub occurred_date: String,
+    pub direction: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub account_kind: String,
+    pub tracking_mode: String,
+    pub ledger_account_id: Option<String>,
+    pub account_type: Option<String>,
+}
+
+/// Live, non-void, non-corroborating observations that have a financial account.
+/// Payroll cross-check rows are omitted. `hint_feed_ids` are skipped; an id that
+/// is not a ULID is ignored, and an empty list returns every such observation.
+/// Ordered by occurred date, external id, then id. The lowest ledger account id
+/// on the financial account is included when one exists.
+pub fn match_observations(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+) -> Result<Vec<MatchObservation>, Error> {
+    let ids: Vec<&str> = hint_feed_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_ulid(id))
+        .collect();
+    let hint = if ids.is_empty() {
+        String::new()
+    } else {
+        let marks = vec!["?"; ids.len()].join(", ");
+        format!(" AND o.feed_id NOT IN ({marks})")
+    };
+    let sql = format!(
+        "SELECT c.id, c.external_id, c.financial_account_id, c.occurred_date, c.direction,
+                c.amount_minor, c.currency, f.kind, f.tracking_mode,
+                (SELECT a.id FROM ledger_accounts a
+                  WHERE a.financial_account_id = c.financial_account_id
+                  ORDER BY a.id LIMIT 1),
+                (SELECT a.account_type FROM ledger_accounts a
+                  WHERE a.financial_account_id = c.financial_account_id
+                  ORDER BY a.id LIMIT 1)
+         FROM observation_current c
+         JOIN observations o ON o.id = c.id
+         JOIN financial_accounts f ON f.id = c.financial_account_id
+         WHERE c.corroborates_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM observation_voids v WHERE v.observation_id = c.id)
+           {hint}
+         ORDER BY c.occurred_date, c.external_id, c.id"
+    );
+    let mut stmt = kernel.connection().prepare(&sql).map_err(read_err)?;
+    let rows = if ids.is_empty() {
+        stmt.query_map([], read_match).map_err(read_err)?
+    } else {
+        stmt.query_map(params_from_iter(ids), read_match)
+            .map_err(read_err)?
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    Ok(out)
+}
+
+fn read_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<MatchObservation> {
+    Ok(MatchObservation {
+        id: row.get(0)?,
+        external_id: row.get(1)?,
+        financial_account_id: row.get(2)?,
+        occurred_date: row.get(3)?,
+        direction: row.get(4)?,
+        amount_minor: row.get(5)?,
+        currency: row.get(6)?,
+        account_kind: row.get(7)?,
+        tracking_mode: row.get(8)?,
+        ledger_account_id: row.get(9)?,
+        account_type: row.get(10)?,
+    })
+}
+
 /// Inclusive Occurred-date window for [`hint_join`], in calendar days.
 ///
 /// The default from the recipe-review plan, set for posting lag. Pass a

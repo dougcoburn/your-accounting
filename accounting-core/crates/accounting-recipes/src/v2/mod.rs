@@ -1,0 +1,38 @@
+//! Recipe contract, expansion, suggestions, and paycheck compilation (U25, U27, U30, U28).
+//!
+//! Domain rules in this module take plain values and return plain values.
+//! [`apply`] is the only part that writes, and it calls the kernel transaction.
+//! It does not read a feed file and it does not know which screen called it.
+
+mod apply;
+mod contract;
+mod expand;
+mod model;
+mod participant;
+mod paycheck;
+mod suggest;
+
+pub use apply::{commit_recipe, fault_to_error, stage_changeset, AppliedGroup, AppliedRecipe};
+pub use contract::{
+    catalog, contract, instance_fields_ok, within_window, MatchHints, RecipeContract, Slot,
+    SlotKind, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, N_SUM_MAX, PAYCHECK,
+    PAYCHECK_WINDOW_DAYS, RECURRING_BILL, REFUND, REFUND_LINK_WINDOW_DAYS, TRANSFER, VERSION,
+};
+pub use expand::{
+    cohort_net, expand_card_payoff, expand_card_purchase, expand_dividend, expand_recurring_bill,
+    expand_refund, expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount,
+    Leg, RefundTarget,
+};
+pub use model::{
+    ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedMember, PlannedPosting, PlannedRefund,
+    RecipeFault,
+};
+pub use participant::{
+    recipes_participant, register_recipe_checks, RefundLink, CHECK_REFUND_CAP, CHECK_UNSEALED,
+    PARTICIPANT_ID,
+};
+pub use paycheck::{
+    compile_paycheck, compile_paycheck_stub, gross_to_net_ok, DeferralAccount, DepositAccount,
+    PaycheckAccounts,
+};
+pub use suggest::{suggest, StatementDelta, Suggestion, N_SUM_CANDIDATE_CAP};

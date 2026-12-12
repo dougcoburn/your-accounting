@@ -86,6 +86,9 @@ One of asset, liability, equity, income, expense. Fixes which side increases the
 **Category**:
 An income or expense Ledger account, per entity, arranged in a tree; only leaf categories take postings (ADR 0008).
 
+**ChangeSet**:
+The plain value one recipe occurrence asks the kernel to commit: the recipe code and version, the settlement groups to open, and the observation links and refund links those groups need. It is not a database row. `commit_recipe` writes it through the kernel transaction, and the same operation is what a web screen, MCP tool, or CLI command calls. A paycheck ChangeSet may carry a settlement instance id. That id is written on `settlement_groups` so the lines of one stub can be read back together. It is not a recipe-instance id: the events leave `recipe_instance_id` unset (ADR 0004).
+
 **Posting**:
 One debit or credit line in the journal: ledger account, currency, side, positive `amount_minor`. The entity is the database, not a column (ADR 0004). Every event's postings balance per currency, so the books balance from postings alone.
 
@@ -207,9 +210,12 @@ _Example_: Household's half of "Household pays Dragonfly's $1,200.00 insurance" 
 
 **Recipe id** (two meanings; say which):
 - **Recipe code**, column `accounting_events.recipe_id`: the stable code of the recipe *type* that built an event, with `recipe_version`. Not a ULID. _Example_: `card_purchase` version `1.0.0` (AT-012).
-- **Recipe-instance id**, column `accounting_events.recipe_instance_id`: a ULID minted once per cross-entity recipe *occurrence*. It is shared by its two halves, one in each entity database. This is the "recipe id" of ADR 0004's cross-entity model. One current event per database may carry a given instance id; an identical retry is a no-op, and a different payload is a conflict. A reversal does not carry it; a corrected replacement keeps it.
+- **Recipe-instance id**, column `accounting_events.recipe_instance_id`: a ULID minted once per cross-entity recipe *occurrence*. It is shared by its two halves, one in each entity database. This is the "recipe id" of ADR 0004's cross-entity model. One current event per database may carry a given instance id; an identical retry is a no-op, and a different payload is a conflict. A reversal does not carry it; a corrected replacement keeps it. A paycheck is not one of these halves. Its lines share a ULID on `settlement_groups.recipe_instance_id` only, and the events leave this column unset.
 
 _Example_: the insurance payment is instance `01J...R1` on both halves. Dragonfly's later repayment is a new instance `01J...R2`. Both halves of each use the same recipe code.
+
+**Recipe slot**:
+A named role on a recipe contract, such as `outflow`, `inflow`, `category`, `net_pay`, or `hsa_employer`. A draft group's members are those slots. An expected slot stores a short JSON descriptor (`{"slot":"<role>"}`) and no posting (INV-006). A role is a code, never a printed label or an amount.
 
 **Counterpart expectation** (`event_counterpart_expectations`):
 One row per currency on a recipe half: the amount (`expected_amount_minor` > 0) that the *other* half must carry in that currency on its intercompany account for this entity. A recipe half has at least one row and at most one per currency. A reversal and a plain event have none. The rows are part of the retry payload, so changing one is a different write.
