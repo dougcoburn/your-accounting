@@ -93,7 +93,7 @@ Editing and deleting accounts are not offered.
 
 ### Upgrading an existing `local-data`
 
-Entity databases created before 2026-11-29 are schema migration 1. The first time `ya serve` (or `ya import-statements`) opens one, the kernel upgrades it to migration 2 in one transaction (`docs/schema-v2-migration-2.sql`: ledger kind `other_asset`, black box for cash only); rows are copied unchanged. Databases at migration 2 are upgraded the same way to migration 3 (`docs/schema-v2-migration-3.sql`: the statement chain side tables of ADR 0014, a cache of each statement's net movement and the balance mismatch issues; nothing existing changes). **Back up first:** `cp -a local-data local-data.before-migration-3`.
+Entity databases created before 2026-11-29 are schema migration 1. The first time `ya serve` (or `ya import-statements`) opens one, the kernel upgrades it to migration 2 in one transaction (`docs/schema-v2-migration-2.sql`: ledger kind `other_asset`, black box for cash only); rows are copied unchanged. Databases at migration 2 are upgraded the same way to migration 3 (`docs/schema-v2-migration-3.sql`: the statement chain side tables of ADR 0014, a cache of each statement's net movement and the balance mismatch issues; nothing existing changes). **Back up first, outside this checkout:** `mkdir -p ../your-accounting-backups && cp -a local-data ../your-accounting-backups/local-data.before-migration-3` (or another directory outside the repo; if `YA_DATA_DIR` points elsewhere, copy that directory instead). Do not leave backup copies such as `local-data.before-migration-3` inside the checkout: they hold real data, and although Git ignores root-level `local-data.*`, a copy under another name could still be committed.
 
 ### Upload page
 

@@ -33,6 +33,8 @@ private/
 
 # Local statement inbox, extracted JSON, and the ledger. Never commit.
 local-data/
+# Migration/backup copies of it made next to the checkout root (e.g. local-data.before-migration-3). Never commit.
+/local-data.*
 
 # Local config and data (real financial data must never be committed)
 local.config.json
