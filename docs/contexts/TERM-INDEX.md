@@ -16,7 +16,7 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 | source-evidence | 8 | no |
 | doctor | 1 | no |
 | settlement and reconciliation | 7 | no |
-| recipes and matching | 18 | no |
+| recipes and matching | 19 | no |
 | cross-entity recipes | 5 | no |
 | FX | 9 | no |
 | application shell | 3 | no |
@@ -127,7 +127,8 @@ Retired entries are kept so old references resolve.
 | Commit run | read-models | New (slice 7). Select T1/T2 simple groups, read a summary, then Commit N; each group is its own commit. |
 | Recipe default | recipes | New (slice 7c). Saved per-entity choice for a recipe resolution field, such as a paycheck deferral account. |
 | Resolution override | recipes | New (slice 7c). Review-page pick for an ambiguous resolution field before Commit; may be saved as the Recipe default. |
-| Saved rule | recipes | New (slice 8). Made from a committed group: recipe type, narrowest account or account-pair scope, category effect, hit count. Only pre-fills; never commits. |
+| Saved rule | recipes | New (slice 8). Made from a committed group: recipe type, account, account + description regex or account-pair scope, category effect, hit count. Only pre-fills; never commits. When rules at the winning scope disagree the category picker lists their categories first (no pre-selection). |
+| Description regex | recipes | New (slice 8b). Optional condition of a Saved rule: a validated, case-insensitive, linear-time regex matched in memory against the normalized description. Only the pattern is stored; never the text. |
 | Worklist | read-models | Hint-feed and corroborating observations are not rows. Voided rows stay so the strip sums. |
 | Write-off | settlement | Booking by direction is a cross-entity recipe shape. |
 

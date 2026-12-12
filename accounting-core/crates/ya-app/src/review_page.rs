@@ -163,6 +163,11 @@ fn slots_form(
 pub struct RuleForm {
     pub key: String,
     pub month: Option<String>,
+    /// The chosen scope code; None means the whole account (or the pair).
+    pub scope: Option<String>,
+    /// The typed description regex, for the account_regex scope. Validated
+    /// when the rule is made, never echoed back.
+    pub pattern: Option<String>,
 }
 
 /// Make a rule: the committed group's key and the month to return to.
@@ -170,6 +175,12 @@ pub fn parse_rule_form(form: &Form) -> Result<RuleForm, &'static str> {
     Ok(RuleForm {
         key: clean_token(field(form, "key")).ok_or("bad_form")?,
         month: clean_month(field(form, "month")),
+        scope: match field(form, "scope").trim() {
+            "" => None,
+            raw => Some(clean_token(raw).ok_or("rule_scope")?),
+        },
+        pattern: Some(field(form, "description_regex").to_string())
+            .filter(|p| !p.trim().is_empty()),
     })
 }
 
@@ -194,9 +205,16 @@ pub fn render_rules(
         body.push_str("<table><thead><tr><th>Rule</th><th>Recipe type</th><th>Scope</th><th>Condition</th><th>Effect</th><th>Made from</th><th class=\"num\">Hits</th><th>Last used</th><th class=\"num\">Proposing now</th></tr></thead><tbody>");
         for row in rows {
             let rule = &row.rule;
-            let condition = match rule.scope {
-                Scope::Account { .. } => format!("account {}", row.accounts.join("")),
-                Scope::AccountPair { .. } => format!("from {}", row.accounts.join(" to ")),
+            let condition = match &rule.scope {
+                Scope::Account { .. } => format!("Account {}", row.accounts.join("")),
+                Scope::AccountRegex {
+                    description_regex, ..
+                } => format!(
+                    "Account {} \u{b7} description matches /{}/ (case-insensitive)",
+                    row.accounts.join(""),
+                    description_regex
+                ),
+                Scope::AccountPair { .. } => format!("From {}", row.accounts.join(" to ")),
             };
             let proposing = if row.conflicting > 0 {
                 format!("{} ({} in conflict)", row.proposing, row.conflicting)
@@ -358,10 +376,14 @@ pub fn notice_text(code: &str) -> &'static str {
         "rule_saved" => "Rule saved. It pre-fills matching suggestions; it never commits.",
         "rule_exists" => "That rule is already saved.",
         "rule_category" => "This group has no category to remember.",
-        "rule_scope" => "This group has no account or account-pair scope for a rule yet.",
+        "rule_scope" => "That scope does not fit this group. Pick one from the list.",
         "rule_recipe" => "This recipe type takes no saved rule (paychecks use recipe defaults).",
         "rule_not_committed" => "A rule comes from a committed group.",
-        "rule_conflict" => "Saved rules disagree on this group, so nothing is pre-filled. Pick the category yourself.",
+        "rule_conflict" => "Saved rules disagree on this group, so nothing is pre-filled. Their categories are listed first; pick one yourself.",
+        "rule_regex_empty" => "Type a description regex, or choose Whole account.",
+        "rule_regex_invalid" => "That description regex is not valid, so no rule was saved.",
+        "rule_regex_long" => "That description regex is too long (at most 200 characters), so no rule was saved.",
+        "rule_regex_nomatch" => "That regex does not match this group's description. A rule must explain the group it is made from.",
         "defaults_saved" => "Paycheck defaults saved. Later paychecks use them.",
         "bad_override" => "Pick an account or category from the list.",
         "account_unresolved" => "A paycheck line has no account yet. Pick one under Paycheck accounts.",
@@ -630,6 +652,7 @@ pub fn render_group(
     categories: &[(String, String)],
     category: Option<&str>,
     slots: &[SlotChoice],
+    rule_scopes: &[(&str, &str)],
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -675,13 +698,41 @@ pub fn render_group(
         ));
     }
     if group.kind == GroupKind::Reconciled && group.recipe_id != "paycheck" {
-        body.push_str(&format!(
-            "<form method=\"post\" action=\"/e/{}/review/rules\">{}{}<button class=\"alt\">Make a rule</button> <span class=\"muted\">Next time, propose this recipe type in the same account scope{}.</span></form>",
-            esc(slug),
-            hidden("key", &group.key),
-            hidden("month", month.unwrap_or("")),
-            if category_type(&group.recipe_id).is_some() { " with this category" } else { "" }
-        ));
+        if rule_scopes.is_empty() {
+            body.push_str("<p class=\"muted\">No saved-rule scope fits this group yet.</p>");
+        } else {
+            let mut choices = String::new();
+            if rule_scopes.len() > 1 {
+                choices.push_str("<fieldset><legend>Rule scope</legend>");
+                for (index, (code, label)) in rule_scopes.iter().enumerate() {
+                    choices.push_str(&format!(
+                        "<label><input type=\"radio\" name=\"scope\" value=\"{}\"{}> {}</label> ",
+                        esc(code),
+                        // Whole account is the default: a pattern must be typed.
+                        if index + 1 == rule_scopes.len() {
+                            " checked"
+                        } else {
+                            ""
+                        },
+                        esc(label)
+                    ));
+                }
+                if rule_scopes.iter().any(|(code, _)| *code == "account_regex") {
+                    choices.push_str(
+                        "<label><span>Description regex</span> <input name=\"description_regex\" maxlength=\"200\" placeholder=\"e.g. ^store name\" autocomplete=\"off\"></label> <span class=\"muted\">Case-insensitive; matched against the lowercase description with single spaces. Only the pattern is saved.</span> ",
+                    );
+                }
+                choices.push_str("</fieldset>");
+            }
+            body.push_str(&format!(
+                "<form method=\"post\" action=\"/e/{}/review/rules\">{}{}{}<button class=\"alt\">Make a rule</button> <span class=\"muted\">Next time, propose this recipe type in the chosen scope{}. A description regex is saved as the pattern you type, never as statement text.</span></form>",
+                esc(slug),
+                hidden("key", &group.key),
+                hidden("month", month.unwrap_or("")),
+                choices,
+                if category_type(&group.recipe_id).is_some() { " with this category" } else { "" }
+            ));
+        }
     }
     body.push_str("<section><h2>Slots</h2><table><thead><tr><th>Slot</th><th>Occurred</th><th>Account</th><th>Direction</th><th class=\"num\">Amount</th><th>Void</th></tr></thead><tbody>");
     let slot = if group.kind == GroupKind::Suggested {
@@ -722,8 +773,25 @@ pub fn render_group(
         group.kind != GroupKind::Reconciled,
     ) {
         let mut options = option("", "(pick one)", category.is_none());
-        for (id, name) in categories {
-            options.push_str(&option(id, name, category == Some(id.as_str())));
+        // When saved rules disagree, the categories they name come first.
+        let preferred: Vec<&(String, String)> = categories
+            .iter()
+            .filter(|(id, _)| group.preferred_categories.contains(id))
+            .collect();
+        if preferred.is_empty() {
+            for (id, name) in categories {
+                options.push_str(&option(id, name, category == Some(id.as_str())));
+            }
+        } else {
+            options.push_str("<optgroup label=\"Suggested by rules\">");
+            for (id, name) in &preferred {
+                options.push_str(&option(id, name, category == Some(id.as_str())));
+            }
+            options.push_str("</optgroup><optgroup label=\"All categories\">");
+            for (id, name) in categories {
+                options.push_str(&option(id, name, category == Some(id.as_str())));
+            }
+            options.push_str("</optgroup>");
         }
         body.push_str(&format!(
             "<section><h2>Category ({})</h2><form method=\"get\" action=\"/e/{}/review/group\" class=\"filters\">{}{}\
