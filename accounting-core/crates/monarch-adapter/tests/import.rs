@@ -8,7 +8,10 @@ use accounting_kernel::v2::{
     NewEvent, NewFinancialAccount, NewLedgerAccount, NewPosting, ObservationImport,
     ObservationLink, SequenceIds, Side, TrackingMode,
 };
-use monarch_adapter::{import_monarch_csv, ImportRequest};
+use monarch_adapter::{
+    import_monarch_csv, import_resolved_rows, parse_monarch_csv, ImportReport, ImportRequest,
+    ResolvedImport, ResolvedRow,
+};
 
 const WHEN: &str = "2026-01-02T03:04:05Z";
 const FEED: &str = "01ARZ3NDEKTSV4RRFFQ69GFEED";
@@ -818,4 +821,173 @@ fn a_mapped_payroll_account_is_stored_and_not_posted() {
     let again = import_monarch_csv(&mut kernel, &request(&csv, imported.seq)).expect("again");
     assert!(again.noop);
     assert_eq!(kernel.observation_count().expect("count"), 2);
+}
+
+fn payroll_line(date: &str, account: &str, amount: &str, id: &str) -> String {
+    format!(
+        "{date},Acme Corp Payroll,Paychecks,{account},PAYROLL,,{amount},e-acme,,Reviewed,,,false,{id}\n"
+    )
+}
+
+fn import_payroll_rows(
+    kernel: &mut Kernel,
+    revision: i64,
+    lines: &str,
+    void_missing: bool,
+) -> ImportReport {
+    let csv = format!("# synthetic\n{HEADER}\n{lines}");
+    let parsed = parse_monarch_csv(&csv).expect("parse");
+    let rows: Vec<ResolvedRow> = parsed
+        .into_iter()
+        .map(|row| {
+            assert!(row.last4.is_none());
+            ResolvedRow {
+                payroll: true,
+                financial_account_id: String::new(),
+                observation: row.observation,
+            }
+        })
+        .collect();
+    import_resolved_rows(
+        kernel,
+        &ResolvedImport {
+            feed_id: FEED,
+            feed_name: "Synthetic payroll",
+            expected_revision: revision,
+            rows: &rows,
+            void_missing,
+        },
+    )
+    .expect("import")
+}
+
+fn review_state(kernel: &Kernel, external_id: &str) -> Option<String> {
+    let row = kernel
+        .observation_by_external_id(FEED, external_id)
+        .expect("read")
+        .expect("stored");
+    kernel.observation_review_state(&row.id).expect("review")
+}
+
+#[test]
+fn payroll_absence_is_scoped_to_the_monarch_account() {
+    let tmp = Tmp::new("payroll-scope");
+    let mut kernel = open(tmp.path());
+    let mut tx = kernel.begin_transaction(Some(0)).expect("begin");
+    tx.create_entity(NewEntity {
+        id: None,
+        party_id: None,
+        name: "Acme Corp".to_string(),
+    })
+    .expect("entity");
+    let revision = tx.commit().expect("commit").seq;
+
+    let first = import_payroll_rows(
+        &mut kernel,
+        revision,
+        &payroll_line("2025-10-15", "Payroll A", "1000.00", "pay-a-15"),
+        false,
+    );
+    assert_eq!(first.inserted, 1);
+    assert_eq!(first.voided, 0);
+    assert_eq!(
+        review_state(&kernel, "pay-a-15").as_deref(),
+        Some("unreviewed")
+    );
+
+    let second = import_payroll_rows(
+        &mut kernel,
+        first.seq,
+        &format!(
+            "{}{}",
+            payroll_line("2025-10-01", "Payroll B", "40.00", "pay-b-01"),
+            payroll_line("2025-10-31", "Payroll B", "25.50", "pay-b-31"),
+        ),
+        true,
+    );
+    assert_eq!(second.inserted, 2);
+    assert_eq!(second.voided, 0);
+    assert_eq!(
+        review_state(&kernel, "pay-a-15").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-b-01").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-b-31").as_deref(),
+        Some("unreviewed")
+    );
+
+    let narrow = import_payroll_rows(
+        &mut kernel,
+        second.seq,
+        &payroll_line("2025-10-15", "Payroll B", "10.00", "pay-b-15"),
+        true,
+    );
+    assert_eq!(narrow.inserted, 1);
+    assert_eq!(narrow.voided, 0);
+    assert_eq!(
+        review_state(&kernel, "pay-b-01").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-a-15").as_deref(),
+        Some("unreviewed")
+    );
+
+    let ordinary = import_payroll_rows(
+        &mut kernel,
+        narrow.seq,
+        &format!(
+            "{}{}",
+            payroll_line("2025-10-01", "Payroll A", "80.00", "pay-a-01"),
+            payroll_line("2025-10-31", "Payroll A", "15.00", "pay-a-31"),
+        ),
+        false,
+    );
+    assert_eq!(ordinary.inserted, 2);
+    assert_eq!(ordinary.voided, 0);
+    assert_eq!(
+        review_state(&kernel, "pay-a-15").as_deref(),
+        Some("unreviewed")
+    );
+
+    let wide = import_payroll_rows(
+        &mut kernel,
+        ordinary.seq,
+        &format!(
+            "{}{}",
+            payroll_line("2025-10-01", "Payroll A", "80.00", "pay-a-01"),
+            payroll_line("2025-10-31", "Payroll A", "15.00", "pay-a-31"),
+        ),
+        true,
+    );
+    assert_eq!(wide.inserted, 0);
+    assert_eq!(wide.unchanged, 2);
+    assert_eq!(wide.voided, 1);
+    assert_eq!(review_state(&kernel, "pay-a-15"), None);
+    assert_eq!(
+        review_state(&kernel, "pay-a-01").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-a-31").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-b-01").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-b-31").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(
+        review_state(&kernel, "pay-b-15").as_deref(),
+        Some("unreviewed")
+    );
+    assert_eq!(kernel.observation_count().expect("count"), 6);
+    assert_eq!(kernel.posting_count().expect("postings"), 0);
 }

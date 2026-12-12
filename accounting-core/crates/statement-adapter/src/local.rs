@@ -9,12 +9,14 @@
 //! `bankstmt extract <pdf> -o <data>/extracted/<name>.json`, with absolute
 //! paths, run from the data directory so the extractor's own map is
 //! `<data>/local/accounts.toml`.
+//! A PDF keeps its file name in the inbox; a different PDF with the same name
+//! is stored as <stem>-<sha256 prefix>.pdf, never over the earlier one.
 //! Exit 2 and exit 3 are distinct per-file errors. Other files still run.
 //! A missing executable stops PDF extraction and explains how to install it.
 //! Extractor stderr is not printed.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -457,11 +459,12 @@ fn hint_block(row: &HintAccount) -> String {
     out
 }
 
-/// `text` with every `[[account]]` row for `financial_account_id` set to
-/// `entity = "<entity>"` (an existing `entity` line is replaced, otherwise
+/// `text` with every `[[account]]` and `[[hint_account]]` row for
+/// `financial_account_id` set to `entity = "<entity>"` (an existing `entity` line is replaced, otherwise
 /// one is added after the `financial_account_id` line). Every other line,
 /// comments included, is kept byte for byte. Returns the new text and how
-/// many rows changed. `column=config` when the text does not parse before
+/// many rows changed (hint rows included; a payroll hint row has no financial
+/// account id and is never changed). `column=config` when the text does not parse before
 /// or after; `column=config_value` for an unsafe entity value.
 pub fn repoint_config_text(
     text: &str,
@@ -473,22 +476,26 @@ pub fn repoint_config_text(
     }
     parse_config(text).map_err(|_| ImportError::file("config"))?;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    // (start, end) line ranges of each [[account]] table. A [[hint_account]]
-    // table ends the account table and is not itself repointed.
+    // (start, end) line ranges of each [[account]] and [[hint_account]] table.
+    // A hint row names a financial account too, so it moves with the account.
+    // A payroll hint row has no `financial_account_id` and never matches.
     let mut blocks = Vec::new();
-    let mut account_start = None;
+    let mut table_start = None;
     for (index, raw) in lines.iter().enumerate() {
         let header = strip_comment(raw).trim();
         if header == "[[account]]" || header == "[[hint_account]]" {
-            if let Some(begin) = account_start.take() {
+            if let Some(begin) = table_start.take() {
                 blocks.push((begin, index));
             }
-            if header == "[[account]]" {
-                account_start = Some(index);
+            table_start = Some(index);
+        } else if header.starts_with('[') && header.ends_with(']') {
+            // Some other table ends the current one.
+            if let Some(begin) = table_start.take() {
+                blocks.push((begin, index));
             }
         }
     }
-    if let Some(begin) = account_start {
+    if let Some(begin) = table_start {
         blocks.push((begin, lines.len()));
     }
     let field = |raw: &str| -> Option<(String, String)> {
@@ -1013,16 +1020,73 @@ fn extract_pdf(
     }
 }
 
+/// Copy one PDF into the inbox and return the stored path. A file keeps its
+/// own name when that name is free. When the name is taken by a file with
+/// different bytes (two folders can each hold a "statement.pdf"), the copy
+/// is stored as "<stem>-<sha256 prefix>.<ext>" instead, so no earlier
+/// statement is overwritten. An existing copy is reused only after its
+/// SHA-256 matches the source. The extracted JSON is named from the stored
+/// path, so it is unique per distinct document too.
 fn copy_inbox(data_dir: &Path, src: &Path) -> std::io::Result<PathBuf> {
     let name = src
         .file_name()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "file name"))?;
-    let dest = data_dir.join("inbox").join(name);
-    if dest.exists() && same_file(src, &dest) {
-        return Ok(dest);
+    let inbox = data_dir.join("inbox");
+    let plain = inbox.join(name);
+    if plain.exists() && same_file(src, &plain) {
+        return Ok(plain);
     }
-    fs::copy(src, &dest)?;
-    Ok(dest)
+    let bytes = fs::read(src)?;
+    let digest = hex_digest(&bytes);
+    let stem = src
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = src
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    let mut candidates = vec![plain];
+    candidates.push(inbox.join(format!("{stem}-{}{ext}", &digest[..16])));
+    for counter in 2..=MAX_INBOX_VARIANTS {
+        candidates.push(inbox.join(format!("{stem}-{}-{counter}{ext}", &digest[..16])));
+    }
+    for dest in candidates {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(&bytes) {
+                    drop(file);
+                    let _ = fs::remove_file(&dest);
+                    return Err(err);
+                }
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => match fs::read(&dest) {
+                Ok(existing) if hex_digest(&existing) == digest => return Ok(dest),
+                _ => continue,
+            },
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "inbox name taken",
+    ))
+}
+
+/// Same-name copies with different bytes that one inbox will hold.
+const MAX_INBOX_VARIANTS: u32 = 1000;
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {

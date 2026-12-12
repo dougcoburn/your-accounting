@@ -9,7 +9,8 @@ use accounting_kernel::v2::{
     SequenceIds, TrackingMode,
 };
 use statement_adapter::{
-    import_statement_json, import_statement_paths, AccountBinding, ImportConfig, ImportRequest,
+    extract_statement_files, import_statement_json, import_statement_paths, AccountBinding,
+    ImportConfig, ImportRequest,
 };
 
 const WHEN: &str = "2026-01-02T03:04:05Z";
@@ -1025,7 +1026,7 @@ fn example_config_parses() {
 }
 
 #[test]
-fn hint_feed_config_round_trips_and_repoint_keeps_it() {
+fn hint_feed_config_round_trips_and_repoint_moves_only_account_hint_rows() {
     let tmp = Tmp::new("hint-config");
     let path = tmp.path().join("accounts.toml");
     let row = statement_adapter::ConfigAccount {
@@ -1082,17 +1083,15 @@ fn hint_feed_config_round_trips_and_repoint_keeps_it() {
     let (repointed, changed) =
         statement_adapter::repoint_config_text(&text, "01ARZ3NDEKTSV4RRFFQ69GACCT", "moved")
             .expect("repoint");
-    assert_eq!(changed, 1);
+    assert_eq!(changed, 2, "the account row and its hint row");
     assert!(repointed.contains("hint_feed_id"));
     assert!(repointed.contains("payroll = true"));
     fs::write(&path, &repointed).expect("write");
     let parsed = statement_adapter::load_config(&path).expect("repoint parses");
     assert_eq!(parsed.hint_account.len(), 2);
     assert_eq!(parsed.account[0].entity.as_deref(), Some("moved"));
-    assert_eq!(
-        parsed.hint_account[0].entity.as_deref(),
-        Some("example-household")
-    );
+    // The hint row for the moved account follows it; the payroll row stays.
+    assert_eq!(parsed.hint_account[0].entity.as_deref(), Some("moved"));
     assert_eq!(
         parsed.hint_account[1].entity.as_deref(),
         Some("example-household")
@@ -1216,6 +1215,30 @@ financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\n";
             .expect("no rows");
     assert_eq!((same.as_str(), none), (text, 0));
     assert!(statement_adapter::repoint_config_text(text, "x", "bad\"slug").is_err());
+}
+
+#[test]
+fn repoint_config_text_moves_hint_rows_but_not_payroll_rows() {
+    let text = "feed_id = \"01M8M07KSVA7BFX8QBENV0AE14\"\nfeed_name = \"Bank statements\"\n\
+hint_feed_id = \"01M8M07KSVA7BFX8QBENV0AE15\"\nhint_feed_name = \"Monarch hints\"\n\n\
+[[account]]\nbank = \"example\"\nkind = \"deposit\"\nkey = \"1234\"\n\
+financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+# Monarch names this account twice\n\
+[[hint_account]]\nlast4 = \"1234\" # printed last 4\n\
+financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+[[hint_account]]\nlast4 = \"5678\"\nfinancial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+[[hint_account]]\nlast4 = \"9999\"\nfinancial_account_id = \"01M8M07KT6RXKFDZQ9PEQDSKQQ\"\n\
+entity = \"example-household\"\n\n\
+[[hint_account]]\nname = \"Acme Corp Payroll\"\npayroll = true\nentity = \"example-household\"\n";
+    let (out, changed) =
+        statement_adapter::repoint_config_text(text, "01M8M07KSMJXR9M4MB33Y9V39M", "acme-llc")
+            .expect("repoint");
+    assert_eq!(changed, 3, "one account row and two hint rows");
+    let expected = text.replacen("entity = \"example-household\"", "entity = \"acme-llc\"", 3);
+    assert_eq!(out, expected);
+    // Another account's hint row and the payroll row keep their entity.
+    assert_eq!(out.matches("entity = \"example-household\"").count(), 2);
+    assert!(out.ends_with("payroll = true\nentity = \"example-household\"\n"));
 }
 
 /// October's statement moved to November (synthetic): September is on file,
@@ -1560,4 +1583,109 @@ fn a_preview_reports_breaks_on_both_sides() {
     assert_eq!(after.kind, statement_adapter::ChainKind::BalanceMismatch);
     assert_eq!(after.days_apart, 1);
     assert_eq!(after.gap, None);
+}
+
+#[test]
+fn same_named_pdfs_from_two_folders_are_both_kept() {
+    let tmp = Tmp::new("collide");
+    let data = tmp.path().join("data");
+    let first_dir = tmp.path().join("acme-jan");
+    let second_dir = tmp.path().join("acme-feb");
+    fs::create_dir_all(&first_dir).expect("first dir");
+    fs::create_dir_all(&second_dir).expect("second dir");
+    let first = first_dir.join("statement.pdf");
+    let second = second_dir.join("statement.pdf");
+    fs::write(&first, b"%PDF-1.4 synthetic Acme Corp January\n").expect("first pdf");
+    fs::write(&second, b"%PDF-1.4 synthetic Acme Corp February\n").expect("second pdf");
+
+    // An extractor that echoes its input, so each output names its source.
+    let script = tmp.path().join("echo-extractor");
+    fs::write(&script, "#!/bin/sh\nset -eu\ncp \"$2\" \"$4\"\n").expect("script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let command = script.to_str().expect("utf8");
+    let config = ImportConfig {
+        feed_id: FEED.to_string(),
+        feed_name: "Synthetic statements".to_string(),
+        bankstmt_cmd: None,
+        bankstmt_debug: false,
+        hint_feed_id: None,
+        hint_feed_name: None,
+        hint_account: Vec::new(),
+        account: Vec::new(),
+    };
+    let scan = |paths: &[PathBuf]| {
+        extract_statement_files(&config, &data, paths, Some(command)).expect("extract")
+    };
+    let listing = |dir: &str| {
+        let mut names: Vec<String> = fs::read_dir(data.join(dir))
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    let results = scan(&[first.clone(), second.clone()]);
+    assert_eq!(
+        results[0].json.as_deref().expect("first json"),
+        "%PDF-1.4 synthetic Acme Corp January\n"
+    );
+    assert_eq!(
+        results[1].json.as_deref().expect("second json"),
+        "%PDF-1.4 synthetic Acme Corp February\n"
+    );
+    let inbox = listing("inbox");
+    let extracted = listing("extracted");
+    assert_eq!(inbox.len(), 2, "{inbox:?}");
+    assert_eq!(extracted.len(), 2, "{extracted:?}");
+    assert!(inbox.contains(&"statement.pdf".to_string()));
+    let mut contents: Vec<Vec<u8>> = inbox
+        .iter()
+        .map(|name| fs::read(data.join("inbox").join(name)).expect("stored"))
+        .collect();
+    contents.sort();
+    assert_eq!(
+        contents,
+        vec![
+            b"%PDF-1.4 synthetic Acme Corp February\n".to_vec(),
+            b"%PDF-1.4 synthetic Acme Corp January\n".to_vec(),
+        ]
+    );
+    // Each stored PDF has its own extraction, named from the stored file.
+    for name in &inbox {
+        let stem = name.trim_end_matches(".pdf");
+        let json = fs::read(data.join("extracted").join(format!("{stem}.json")))
+            .expect("extraction beside stored pdf");
+        assert_eq!(json, fs::read(data.join("inbox").join(name)).expect("pdf"));
+    }
+
+    // Scanning the same files again reuses both copies.
+    let again = scan(&[second.clone(), first.clone()]);
+    assert_eq!(again.len(), 2);
+    assert_eq!(listing("inbox"), inbox);
+    assert_eq!(listing("extracted"), extracted);
+
+    // A stored copy is reused only when its bytes match: a third, different
+    // file with the same name gets a third copy and the others stay intact.
+    let third_dir = tmp.path().join("acme-mar");
+    fs::create_dir_all(&third_dir).expect("third dir");
+    let third = third_dir.join("statement.pdf");
+    fs::write(&third, b"%PDF-1.4 synthetic Acme Corp March\n").expect("third pdf");
+    scan(&[third]);
+    assert_eq!(listing("inbox").len(), 3);
+    assert_eq!(listing("extracted").len(), 3);
+    assert_eq!(
+        fs::read(data.join("inbox").join("statement.pdf")).expect("plain"),
+        b"%PDF-1.4 synthetic Acme Corp January\n"
+    );
 }

@@ -93,7 +93,7 @@ pub struct MoveOutcome {
     pub moved: BTreeMap<String, usize>,
     /// Commits re-sealed in the target.
     pub commits: usize,
-    /// `accounts.toml` rows repointed to the target.
+    /// `accounts.toml` `[[account]]` and `[[hint_account]]` rows repointed to the target.
     pub mappings: usize,
 }
 

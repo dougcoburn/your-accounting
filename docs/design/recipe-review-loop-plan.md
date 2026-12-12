@@ -168,7 +168,7 @@ There are no open questions for Doug. The workflow note is in section 1.
 **Confirmed (2026-12-07):**
 - The answer-key schema in section 8 is the schema the gate uses.
 - `no_statement` is a valid `expected_unmatched` reason.
-- The September and November statements for the import window are available. Captain will supply the Monarch-account mapping before the real run. Neither the key nor the mapping is in the repo, and bots never read private data. Back up `local-data` before the first real commit ([LOCAL_SETUP.md](../LOCAL_SETUP.md)).
+- The September and November statements for the import window are available. Captain will supply the Monarch-account mapping before the real run. Neither the key nor the mapping is in the repo, and bots never read private data. Back up `local-data` to a directory outside the checkout before the first real commit ([LOCAL_SETUP.md](../LOCAL_SETUP.md)).
 
 **Noticed, not changed:** the recipe-review-ux Forgive wording needs a re-read before the claims slice (ADR 0013 changed it); ADR 0014 and 0015 still say Proposed; no age flag exists for non-claim Expected movements.
 

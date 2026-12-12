@@ -7,7 +7,10 @@ cd "$(dirname "$0")/.."
 DB="$(mktemp -d)/smoke.sqlite"
 trap 'rm -rf "$(dirname "$DB")"' EXIT
 pass=0; fail=0
-run() { sqlite3 -bail "$DB" "PRAGMA foreign_keys=ON;" "$@" 2>&1; }
+# Feed SQL on stdin (not as a command-line argument): on some sqlite3 CLIs
+# (seen on macOS, SQLite 3.54.0) argument SQL plus -bail reports a foreign-key
+# error instead of the constraint that actually rejected the statement.
+run() { printf '%s\n%s\n' "PRAGMA foreign_keys=ON;" "$*" | sqlite3 -bail "$DB" 2>&1; }
 ok() {   # ok NAME SQL
   if out=$(run "$2"); then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1: $out"; fail=$((fail+1)); fi
 }
