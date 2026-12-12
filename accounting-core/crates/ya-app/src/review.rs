@@ -44,7 +44,7 @@ use accounting_recipes::v2::{
 use crate::error::AppError;
 use crate::paycheck::{self, Choices, ReviewInputs, SlotChoice, StubInput};
 use crate::registry::Registry;
-use crate::rules::{self, RuleHit, RuleMember, SavedRule, Scope};
+use crate::rules::{self, RuleHit, RuleMember, RuleSet, SavedRule, ScopeChoice};
 use crate::worklist::{in_month, is_month, load_parts, WorklistReport};
 
 /// Deterministic evidence level of a suggestion. T4 is the Unassigned lane, not a group.
@@ -169,6 +169,9 @@ pub struct ReviewGroup {
     pub rule_ids: Vec<String>,
     /// The category a saved rule pre-fills.
     pub category_id: Option<String>,
+    /// Categories the matching rules name when they disagree (rule_conflict):
+    /// the category picker lists them first and pre-selects none.
+    pub preferred_categories: Vec<String>,
 }
 
 impl ReviewGroup {
@@ -417,21 +420,23 @@ pub fn load(
             .unwrap_or_default()
     };
 
-    // Merchant hashes are read only when a saved rule names a merchant.
-    let hashes = if paychecks
+    // Descriptions are read only when a saved rule has a description pattern,
+    // and only normalized, in memory, to be matched.
+    let descriptions = if paychecks
         .rules
         .iter()
-        .any(|rule| rule.scope.merchant_hash().is_some())
+        .any(|rule| rule.scope.description_regex().is_some())
     {
         let ids: Vec<String> = parts
             .suggestions
             .iter()
             .flat_map(|s| s.observation_ids.iter().cloned())
             .collect();
-        merchant_hashes(kernel, &ids)?
+        normalized_descriptions(kernel, &ids)?
     } else {
         BTreeMap::new()
     };
+    let rule_set = RuleSet::new(&paychecks.rules);
     let mut groups = Vec::new();
     for suggestion in parts
         .suggestions
@@ -449,11 +454,8 @@ pub fn load(
         let members = members(&suggestion.observation_ids);
         let mut flags = evidence_flags(&suggestion.observation_ids, suggestion.recipe_id);
         let (mut rule_ids, mut category_id, mut saved_rule) = (Vec::new(), None, false);
-        match rules::evaluate(
-            &paychecks.rules,
-            suggestion.recipe_id,
-            &rule_members(&members, &hashes),
-        ) {
+        let mut preferred_categories = Vec::new();
+        match rule_set.evaluate(suggestion.recipe_id, &rule_members(&members, &descriptions)) {
             RuleHit::None => {}
             RuleHit::One {
                 rule_ids: ids,
@@ -468,9 +470,13 @@ pub fn load(
                 category_id = category;
                 saved_rule = true;
             }
-            RuleHit::Conflict { rule_ids: ids } => {
+            RuleHit::Conflict {
+                rule_ids: ids,
+                categories,
+            } => {
                 flags.push("rule_conflict");
                 rule_ids = ids;
+                preferred_categories = categories;
             }
         }
         groups.push(ReviewGroup {
@@ -490,6 +496,7 @@ pub fn load(
             expected_roles: Vec::new(),
             rule_ids,
             category_id,
+            preferred_categories,
         });
     }
     for draft in &parts.drafts {
@@ -518,6 +525,7 @@ pub fn load(
             expected_roles: draft.expected_roles.clone(),
             rule_ids: Vec::new(),
             category_id: None,
+            preferred_categories: Vec::new(),
         });
     }
     let mut links: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -545,6 +553,7 @@ pub fn load(
             expected_roles: Vec::new(),
             rule_ids: Vec::new(),
             category_id: None,
+            preferred_categories: Vec::new(),
         });
     }
     groups.extend(paycheck_list);
@@ -892,6 +901,7 @@ fn paycheck_group(
         expected_roles: Vec::new(),
         rule_ids: Vec::new(),
         category_id: None,
+        preferred_categories: Vec::new(),
         occurred_date: stub.pay_date.clone(),
     };
     if stub.blocker.is_none() && paycheck::account_unresolved(choices) {
@@ -1096,13 +1106,20 @@ fn commit_found(
     }
     if let Some((registry, entity_id)) = picks.rules {
         let used = category.as_ref().map(|c| c.ledger_account_id.as_str());
-        if group.kind == GroupKind::Suggested
-            && !group.rule_ids.is_empty()
-            && !group.flags.contains(&"rule_conflict")
-            && rules::counts_as_hit(group.category_id.as_deref(), used)
-        {
+        if group.kind == GroupKind::Suggested && !group.rule_ids.is_empty() {
+            // Of the rules that proposed this group (one agreed pre-fill, or the
+            // rules in a conflict), the ones whose category was used get a hit.
             // The Commit stands even if the count cannot be written.
-            let _ = registry.record_rule_hits(entity_id, &group.rule_ids);
+            if let Ok(saved) = registry.saved_rules(entity_id) {
+                let proposed: Vec<&SavedRule> = saved
+                    .iter()
+                    .filter(|rule| group.rule_ids.contains(&rule.id))
+                    .collect();
+                let ids = rules::hit_rule_ids(&proposed, used);
+                if !ids.is_empty() {
+                    let _ = registry.record_rule_hits(entity_id, &ids);
+                }
+            }
         }
     }
     Ok(())
@@ -1297,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_members_carry_account_direction_and_a_hash_only() {
+    fn rule_members_carry_account_direction_and_a_normalized_description() {
         let member = ReviewMember {
             observation_id: "O".into(),
             occurred_date: "2025-11-14".into(),
@@ -1309,12 +1326,12 @@ mod tests {
         assert_eq!(
             rule_members(
                 &[member],
-                &BTreeMap::from([("O".to_string(), "H".to_string())])
+                &BTreeMap::from([("O".to_string(), "acme fuel 77".to_string())])
             ),
             vec![RuleMember {
                 account_id: "CARD".into(),
                 direction: "outflow".into(),
-                merchant_hash: Some("H".into())
+                description: Some("acme fuel 77".into())
             }]
         );
     }
@@ -1335,6 +1352,7 @@ mod tests {
             expected_roles: Vec::new(),
             rule_ids: Vec::new(),
             category_id: None,
+            preferred_categories: Vec::new(),
             occurred_date: "2025-10-01".into(),
         }
     }
@@ -1455,60 +1473,50 @@ mod tests {
     }
 }
 
-/// Merchant hashes by observation id. The descriptions are read once, hashed
-/// at once (rules::merchant_hash) and dropped: only hashes leave this function.
-pub fn merchant_hashes(
+/// Normalized descriptions by observation id (rules::normalize_description).
+/// They are read once to be matched against a saved rule's pattern and are
+/// never stored, logged or rendered.
+pub fn normalized_descriptions(
     kernel: &Kernel,
     observation_ids: &[String],
 ) -> Result<BTreeMap<String, String>, AppError> {
     Ok(observation_descriptions(kernel, observation_ids)?
         .into_iter()
-        .filter_map(|(id, text)| rules::merchant_hash(&text).map(|hash| (id, hash)))
+        .map(|(id, text)| (id, rules::normalize_description(&text)))
         .collect())
 }
 
 /// A board member as a saved rule sees it.
 pub fn rule_members(
     members: &[ReviewMember],
-    hashes: &BTreeMap<String, String>,
+    descriptions: &BTreeMap<String, String>,
 ) -> Vec<RuleMember> {
     members
         .iter()
         .map(|m| RuleMember {
             account_id: m.financial_account_id.clone().unwrap_or_default(),
             direction: m.direction.clone().unwrap_or_default(),
-            merchant_hash: hashes.get(&m.observation_id).cloned(),
+            description: descriptions.get(&m.observation_id).cloned(),
         })
         .collect()
 }
 
 /// The scopes a rule made from this committed group may take, narrowest
 /// first, as (code, label). The code is the Make a rule form's scope value.
-pub fn rule_scope_options(
-    kernel: &Kernel,
-    group: &ReviewGroup,
-) -> Result<Vec<(&'static str, &'static str)>, AppError> {
+/// A one-account group may be scoped by a description pattern or the whole
+/// account; a transfer or card payoff takes its account pair.
+pub fn rule_scope_options(group: &ReviewGroup) -> Vec<(&'static str, &'static str)> {
     if group.kind != GroupKind::Reconciled || group.recipe_id == PAYCHECK {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let ids: Vec<String> = group
-        .members
-        .iter()
-        .map(|m| m.observation_id.clone())
-        .collect();
-    let hashes = merchant_hashes(kernel, &ids)?;
-    Ok(
-        rules::candidate_scopes(&rule_members(&group.members, &hashes))
-            .iter()
-            .map(|scope| match scope {
-                Scope::AccountMerchant { .. } => {
-                    (scope.kind(), "This account + same merchant/description")
-                }
-                Scope::Account { .. } => (scope.kind(), "Whole account"),
-                Scope::AccountPair { .. } => (scope.kind(), "This account pair"),
-            })
-            .collect(),
-    )
+    match rules::default_scope(&rule_members(&group.members, &BTreeMap::new())) {
+        Ok(rules::Scope::Account { .. }) => vec![
+            ("account_regex", "This account + description regex"),
+            ("account", "Whole account"),
+        ],
+        Ok(rules::Scope::AccountPair { .. }) => vec![("account_pair", "This account pair")],
+        _ => Vec::new(),
+    }
 }
 
 /// The category ledger account a reconciled group posted to, if any.
@@ -1539,9 +1547,17 @@ fn posted_category(
     Ok(None)
 }
 
+/// How the reviewer scoped a rule: the scope code from rule_scope_options and,
+/// for account_regex, the typed pattern.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RuleChoice<'a> {
+    pub scope_code: Option<&'a str>,
+    pub pattern: Option<&'a str>,
+}
+
 /// Make a rule from one committed group: its recipe type, the chosen scope
-/// (scope_code from rule_scope_options; None is the narrowest), and the
-/// category it posted to. Returns the rule id. The same rule twice is refused
+/// (scope_code from rule_scope_options; None is the whole account or pair; a
+/// description regex needs the typed pattern), and the category it posted to. Returns the rule id. The same rule twice is refused
 /// (rule_exists); a rule never commits anything.
 pub fn make_rule(
     kernel: &Kernel,
@@ -1550,7 +1566,7 @@ pub fn make_rule(
     hint_feed_ids: &[String],
     inputs: &ReviewInputs,
     key: &str,
-    scope_code: Option<&str>,
+    choice: RuleChoice<'_>,
 ) -> Result<String, AppError> {
     let Some(GroupKey::Reconciled(group_id)) = GroupKey::parse(key) else {
         return Err(AppError::new(
@@ -1562,26 +1578,36 @@ pub fn make_rule(
     let group = find(&board, key)
         .ok_or_else(|| AppError::new("gone", "that group is no longer on the board"))?;
     let category = posted_category(kernel, group, &group_id)?;
-    let ids: Vec<String> = group
-        .members
-        .iter()
-        .map(|m| m.observation_id.clone())
-        .collect();
-    let members = rule_members(&group.members, &merchant_hashes(kernel, &ids)?);
-    let scope = match scope_code.filter(|code| !code.is_empty()) {
-        None => None,
-        Some(code) => Some(
-            rules::candidate_scopes(&members)
-                .into_iter()
-                .find(|scope| scope.kind() == code)
-                .ok_or_else(|| AppError::new("rule_scope", "that scope does not fit this group"))?,
-        ),
+    let code = choice.scope_code.filter(|code| !code.is_empty());
+    let default = rules::default_scope(&rule_members(&group.members, &BTreeMap::new()))
+        .map_err(|code| AppError::new(code, format!("code={code}")))?;
+    let scope_choice = match code {
+        None => ScopeChoice::Default,
+        Some("account_regex") => ScopeChoice::Regex(choice.pattern.unwrap_or("")),
+        Some(code) if code == default.kind() => ScopeChoice::Default,
+        Some(_) => {
+            return Err(AppError::new(
+                "rule_scope",
+                "that scope does not fit this group",
+            ))
+        }
     };
+    let descriptions = if matches!(scope_choice, ScopeChoice::Regex(_)) {
+        let ids: Vec<String> = group
+            .members
+            .iter()
+            .map(|m| m.observation_id.clone())
+            .collect();
+        normalized_descriptions(kernel, &ids)?
+    } else {
+        BTreeMap::new()
+    };
+    let members = rule_members(&group.members, &descriptions);
     let rule = rules::rule_from_group(
         entity_id,
         &group.recipe_id,
         &members,
-        scope.as_ref(),
+        scope_choice,
         category.as_deref(),
         category_type(&group.recipe_id).is_some(),
         &group_id,

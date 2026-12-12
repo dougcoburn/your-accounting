@@ -957,9 +957,9 @@ pub fn match_observations(
     Ok(out)
 }
 
-/// Descriptions of live observations by id, for the one caller that turns them
-/// into a one-way merchant hash (ya_app::rules::merchant_hash) and drops them.
-/// The text is never logged, stored or shown: hash it at once. Unknown ids are
+/// Descriptions of live observations by id, for the one caller that normalizes
+/// them and matches a saved rule's regex (ya_app::review::normalized_descriptions)
+/// in memory. The text is never logged, stored or shown. Unknown ids are
 /// skipped; non-ULID ids are ignored.
 pub fn observation_descriptions(
     kernel: &Kernel,

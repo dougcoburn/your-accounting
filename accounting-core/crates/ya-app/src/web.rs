@@ -590,7 +590,7 @@ business. Each entity gets its own database. You can add more entities later.</p
             Some(wanted) => review::categories(&kernel, wanted)?,
             None => Vec::new(),
         };
-        let rule_scopes = review::rule_scope_options(&kernel, group)?;
+        let rule_scopes = review::rule_scope_options(group);
         drop(kernel);
         let done = review_page::clean_token(field(&q, "done"));
         Ok(Response::html(
@@ -709,7 +709,10 @@ business. Each entity gets its own database. You can add more entities later.</p
             &self.hint_feed_ids(),
             &self.paychecks(&entity)?,
             &parsed.key,
-            parsed.scope.as_deref(),
+            review::RuleChoice {
+                scope_code: parsed.scope.as_deref(),
+                pattern: parsed.pattern.as_deref(),
+            },
         ) {
             Ok(_) => Ok(Response::redirect(&format!(
                 "/e/{}/rules{}",

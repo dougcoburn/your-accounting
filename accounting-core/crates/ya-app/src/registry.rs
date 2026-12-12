@@ -139,8 +139,9 @@ impl Registry {
                 created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 hits               INTEGER NOT NULL DEFAULT 0 CHECK (hits >= 0),
                 last_used_at       TEXT,
-                merchant_hash      TEXT CHECK (merchant_hash IS NULL
-                    OR (scope_kind = 'account' AND length(merchant_hash) = 64)),
+                description_regex  TEXT CHECK (description_regex IS NULL
+                    OR (scope_kind = 'account' AND length(trim(description_regex)) > 0
+                        AND length(description_regex) <= 200)),
                 CHECK ((scope_kind = 'account') = (counter_account_id IS NULL))
             );",
         )
@@ -208,7 +209,7 @@ impl Registry {
             .conn
             .prepare(
                 "SELECT id, recipe_id, scope_kind, account_id, counter_account_id, category_id,
-                        source_group_id, created_at, hits, last_used_at, merchant_hash
+                        source_group_id, created_at, hits, last_used_at, description_regex
                  FROM saved_rules WHERE entity_id = ?1 ORDER BY created_at, id",
             )
             .map_err(fail)?;
@@ -216,14 +217,14 @@ impl Registry {
             .query_map(params![entity_id], |row| {
                 let account: String = row.get(3)?;
                 let counter: Option<String> = row.get(4)?;
-                let merchant: Option<String> = row.get(10)?;
-                let scope = match (counter, merchant) {
+                let pattern: Option<String> = row.get(10)?;
+                let scope = match (counter, pattern) {
                     (Some(to), _) if row.get::<_, String>(2)? == "account_pair" => {
                         Scope::AccountPair { from: account, to }
                     }
-                    (_, Some(merchant_hash)) => Scope::AccountMerchant {
+                    (_, Some(description_regex)) => Scope::AccountRegex {
                         account_id: account,
-                        merchant_hash,
+                        description_regex,
                     },
                     _ => Scope::Account {
                         account_id: account,
@@ -251,15 +252,15 @@ impl Registry {
         rule: &crate::rules::SavedRule,
     ) -> Result<bool, AppError> {
         use crate::rules::Scope;
-        let (account, counter, merchant) = match &rule.scope {
+        let (account, counter, pattern) = match &rule.scope {
             Scope::Account { account_id } => (account_id.as_str(), None, None),
-            Scope::AccountMerchant {
+            Scope::AccountRegex {
                 account_id,
-                merchant_hash,
-            } => (account_id.as_str(), None, Some(merchant_hash.as_str())),
+                description_regex,
+            } => (account_id.as_str(), None, Some(description_regex.as_str())),
             Scope::AccountPair { from, to } => (from.as_str(), Some(to.as_str()), None),
         };
-        // The stored scope kind: a merchant rule is an account rule with a hash.
+        // The stored scope kind: a pattern rule is an account rule with a pattern.
         let kind = if counter.is_some() {
             "account_pair"
         } else {
@@ -270,7 +271,7 @@ impl Registry {
             .execute(
                 "INSERT OR IGNORE INTO saved_rules
                    (id, entity_id, recipe_id, scope_kind, account_id, counter_account_id,
-                    category_id, source_group_id, merchant_hash)
+                    category_id, source_group_id, description_regex)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     rule.id,
@@ -281,7 +282,7 @@ impl Registry {
                     counter,
                     rule.category_id,
                     rule.source_group_id,
-                    merchant
+                    pattern
                 ],
             )
             .map_err(|_| AppError::new("registry", "cannot save the rule"))?;
@@ -482,21 +483,22 @@ version used. Pick another name, for example {slug} books"
 }
 
 /// Observation import stays first. Recipe checks are registered on every open.
-/// A registry made by slice 8 has saved_rules without merchant_hash. Add the
-/// column (nullable, so every old rule stays an account or account-pair rule).
+/// A registry made by slice 8 has saved_rules without description_regex. Add
+/// the column (nullable, so every old rule stays an account or account-pair rule).
 fn upgrade_saved_rules(conn: &Connection) -> Result<(), AppError> {
     let fail = |_| AppError::new("registry", "cannot upgrade saved_rules");
     let has_column: bool = conn
         .query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('saved_rules') WHERE name = 'merchant_hash'",
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('saved_rules') WHERE name = 'description_regex'",
             [],
             |row| row.get(0),
         )
         .map_err(fail)?;
     if !has_column {
         conn.execute_batch(
-            "ALTER TABLE saved_rules ADD COLUMN merchant_hash TEXT CHECK (merchant_hash IS NULL
-                OR (scope_kind = 'account' AND length(merchant_hash) = 64));",
+            "ALTER TABLE saved_rules ADD COLUMN description_regex TEXT CHECK (description_regex IS NULL
+                OR (scope_kind = 'account' AND length(trim(description_regex)) > 0
+                    AND length(description_regex) <= 200));",
         )
         .map_err(fail)?;
     }

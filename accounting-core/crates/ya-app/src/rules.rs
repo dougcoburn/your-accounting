@@ -1,35 +1,44 @@
 //! Minimal saved rules (slice 8, recipe-review-loop-plan item 8).
 //!
 //! A saved rule is made from one committed group. It remembers the recipe type,
-//! the narrowest scope that explains the verdict (this account with the same
-//! merchant, this account, or this account pair from the outflow account to the
-//! inflow account), and the category the group posted to, if the recipe has a
-//! Category slot. The merchant condition is a hash of the normalized
-//! description; the description itself is never stored. A later suggestion of the
-//! same recipe type in the same scope is proposed with the rule: the category is
-//! pre-filled and the tier can reach T1 (UX H3). A rule only pre-fills; it never
-//! commits. A narrower matching rule overrides a broader one. Rules at the same
-//! specificity that name different categories conflict: the group is flagged
-//! and nothing is pre-filled. Hit counts grow when a group
-//! the rule proposed is committed with the rule's effect.
+//! the scope (this account with a description pattern, this account, or this
+//! account pair from the outflow account to the inflow account), and the
+//! category the group posted to, if the recipe has a Category slot. The
+//! description condition is a case-insensitive regular expression the reviewer
+//! types; it is matched in memory against the normalized description (lowercase,
+//! single spaces) and only the pattern is stored, never a description. A later
+//! suggestion of the same recipe type in the same scope is proposed with the
+//! rule: the category is pre-filled and the tier can reach T1 (UX H3). A rule
+//! only pre-fills; it never commits. A narrower matching rule overrides a
+//! broader one. Rules at the same specificity that name different categories
+//! conflict: the group is flagged, nothing is pre-filled, and the categories
+//! those rules name are offered first in the category picker. Hit counts grow
+//! when a group a rule proposed is committed with the rule's category.
 //!
 //! Everything here is pure; registry.rs stores rules, review.rs applies them.
-//! Rules hold ids only: no descriptions, no amounts.
+//! Rules hold ids and typed patterns only: no descriptions, no amounts.
 
 use accounting_recipes::v2::{contract, PAYCHECK};
 use paystub_adapter::parse::sha256_hex;
+use regex::{Regex, RegexBuilder};
 
 use crate::paycheck::instance_id;
 
-/// Where a rule applies. Narrowest first: this account with this merchant,
-/// this account, or (for two-account groups) this account pair. Recipe-type
-/// and global scopes are later work (UX 4.8).
+/// A description pattern is at most this many characters.
+pub const MAX_PATTERN_CHARS: usize = 200;
+
+/// Compiled-program size cap for a pattern (bytes). Matching is linear time.
+pub const PATTERN_SIZE_LIMIT: usize = 100_000;
+
+/// Where a rule applies. Narrowest first: this account with a description
+/// pattern, this account, or (for two-account groups) this account pair.
+/// Recipe-type and global scopes are later work (UX 4.8).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
-    /// Every member is on this account and carries this merchant hash.
-    AccountMerchant {
+    /// Every member is on this account and its description matches the pattern.
+    AccountRegex {
         account_id: String,
-        merchant_hash: String,
+        description_regex: String,
     },
     /// Every member is on this financial account.
     Account { account_id: String },
@@ -41,7 +50,7 @@ impl Scope {
     /// The scope code used in forms and on the Rules list.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::AccountMerchant { .. } => "account_merchant",
+            Self::AccountRegex { .. } => "account_regex",
             Self::Account { .. } => "account",
             Self::AccountPair { .. } => "account_pair",
         }
@@ -49,16 +58,18 @@ impl Scope {
 
     pub fn accounts(&self) -> Vec<&str> {
         match self {
-            Self::AccountMerchant { account_id, .. } | Self::Account { account_id } => {
+            Self::AccountRegex { account_id, .. } | Self::Account { account_id } => {
                 vec![account_id.as_str()]
             }
             Self::AccountPair { from, to } => vec![from.as_str(), to.as_str()],
         }
     }
 
-    pub fn merchant_hash(&self) -> Option<&str> {
+    pub fn description_regex(&self) -> Option<&str> {
         match self {
-            Self::AccountMerchant { merchant_hash, .. } => Some(merchant_hash),
+            Self::AccountRegex {
+                description_regex, ..
+            } => Some(description_regex),
             _ => None,
         }
     }
@@ -67,16 +78,13 @@ impl Scope {
     pub fn specificity(&self) -> u8 {
         match self {
             Self::Account { .. } => 1,
-            Self::AccountMerchant { .. } | Self::AccountPair { .. } => 2,
+            Self::AccountRegex { .. } | Self::AccountPair { .. } => 2,
         }
     }
 }
 
-/// Length of the merchant hash prefix shown on pages.
-pub const SHORT_HASH: usize = 8;
-
-/// The text a merchant hash is made from: lowercase, whitespace collapsed to
-/// single spaces, trimmed. Case and spacing never split a merchant.
+/// The text a description pattern is matched against: lowercase, whitespace
+/// collapsed to single spaces, trimmed.
 pub fn normalize_description(raw: &str) -> String {
     raw.to_lowercase()
         .split_whitespace()
@@ -84,33 +92,45 @@ pub fn normalize_description(raw: &str) -> String {
         .join(" ")
 }
 
-/// A one-way hash of the normalized description (SHA-256, hex), or None when
-/// nothing is left after normalizing. Only this hash is ever stored or shown.
-pub fn merchant_hash(raw: &str) -> Option<String> {
-    let normalized = normalize_description(raw);
-    if normalized.is_empty() {
-        return None;
+/// Validate and compile a typed pattern. Case-insensitive, linear-time, at most
+/// MAX_PATTERN_CHARS characters, and a bounded program size. The error is a
+/// code for the form: rule_regex_empty, rule_regex_long or rule_regex_invalid.
+pub fn compile_pattern(raw: &str) -> Result<Regex, &'static str> {
+    let pattern = raw.trim();
+    if pattern.is_empty() {
+        return Err("rule_regex_empty");
     }
-    Some(sha256_hex(
-        format!("ya-merchant/1\0{normalized}").as_bytes(),
-    ))
+    if pattern.chars().count() > MAX_PATTERN_CHARS {
+        return Err("rule_regex_long");
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(PATTERN_SIZE_LIMIT)
+        .dfa_size_limit(PATTERN_SIZE_LIMIT * 10)
+        .build()
+        .map_err(|_| "rule_regex_invalid")
 }
 
-/// A hash is 64 lowercase hex digits.
-pub fn valid_merchant_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// A group member as a rule sees it: account, direction and the merchant hash
-/// of its description (never the description).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A group member as a rule sees it: account, direction and the normalized
+/// description (in memory only; it is never stored, logged or rendered).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RuleMember {
     pub account_id: String,
     pub direction: String,
-    pub merchant_hash: Option<String>,
+    pub description: Option<String>,
+}
+
+impl std::fmt::Debug for RuleMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuleMember")
+            .field("account_id", &self.account_id)
+            .field("direction", &self.direction)
+            .field(
+                "description",
+                &self.description.as_ref().map(|_| "(hidden)"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,59 +147,37 @@ pub struct SavedRule {
     pub last_used_at: Option<String>,
 }
 
-/// The scopes that explain a group, narrowest first: one account with one
-/// shared merchant hash, then that account; or one outflow and one inflow on
-/// two different accounts. Anything else has no rule scope yet.
-pub fn candidate_scopes(members: &[RuleMember]) -> Vec<Scope> {
+/// The scope a group has by default: its one account, or the directed pair.
+/// Anything else has no rule scope yet.
+pub fn default_scope(members: &[RuleMember]) -> Result<Scope, &'static str> {
     let mut accounts: Vec<&str> = members.iter().map(|m| m.account_id.as_str()).collect();
     accounts.sort();
     accounts.dedup();
     if members.is_empty() || accounts.iter().any(|a| a.is_empty()) {
-        return Vec::new();
+        return Err("rule_scope");
     }
     match (accounts.as_slice(), members) {
-        ([one], _) => {
-            let mut out = Vec::new();
-            let first = members[0].merchant_hash.as_deref();
-            if let Some(hash) =
-                first.filter(|_| members.iter().all(|m| m.merchant_hash.as_deref() == first))
-            {
-                out.push(Scope::AccountMerchant {
-                    account_id: one.to_string(),
-                    merchant_hash: hash.to_string(),
-                });
-            }
-            out.push(Scope::Account {
-                account_id: one.to_string(),
-            });
-            out
-        }
+        ([one], _) => Ok(Scope::Account {
+            account_id: one.to_string(),
+        }),
         ([_, _], [a, b]) => {
             let (out, inn) = match (a.direction.as_str(), b.direction.as_str()) {
                 ("outflow", "inflow") => (a, b),
                 ("inflow", "outflow") => (b, a),
-                _ => return Vec::new(),
+                _ => return Err("rule_scope"),
             };
-            vec![Scope::AccountPair {
+            Ok(Scope::AccountPair {
                 from: out.account_id.clone(),
                 to: inn.account_id.clone(),
-            }]
+            })
         }
-        _ => Vec::new(),
+        _ => Err("rule_scope"),
     }
 }
 
-/// The narrowest scope that explains a group.
-pub fn narrowest_scope(members: &[RuleMember]) -> Result<Scope, &'static str> {
-    candidate_scopes(members)
-        .into_iter()
-        .next()
-        .ok_or("rule_scope")
-}
-
 /// A stable rule id from what the rule says, so the same rule is never saved
-/// twice and two merchants on one card get two ids. Rules without a merchant
-/// keep the ids they had before merchant scopes existed.
+/// twice and two patterns on one account get two ids. Rules without a pattern
+/// keep the ids they had before description patterns existed.
 pub fn rule_id(
     entity_id: &str,
     recipe_id: &str,
@@ -187,9 +185,9 @@ pub fn rule_id(
     category_id: Option<&str>,
 ) -> String {
     let mut accounts = scope.accounts().join(">");
-    if let Some(hash) = scope.merchant_hash() {
+    if let Some(pattern) = scope.description_regex() {
         accounts.push('\0');
-        accounts.push_str(hash);
+        accounts.push_str(pattern);
     }
     instance_id(&sha256_hex(
         format!(
@@ -201,14 +199,23 @@ pub fn rule_id(
     ))
 }
 
-/// The rule a committed group explains, at the chosen scope (None: narrowest).
-/// A chosen scope must be one of the group's candidate scopes. Paychecks use
-/// recipe defaults instead.
+/// How the reviewer scoped a rule on the Make a rule form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeChoice<'a> {
+    /// The group's own account, or its account pair.
+    Default,
+    /// This account + a description pattern (single-account groups only).
+    Regex(&'a str),
+}
+
+/// The rule a committed group explains, at the chosen scope. A pattern must be
+/// valid and must match every member of the group it was made from, so the rule
+/// explains the verdict. Paychecks use recipe defaults instead.
 pub fn rule_from_group(
     entity_id: &str,
     recipe_id: &str,
     members: &[RuleMember],
-    scope: Option<&Scope>,
+    choice: ScopeChoice<'_>,
     category_id: Option<&str>,
     needs_category: bool,
     source_group_id: &str,
@@ -221,11 +228,22 @@ pub fn rule_from_group(
         return Err("rule_category");
     }
     let category_id = if needs_category { category_id } else { None };
-    let candidates = candidate_scopes(members);
-    let scope = match scope {
-        Some(wanted) if candidates.contains(wanted) => wanted.clone(),
-        Some(_) => return Err("rule_scope"),
-        None => candidates.into_iter().next().ok_or("rule_scope")?,
+    let scope = match (choice, default_scope(members)?) {
+        (ScopeChoice::Default, scope) => scope,
+        (ScopeChoice::Regex(raw), Scope::Account { account_id }) => {
+            let regex = compile_pattern(raw)?;
+            if !members
+                .iter()
+                .all(|m| m.description.as_deref().is_some_and(|d| regex.is_match(d)))
+            {
+                return Err("rule_regex_nomatch");
+            }
+            Scope::AccountRegex {
+                account_id,
+                description_regex: raw.trim().to_string(),
+            }
+        }
+        (ScopeChoice::Regex(_), _) => return Err("rule_scope"),
     };
     Ok(SavedRule {
         id: rule_id(entity_id, recipe_id, &scope, category_id),
@@ -248,47 +266,123 @@ pub enum RuleHit {
         rule_ids: Vec<String>,
         category_id: Option<String>,
     },
-    /// Matching rules name different categories. Nothing is pre-filled.
+    /// Matching rules name different categories. Nothing is pre-filled; the
+    /// categories they name are offered first in the picker.
     Conflict {
         rule_ids: Vec<String>,
+        categories: Vec<String>,
     },
 }
 
-/// Rules of the same recipe type whose scope is one of the group's candidate
-/// scopes. The narrowest scope with any matching rule decides: a narrower rule
-/// overrides a broader one even when they disagree. Rules at that same
-/// specificity that name different categories conflict.
-pub fn evaluate(rules: &[SavedRule], recipe_id: &str, members: &[RuleMember]) -> RuleHit {
-    for scope in candidate_scopes(members) {
-        let mut matching: Vec<&SavedRule> = rules
-            .iter()
-            .filter(|rule| rule.recipe_id == recipe_id && rule.scope == scope)
-            .collect();
-        if matching.is_empty() {
-            continue;
+/// The saved rules with their patterns compiled once. A stored pattern that no
+/// longer compiles never matches.
+pub struct RuleSet<'a> {
+    rules: Vec<(&'a SavedRule, Option<Regex>)>,
+}
+
+impl<'a> RuleSet<'a> {
+    pub fn new(rules: &'a [SavedRule]) -> Self {
+        Self {
+            rules: rules
+                .iter()
+                .map(|rule| {
+                    let regex = rule
+                        .scope
+                        .description_regex()
+                        .and_then(|pattern| compile_pattern(pattern).ok());
+                    (rule, regex)
+                })
+                .collect(),
         }
-        matching.sort_by(|a, b| a.id.cmp(&b.id));
-        let rule_ids: Vec<String> = matching.iter().map(|rule| rule.id.clone()).collect();
-        let mut categories: Vec<Option<&str>> = matching
-            .iter()
-            .map(|rule| rule.category_id.as_deref())
-            .collect();
-        categories.sort();
-        categories.dedup();
-        return match categories.as_slice() {
-            [one] => RuleHit::One {
-                rule_ids,
-                category_id: one.map(str::to_string),
-            },
-            _ => RuleHit::Conflict { rule_ids },
-        };
     }
-    RuleHit::None
+
+    /// Rules of the same recipe type that apply to the group. The narrowest
+    /// specificity with any matching rule decides: a pattern rule overrides an
+    /// account rule even when they disagree. Rules at that specificity that
+    /// name different categories conflict.
+    pub fn evaluate(&self, recipe_id: &str, members: &[RuleMember]) -> RuleHit {
+        let Ok(default) = default_scope(members) else {
+            return RuleHit::None;
+        };
+        let applies = |rule: &SavedRule, regex: &Option<Regex>| -> bool {
+            rule.recipe_id == recipe_id
+                && match (&rule.scope, &default) {
+                    (Scope::AccountPair { .. }, Scope::AccountPair { .. })
+                    | (Scope::Account { .. }, Scope::Account { .. }) => rule.scope == default,
+                    (
+                        Scope::AccountRegex { account_id, .. },
+                        Scope::Account {
+                            account_id: group_account,
+                        },
+                    ) => {
+                        account_id == group_account
+                            && regex.as_ref().is_some_and(|re| {
+                                members.iter().all(|m| {
+                                    m.description.as_deref().is_some_and(|d| re.is_match(d))
+                                })
+                            })
+                    }
+                    _ => false,
+                }
+        };
+        let matching: Vec<&SavedRule> = self
+            .rules
+            .iter()
+            .filter(|(rule, regex)| applies(rule, regex))
+            .map(|(rule, _)| *rule)
+            .collect();
+        let Some(best) = matching.iter().map(|r| r.scope.specificity()).max() else {
+            return RuleHit::None;
+        };
+        // A pair group only ever meets pair rules, so equal specificity means one kind.
+        let mut winners: Vec<&SavedRule> = matching
+            .into_iter()
+            .filter(|rule| rule.scope.specificity() == best)
+            .collect();
+        winners.sort_by(|a, b| a.id.cmp(&b.id));
+        decide(&winners)
+    }
+}
+
+/// One category (or none) is agreement; different ones are a conflict that
+/// lists each named category once, in rule id order.
+fn decide(winners: &[&SavedRule]) -> RuleHit {
+    let rule_ids: Vec<String> = winners.iter().map(|rule| rule.id.clone()).collect();
+    let mut distinct: Vec<Option<&str>> = Vec::new();
+    for rule in winners {
+        if !distinct.contains(&rule.category_id.as_deref()) {
+            distinct.push(rule.category_id.as_deref());
+        }
+    }
+    match distinct.as_slice() {
+        [one] => RuleHit::One {
+            rule_ids,
+            category_id: one.map(str::to_string),
+        },
+        _ => RuleHit::Conflict {
+            rule_ids,
+            categories: distinct
+                .iter()
+                .filter_map(|c| c.map(str::to_string))
+                .collect(),
+        },
+    }
 }
 
 /// Did a Commit use the rule's effect? Only then does it count as a hit.
 pub fn counts_as_hit(rule_category: Option<&str>, used_category: Option<&str>) -> bool {
     rule_category.is_none() || rule_category == used_category
+}
+
+/// The rules a Commit counts a hit for: of the rules that proposed the group,
+/// those whose category the reviewer used (a rule with no category effect
+/// always counts).
+pub fn hit_rule_ids(proposed: &[&SavedRule], used_category: Option<&str>) -> Vec<String> {
+    proposed
+        .iter()
+        .filter(|rule| counts_as_hit(rule.category_id.as_deref(), used_category))
+        .map(|rule| rule.id.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -301,36 +395,23 @@ mod tests {
         RuleMember {
             account_id: account.to_string(),
             direction: direction.to_string(),
-            merchant_hash: None,
+            description: None,
         }
     }
 
     fn shop(account: &str, description: &str) -> RuleMember {
         RuleMember {
-            merchant_hash: merchant_hash(description),
+            description: Some(normalize_description(description)),
             ..m(account, "outflow")
         }
     }
 
-    fn rule(recipe: &str, members: &[RuleMember], category: Option<&str>) -> SavedRule {
+    fn regex_rule(members: &[RuleMember], pattern: &str, category: &str) -> SavedRule {
         rule_from_group(
             "E",
-            recipe,
+            CARD_PURCHASE,
             members,
-            None,
-            category,
-            category.is_some(),
-            "G",
-        )
-        .expect("rule")
-    }
-
-    fn at(recipe: &str, members: &[RuleMember], scope: Scope, category: &str) -> SavedRule {
-        rule_from_group(
-            "E",
-            recipe,
-            members,
-            Some(&scope),
+            ScopeChoice::Regex(pattern),
             Some(category),
             true,
             "G",
@@ -338,158 +419,207 @@ mod tests {
         .expect("rule")
     }
 
-    fn whole(account: &str) -> Scope {
-        Scope::Account {
-            account_id: account.into(),
+    fn whole(members: &[RuleMember], category: &str) -> SavedRule {
+        rule_from_group(
+            "E",
+            CARD_PURCHASE,
+            members,
+            ScopeChoice::Default,
+            Some(category),
+            true,
+            "G",
+        )
+        .expect("rule")
+    }
+
+    fn hit(rules: &[SavedRule], recipe: &str, members: &[RuleMember]) -> RuleHit {
+        RuleSet::new(rules).evaluate(recipe, members)
+    }
+
+    fn category_of(hit: &RuleHit) -> Option<&str> {
+        match hit {
+            RuleHit::One { category_id, .. } => category_id.as_deref(),
+            _ => None,
         }
     }
 
     #[test]
-    fn normalization_ignores_case_and_spacing_and_hashes_one_way() {
+    fn normalization_ignores_case_and_spacing() {
         assert_eq!(
-            normalize_description("  Acme  GROCER\t#12 \n"),
-            "acme grocer #12"
+            normalize_description("  Acme  FUEL\t#12 \n"),
+            "acme fuel #12"
         );
-        let one = merchant_hash("ACME Grocer  #12").expect("hash");
-        assert_eq!(Some(one.clone()), merchant_hash("acme grocer #12"));
-        assert_eq!(Some(one.clone()), merchant_hash("\tAcme\u{a0}Grocer #12  "));
-        assert_ne!(Some(one.clone()), merchant_hash("acme grocer #13"));
-        assert!(valid_merchant_hash(&one));
-        assert!(!one.contains("acme") && !one.contains("grocer"));
-        assert_eq!(merchant_hash(" \t\n"), None);
-        assert_eq!(merchant_hash(""), None);
-        assert!(!valid_merchant_hash("ABC"));
-        assert!(!valid_merchant_hash(&one.to_uppercase()));
+        assert_eq!(normalize_description("Acme\u{a0}Fuel"), "acme fuel");
+        assert_eq!(normalize_description(" \t "), "");
     }
 
     #[test]
-    fn narrowest_scope_is_merchant_then_account_or_the_directed_pair() {
-        let hash = merchant_hash("Acme Grocer").expect("hash");
+    fn patterns_are_validated_and_bounded() {
+        assert!(compile_pattern("^acme fuel").is_ok());
+        assert!(compile_pattern("  ^ACME FUEL  ")
+            .expect("trimmed")
+            .is_match("acme fuel 77"));
+        assert_eq!(compile_pattern("").err(), Some("rule_regex_empty"));
+        assert_eq!(compile_pattern(" \t\n").err(), Some("rule_regex_empty"));
         assert_eq!(
-            candidate_scopes(&[shop("CARD", "ACME GROCER")]),
-            vec![
-                Scope::AccountMerchant {
-                    account_id: "CARD".into(),
-                    merchant_hash: hash
-                },
-                whole("CARD")
-            ]
+            compile_pattern("(unclosed").err(),
+            Some("rule_regex_invalid")
+        );
+        assert_eq!(compile_pattern("a{2,1}").err(), Some("rule_regex_invalid"));
+        assert_eq!(
+            compile_pattern("(?<=back)look").err(),
+            Some("rule_regex_invalid"),
+            "no look-around: linear time"
+        );
+        let at_cap = "a".repeat(MAX_PATTERN_CHARS);
+        assert!(compile_pattern(&at_cap).is_ok());
+        assert_eq!(
+            compile_pattern(&"a".repeat(MAX_PATTERN_CHARS + 1)).err(),
+            Some("rule_regex_long")
         );
         assert_eq!(
-            narrowest_scope(&[m("CARD", "outflow")]),
-            Ok(whole("CARD")),
-            "no description, whole account"
+            compile_pattern("(\\w{50}){50}").err(),
+            Some("rule_regex_invalid"),
+            "a pattern that compiles too large is refused"
+        );
+    }
+
+    #[test]
+    fn a_pattern_matches_across_store_numbers_without_case() {
+        let re = compile_pattern("^acme fuel").expect("regex");
+        for text in ["ACME FUEL 77", "Acme  Fuel 81", "acme fuel #9 anytown"] {
+            assert!(re.is_match(&normalize_description(text)), "{text}");
+        }
+        assert!(!re.is_match(&normalize_description("Acme Grocer 77")));
+    }
+
+    #[test]
+    fn the_default_scope_is_the_account_or_the_directed_pair() {
+        assert_eq!(
+            default_scope(&[m("CARD", "outflow")]),
+            Ok(Scope::Account {
+                account_id: "CARD".into()
+            })
         );
         assert_eq!(
-            candidate_scopes(&[shop("CARD", "Acme Grocer"), shop("CARD", "Acme Fuel")]),
-            vec![whole("CARD")],
-            "members of two merchants share only the account"
-        );
-        assert_eq!(
-            narrowest_scope(&[m("SAV", "inflow"), m("CHK", "outflow")]),
+            default_scope(&[m("SAV", "inflow"), m("CHK", "outflow")]),
             Ok(Scope::AccountPair {
                 from: "CHK".into(),
                 to: "SAV".into()
             })
         );
+        assert_eq!(default_scope(&[]), Err("rule_scope"));
         assert_eq!(
-            candidate_scopes(&[
-                RuleMember {
-                    merchant_hash: merchant_hash("x"),
-                    ..m("CHK", "outflow")
-                },
-                m("SAV", "inflow")
-            ])
-            .len(),
-            1,
-            "a pair never carries a merchant"
-        );
-        assert_eq!(narrowest_scope(&[]), Err("rule_scope"));
-        assert_eq!(
-            narrowest_scope(&[m("A", "outflow"), m("B", "outflow")]),
+            default_scope(&[m("A", "outflow"), m("B", "outflow")]),
             Err("rule_scope")
         );
         assert_eq!(
-            narrowest_scope(&[m("A", "outflow"), m("B", "inflow"), m("C", "inflow")]),
+            default_scope(&[m("A", "outflow"), m("B", "inflow"), m("C", "inflow")]),
             Err("rule_scope")
         );
-        assert_eq!(narrowest_scope(&[m("", "outflow")]), Err("rule_scope"));
+        assert_eq!(default_scope(&[m("", "outflow")]), Err("rule_scope"));
+        let pattern = Scope::AccountRegex {
+            account_id: "A".into(),
+            description_regex: "x".into(),
+        };
         assert!(
-            Scope::AccountMerchant {
-                account_id: "A".into(),
-                merchant_hash: "h".into()
-            }
-            .specificity()
-                > whole("A").specificity()
+            pattern.specificity()
+                > Scope::Account {
+                    account_id: "A".into()
+                }
+                .specificity()
         );
     }
 
     #[test]
     fn a_rule_comes_from_a_committed_group_at_a_chosen_scope() {
-        let group = [shop("CARD", "Acme Grocer")];
-        let narrow = rule(CARD_PURCHASE, &group, Some("GROC"));
-        assert!(is_ulid(&narrow.id), "{}", narrow.id);
-        assert_eq!(
-            narrow.scope.kind(),
-            "account_merchant",
-            "the default is the narrowest"
-        );
-        let broad = at(CARD_PURCHASE, &group, whole("CARD"), "GROC");
-        assert_eq!(broad.scope, whole("CARD"));
-        assert_ne!(narrow.id, broad.id);
-        assert_eq!(
+        let group = [shop("CARD", "Acme Fuel 77")];
+        let by_pattern = regex_rule(&group, "^acme fuel", "FUEL");
+        assert!(is_ulid(&by_pattern.id), "{}", by_pattern.id);
+        assert_eq!(by_pattern.scope.kind(), "account_regex");
+        assert_eq!(by_pattern.scope.description_regex(), Some("^acme fuel"));
+        let broad = whole(&group, "FUEL");
+        assert_eq!(broad.scope.kind(), "account");
+        assert_ne!(by_pattern.id, broad.id);
+        let stored = regex_rule(&group, "  ^acme fuel ", "FUEL");
+        assert_eq!(stored.id, by_pattern.id, "the pattern is stored trimmed");
+        assert_eq!(by_pattern.hits, 0);
+        // The pattern must explain the group it was made from, and be valid.
+        let err = |pattern: &str| {
             rule_from_group(
                 "E",
                 CARD_PURCHASE,
                 &group,
-                Some(&whole("OTHER")),
-                Some("GROC"),
+                ScopeChoice::Regex(pattern),
+                Some("C"),
                 true,
-                "G"
-            ),
-            Err("rule_scope"),
-            "a scope the group does not have"
-        );
+                "G",
+            )
+            .err()
+        };
+        assert_eq!(err("^acme grocer"), Some("rule_regex_nomatch"));
+        assert_eq!(err(""), Some("rule_regex_empty"));
+        assert_eq!(err("("), Some("rule_regex_invalid"));
+        assert_eq!(err(&"a".repeat(201)), Some("rule_regex_long"));
         assert_eq!(
             rule_from_group(
                 "E",
                 CARD_PURCHASE,
                 &[m("CARD", "outflow")],
-                Some(&narrow.scope),
-                Some("GROC"),
+                ScopeChoice::Regex("x"),
+                Some("C"),
                 true,
                 "G"
-            ),
-            Err("rule_scope"),
-            "no description, no merchant scope"
-        );
-        assert_eq!(narrow.category_id.as_deref(), Some("GROC"));
-        assert_eq!(narrow.hits, 0);
-        assert_eq!(
-            rule_from_group("E", CARD_PURCHASE, &group, None, None, true, "G"),
-            Err("rule_category")
-        );
-        assert_eq!(
-            rule_from_group("E", PAYCHECK, &[m("CHK", "inflow")], None, None, false, "G"),
-            Err("rule_recipe")
+            )
+            .err(),
+            Some("rule_regex_nomatch"),
+            "a group with no description cannot take a pattern"
         );
         assert_eq!(
             rule_from_group(
                 "E",
-                "no_such_recipe",
-                &[m("CHK", "inflow")],
-                None,
+                TRANSFER,
+                &[m("CHK", "outflow"), m("SAV", "inflow")],
+                ScopeChoice::Regex("x"),
                 None,
                 false,
                 "G"
-            ),
-            Err("rule_recipe")
+            )
+            .err(),
+            Some("rule_scope"),
+            "a pair takes no pattern"
+        );
+        assert_eq!(
+            rule_from_group(
+                "E",
+                CARD_PURCHASE,
+                &group,
+                ScopeChoice::Default,
+                None,
+                true,
+                "G"
+            )
+            .err(),
+            Some("rule_category")
+        );
+        assert_eq!(
+            rule_from_group(
+                "E",
+                PAYCHECK,
+                &[m("CHK", "inflow")],
+                ScopeChoice::Default,
+                None,
+                false,
+                "G"
+            )
+            .err(),
+            Some("rule_recipe")
         );
         let transfer = rule_from_group(
             "E",
             TRANSFER,
             &[m("CHK", "outflow"), m("SAV", "inflow")],
-            None,
+            ScopeChoice::Default,
             Some("IGNORED"),
             false,
             "G",
@@ -499,135 +629,218 @@ mod tests {
     }
 
     #[test]
-    fn rule_ids_differ_by_merchant_and_category_and_old_ids_hold() {
-        let a = rule(CARD_PURCHASE, &[shop("CARD", "Acme Grocer")], Some("GROC"));
-        let again = rule(
-            CARD_PURCHASE,
-            &[shop("CARD", "ACME   grocer")],
-            Some("GROC"),
-        );
-        let b = rule(CARD_PURCHASE, &[shop("CARD", "Acme Fuel")], Some("GROC"));
-        let c = rule(CARD_PURCHASE, &[shop("CARD", "Acme Grocer")], Some("DINE"));
-        assert_eq!(a.id, again.id, "same merchant, same rule");
-        assert_ne!(a.id, b.id, "two merchants on one card");
+    fn rule_ids_differ_by_pattern_and_category_and_old_ids_hold() {
+        let group = [shop("CARD", "Acme Fuel 77")];
+        let a = regex_rule(&group, "^acme fuel", "FUEL");
+        let b = regex_rule(&group, "acme", "FUEL");
+        let c = regex_rule(&group, "^acme fuel", "AUTO");
+        assert_ne!(a.id, b.id, "two patterns on one account");
         assert_ne!(a.id, c.id);
-        // An account-only rule keeps the id it had before merchant scopes.
-        let old = rule(CARD_PURCHASE, &[m("CARD", "outflow")], Some("GROC"));
-        assert_eq!(
-            old.id,
-            rule_id("E", CARD_PURCHASE, &whole("CARD"), Some("GROC"))
-        );
+        // Account and pair rules keep the ids they had in the first saved-rules slice.
+        let old = whole(&[m("CARD", "outflow")], "GROC");
         assert_eq!(
             old.id,
             instance_id(&sha256_hex(
                 b"ya-rule/1\0E\0card_purchase\0account\0CARD\0GROC"
             ))
         );
+        let pair = rule_from_group(
+            "E",
+            TRANSFER,
+            &[m("CHK", "outflow"), m("SAV", "inflow")],
+            ScopeChoice::Default,
+            None,
+            false,
+            "G",
+        )
+        .expect("pair");
+        assert_eq!(
+            pair.id,
+            instance_id(&sha256_hex(
+                b"ya-rule/1\0E\0transfer\0account_pair\0CHK>SAV\0"
+            ))
+        );
     }
 
     #[test]
-    fn evaluate_matches_recipe_and_exact_scope_only() {
-        let grocer = [shop("CARD", "Acme Grocer")];
+    fn evaluate_matches_recipe_account_and_pattern_only() {
+        let fuel = [shop("CARD", "Acme Fuel 77")];
         let rules = vec![
-            rule(CARD_PURCHASE, &grocer, Some("GROC")),
-            rule(TRANSFER, &[m("CHK", "outflow"), m("SAV", "inflow")], None),
+            regex_rule(&fuel, "^acme fuel", "FUEL"),
+            rule_from_group(
+                "E",
+                TRANSFER,
+                &[m("CHK", "outflow"), m("SAV", "inflow")],
+                ScopeChoice::Default,
+                None,
+                false,
+                "G",
+            )
+            .expect("pair"),
         ];
         assert_eq!(
-            evaluate(&rules, CARD_PURCHASE, &[shop("CARD", "acme  GROCER")]),
-            RuleHit::One {
-                rule_ids: vec![rules[0].id.clone()],
-                category_id: Some("GROC".into())
-            }
+            category_of(&hit(&rules, CARD_PURCHASE, &[shop("CARD", "ACME FUEL 81")])),
+            Some("FUEL")
         );
         assert_eq!(
-            evaluate(&rules, CARD_PURCHASE, &[shop("CARD", "Acme Fuel")]),
+            hit(&rules, CARD_PURCHASE, &[shop("CARD", "Acme Grocer")]),
             RuleHit::None
         );
         assert_eq!(
-            evaluate(&rules, CARD_PURCHASE, &[m("CARD", "outflow")]),
-            RuleHit::None
+            hit(&rules, CARD_PURCHASE, &[m("CARD", "outflow")]),
+            RuleHit::None,
+            "no description"
         );
         assert_eq!(
-            evaluate(&rules, CARD_PURCHASE, &[shop("CARD2", "Acme Grocer")]),
+            hit(&rules, CARD_PURCHASE, &[shop("CARD2", "Acme Fuel 77")]),
             RuleHit::None
         );
-        assert_eq!(evaluate(&rules, "recurring_bill", &grocer), RuleHit::None);
+        assert_eq!(hit(&rules, "recurring_bill", &fuel), RuleHit::None);
         assert!(matches!(
-            evaluate(&rules, TRANSFER, &[m("SAV", "inflow"), m("CHK", "outflow")]),
+            hit(&rules, TRANSFER, &[m("SAV", "inflow"), m("CHK", "outflow")]),
             RuleHit::One {
                 category_id: None,
                 ..
             }
         ));
         assert_eq!(
-            evaluate(&rules, TRANSFER, &[m("SAV", "outflow"), m("CHK", "inflow")]),
-            RuleHit::None,
-            "the reverse direction is another pair"
+            hit(&rules, TRANSFER, &[m("SAV", "outflow"), m("CHK", "inflow")]),
+            RuleHit::None
         );
+        // A group matches only when every member does.
+        let mixed = [shop("CARD", "Acme Fuel 77"), shop("CARD", "Acme Grocer")];
+        assert_eq!(hit(&rules, CARD_PURCHASE, &mixed), RuleHit::None);
     }
 
     #[test]
-    fn two_merchants_on_one_card_each_get_their_own_category() {
-        let grocer = [shop("CARD", "Acme Grocer")];
-        let fuel = [shop("CARD", "Acme Fuel")];
+    fn two_patterns_on_one_card_each_get_their_own_category() {
         let rules = vec![
-            rule(CARD_PURCHASE, &grocer, Some("GROC")),
-            rule(CARD_PURCHASE, &fuel, Some("FUEL")),
+            regex_rule(&[shop("CARD", "Acme Fuel 77")], "^acme fuel", "FUEL"),
+            regex_rule(&[shop("CARD", "Acme Grocer 12")], "^acme grocer", "GROC"),
         ];
-        assert!(matches!(
-            evaluate(&rules, CARD_PURCHASE, &grocer),
-            RuleHit::One { category_id: Some(ref c), .. } if c == "GROC"
-        ));
-        assert!(matches!(
-            evaluate(&rules, CARD_PURCHASE, &fuel),
-            RuleHit::One { category_id: Some(ref c), .. } if c == "FUEL"
-        ));
+        assert_eq!(
+            category_of(&hit(&rules, CARD_PURCHASE, &[shop("CARD", "ACME FUEL 81")])),
+            Some("FUEL")
+        );
+        assert_eq!(
+            category_of(&hit(
+                &rules,
+                CARD_PURCHASE,
+                &[shop("CARD", "acme grocer 3")]
+            )),
+            Some("GROC")
+        );
     }
 
     #[test]
-    fn a_narrower_rule_overrides_a_broader_one() {
-        let grocer = [shop("CARD", "Acme Grocer")];
-        let broad = at(CARD_PURCHASE, &grocer, whole("CARD"), "DINE");
-        let narrow = rule(CARD_PURCHASE, &grocer, Some("GROC"));
-        let hit = evaluate(&[broad.clone(), narrow.clone()], CARD_PURCHASE, &grocer);
+    fn a_narrower_pattern_rule_overrides_a_broader_account_rule() {
+        let fuel = [shop("CARD", "Acme Fuel 77")];
+        let broad = whole(&fuel, "DINE");
+        let narrow = regex_rule(&fuel, "^acme fuel", "FUEL");
+        let rules = vec![broad, narrow.clone()];
         assert_eq!(
-            hit,
+            hit(&rules, CARD_PURCHASE, &[shop("CARD", "Acme Fuel 81")]),
             RuleHit::One {
-                rule_ids: vec![narrow.id.clone()],
-                category_id: Some("GROC".into())
+                rule_ids: vec![narrow.id],
+                category_id: Some("FUEL".into())
             },
-            "the merchant rule wins and the broader rule does not conflict"
+            "the pattern rule wins and the broader rule does not conflict"
         );
-        // Another merchant on the card falls back to the whole-account rule.
-        assert!(matches!(
-            evaluate(&[broad, narrow], CARD_PURCHASE, &[shop("CARD", "Acme Fuel")]),
-            RuleHit::One { category_id: Some(ref c), .. } if c == "DINE"
-        ));
+        assert_eq!(
+            category_of(&hit(&rules, CARD_PURCHASE, &[shop("CARD", "Acme Bakery")])),
+            Some("DINE"),
+            "another store falls back to the whole-account rule"
+        );
     }
 
     #[test]
-    fn rules_at_the_same_specificity_that_disagree_conflict() {
-        let grocer = [shop("CARD", "Acme Grocer")];
-        let groc = rule(CARD_PURCHASE, &grocer, Some("GROC"));
-        let dine = rule(CARD_PURCHASE, &grocer, Some("DINE"));
-        let mut ids = vec![groc.id.clone(), dine.id.clone()];
+    fn rules_at_the_same_specificity_that_disagree_conflict_with_preferred_categories() {
+        let store = [shop("CARD", "Acme Store 12")];
+        let a = regex_rule(&store, "^acme store", "HOME");
+        let b = regex_rule(&store, "acme", "FOOD");
+        let c = regex_rule(&store, "store", "HOME");
+        let mut ids = vec![a.id.clone(), b.id.clone()];
         ids.sort();
-        assert_eq!(
-            evaluate(&[groc.clone(), dine], CARD_PURCHASE, &grocer),
-            RuleHit::Conflict { rule_ids: ids }
+        let RuleHit::Conflict {
+            rule_ids,
+            categories,
+        } = hit(
+            &[a.clone(), b.clone()],
+            CARD_PURCHASE,
+            &[shop("CARD", "ACME STORE 99")],
+        )
+        else {
+            panic!("expected a conflict");
+        };
+        assert_eq!(rule_ids, ids);
+        assert_eq!(categories.len(), 2);
+        assert!(
+            categories.contains(&"HOME".to_string()) && categories.contains(&"FOOD".to_string())
         );
-        let whole_a = at(CARD_PURCHASE, &grocer, whole("CARD"), "GROC");
-        let whole_b = at(CARD_PURCHASE, &grocer, whole("CARD"), "DINE");
+        // Three rules, two categories: each category is listed once.
+        let RuleHit::Conflict {
+            categories,
+            rule_ids,
+        } = hit(
+            &[a.clone(), b.clone(), c],
+            CARD_PURCHASE,
+            &[shop("CARD", "Acme Store 1")],
+        )
+        else {
+            panic!("expected a conflict");
+        };
+        assert_eq!((categories.len(), rule_ids.len()), (2, 3));
+        // The same at account level.
+        let w1 = whole(&store, "HOME");
+        let w2 = whole(&store, "FOOD");
         assert!(matches!(
-            evaluate(&[whole_a, whole_b], CARD_PURCHASE, &grocer),
+            hit(&[w1, w2], CARD_PURCHASE, &store),
             RuleHit::Conflict { .. }
         ));
-        let mut again = groc.clone();
-        again.id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
-        assert!(matches!(
-            evaluate(&[groc, again], CARD_PURCHASE, &grocer),
-            RuleHit::One { ref rule_ids, .. } if rule_ids.len() == 2
-        ));
+        // Agreeing rules are one hit; a narrower agreeing rule is not mixed with a broader one.
+        let agree = hit(
+            &[a.clone(), regex_rule(&store, "store", "HOME")],
+            CARD_PURCHASE,
+            &store,
+        );
+        assert!(matches!(agree, RuleHit::One { ref rule_ids, .. } if rule_ids.len() == 2));
+        let narrow_wins = hit(&[a, b, whole(&store, "ZZZ")], CARD_PURCHASE, &store);
+        assert!(
+            matches!(narrow_wins, RuleHit::Conflict { ref rule_ids, .. } if rule_ids.len() == 2),
+            "the account rule is not at the winning specificity"
+        );
+    }
+
+    #[test]
+    fn a_hit_goes_to_the_rules_that_proposed_the_category_used() {
+        let store = [shop("CARD", "Acme Store 12")];
+        let home = regex_rule(&store, "^acme store", "HOME");
+        let food = regex_rule(&store, "acme", "FOOD");
+        let other_home = regex_rule(&store, "store", "HOME");
+        let proposed = [&home, &food, &other_home];
+        let mut got = hit_rule_ids(&proposed, Some("HOME"));
+        got.sort();
+        let mut want = vec![home.id.clone(), other_home.id.clone()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(hit_rule_ids(&proposed, Some("FOOD")), vec![food.id.clone()]);
+        assert!(hit_rule_ids(&proposed, Some("OTHER")).is_empty());
+        assert!(hit_rule_ids(&proposed, None).is_empty());
+        let pair = rule_from_group(
+            "E",
+            TRANSFER,
+            &[m("CHK", "outflow"), m("SAV", "inflow")],
+            ScopeChoice::Default,
+            None,
+            false,
+            "G",
+        )
+        .expect("pair");
+        assert_eq!(
+            hit_rule_ids(&[&pair], None),
+            vec![pair.id.clone()],
+            "no category effect always counts"
+        );
     }
 
     #[test]
@@ -637,5 +850,14 @@ mod tests {
         assert!(counts_as_hit(Some("X"), Some("X")));
         assert!(!counts_as_hit(Some("X"), Some("Y")));
         assert!(!counts_as_hit(Some("X"), None));
+    }
+
+    #[test]
+    fn debug_output_hides_descriptions() {
+        let shown = format!("{:?}", shop("CARD", "Acme Fuel 77"));
+        assert!(
+            !shown.contains("acme") && !shown.contains("fuel"),
+            "{shown}"
+        );
     }
 }

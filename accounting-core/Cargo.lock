@@ -427,6 +427,7 @@ dependencies = [
  "accounting-recipes",
  "monarch-adapter",
  "paystub-adapter",
+ "regex",
  "rusqlite",
  "serde_json",
  "statement-adapter",
