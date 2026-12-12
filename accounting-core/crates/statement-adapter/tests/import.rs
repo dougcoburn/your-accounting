@@ -1025,7 +1025,7 @@ fn example_config_parses() {
 }
 
 #[test]
-fn hint_feed_config_round_trips_and_repoint_keeps_it() {
+fn hint_feed_config_round_trips_and_repoint_moves_only_account_hint_rows() {
     let tmp = Tmp::new("hint-config");
     let path = tmp.path().join("accounts.toml");
     let row = statement_adapter::ConfigAccount {
@@ -1082,17 +1082,15 @@ fn hint_feed_config_round_trips_and_repoint_keeps_it() {
     let (repointed, changed) =
         statement_adapter::repoint_config_text(&text, "01ARZ3NDEKTSV4RRFFQ69GACCT", "moved")
             .expect("repoint");
-    assert_eq!(changed, 1);
+    assert_eq!(changed, 2, "the account row and its hint row");
     assert!(repointed.contains("hint_feed_id"));
     assert!(repointed.contains("payroll = true"));
     fs::write(&path, &repointed).expect("write");
     let parsed = statement_adapter::load_config(&path).expect("repoint parses");
     assert_eq!(parsed.hint_account.len(), 2);
     assert_eq!(parsed.account[0].entity.as_deref(), Some("moved"));
-    assert_eq!(
-        parsed.hint_account[0].entity.as_deref(),
-        Some("example-household")
-    );
+    // The hint row for the moved account follows it; the payroll row stays.
+    assert_eq!(parsed.hint_account[0].entity.as_deref(), Some("moved"));
     assert_eq!(
         parsed.hint_account[1].entity.as_deref(),
         Some("example-household")
@@ -1216,6 +1214,30 @@ financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\n";
             .expect("no rows");
     assert_eq!((same.as_str(), none), (text, 0));
     assert!(statement_adapter::repoint_config_text(text, "x", "bad\"slug").is_err());
+}
+
+#[test]
+fn repoint_config_text_moves_hint_rows_but_not_payroll_rows() {
+    let text = "feed_id = \"01M8M07KSVA7BFX8QBENV0AE14\"\nfeed_name = \"Bank statements\"\n\
+hint_feed_id = \"01M8M07KSVA7BFX8QBENV0AE15\"\nhint_feed_name = \"Monarch hints\"\n\n\
+[[account]]\nbank = \"example\"\nkind = \"deposit\"\nkey = \"1234\"\n\
+financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+# Monarch names this account twice\n\
+[[hint_account]]\nlast4 = \"1234\" # printed last 4\n\
+financial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+[[hint_account]]\nlast4 = \"5678\"\nfinancial_account_id = \"01M8M07KSMJXR9M4MB33Y9V39M\"\nentity = \"example-household\"\n\n\
+[[hint_account]]\nlast4 = \"9999\"\nfinancial_account_id = \"01M8M07KT6RXKFDZQ9PEQDSKQQ\"\n\
+entity = \"example-household\"\n\n\
+[[hint_account]]\nname = \"Acme Corp Payroll\"\npayroll = true\nentity = \"example-household\"\n";
+    let (out, changed) =
+        statement_adapter::repoint_config_text(text, "01M8M07KSMJXR9M4MB33Y9V39M", "acme-llc")
+            .expect("repoint");
+    assert_eq!(changed, 3, "one account row and two hint rows");
+    let expected = text.replacen("entity = \"example-household\"", "entity = \"acme-llc\"", 3);
+    assert_eq!(out, expected);
+    // Another account's hint row and the payroll row keep their entity.
+    assert_eq!(out.matches("entity = \"example-household\"").count(), 2);
+    assert!(out.ends_with("payroll = true\nentity = \"example-household\"\n"));
 }
 
 /// October's statement moved to November (synthetic): September is on file,
