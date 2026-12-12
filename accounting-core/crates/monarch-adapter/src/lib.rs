@@ -15,8 +15,11 @@
 //!
 //! A later pull voids an observation only when that pull, for the same
 //! account, covers at least seven days on either side of the observation's
-//! date and the id is absent. A narrower export voids nothing. The void is
-//! the import-context tombstone (commit kind `import`, no kernel reversal).
+//! date and the id is absent. A narrower export voids nothing. Payroll rows
+//! share one cross-check account. Absence uses the Monarch account name in
+//! the payload, so a pull of one payroll account does not void another. The
+//! void is the import-context tombstone (commit kind `import`, no kernel
+//! reversal).
 //!
 //! The kernel must be opened with the observation-import participant.
 
@@ -91,6 +94,17 @@ pub struct ImportReport {
 
 struct ResolvedAccount {
     id: String,
+}
+
+/// JSON path of the Monarch account name. The kernel compares this label and
+/// does not learn the column.
+const SOURCE_ACCOUNT_PATH: &str = "$.columns.Account";
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ScopeKey {
+    account_id: String,
+    /// Empty for a financial account. The Monarch account name for payroll.
+    source_account: String,
 }
 
 struct AccountScope {
@@ -202,7 +216,7 @@ pub fn import_resolved_rows(
 
     let strategy = FeedIdStrategy;
     let mut rows = Vec::with_capacity(request.rows.len());
-    let mut scopes: BTreeMap<String, AccountScope> = BTreeMap::new();
+    let mut scopes: BTreeMap<ScopeKey, AccountScope> = BTreeMap::new();
     let mut payroll_rows = Vec::new();
     for row in request.rows {
         if row.payroll {
@@ -217,6 +231,7 @@ pub fn import_resolved_rows(
             &identity,
             &row.observation.occurred_date,
             false,
+            None,
         );
         rows.push(observation_input(identity, "USD", &row.observation, None));
     }
@@ -229,10 +244,21 @@ pub fn import_resolved_rows(
     };
     if let Some(account_id) = &existing_payroll {
         for row in &payroll_rows {
+            // A row with no account name must not join another payroll
+            // account's window. Parser rows always carry the column.
+            let Some(source) = row::source_account(&row.observation.payload_json) else {
+                continue;
+            };
             let identity = strategy
                 .identify(&row.observation.external_id, account_id)
                 .map_err(ImportError::Identity)?;
-            push_scope(&mut scopes, &identity, &row.observation.occurred_date, true);
+            push_scope(
+                &mut scopes,
+                &identity,
+                &row.observation.occurred_date,
+                true,
+                Some(source.as_str()),
+            );
         }
     }
     let voids = absent_ids(kernel, request.feed_id, &scopes)?;
@@ -420,18 +446,21 @@ pub fn add_observations(
 }
 
 fn push_scope(
-    scopes: &mut BTreeMap<String, AccountScope>,
+    scopes: &mut BTreeMap<ScopeKey, AccountScope>,
     identity: &FeedIdentity,
     occurred_date: &str,
     cross_check: bool,
+    source_account: Option<&str>,
 ) {
-    let scope = scopes
-        .entry(identity.financial_account_id.clone())
-        .or_insert_with(|| AccountScope {
-            present: HashSet::new(),
-            dates: Vec::new(),
-            cross_check,
-        });
+    let key = ScopeKey {
+        account_id: identity.financial_account_id.clone(),
+        source_account: source_account.unwrap_or("").to_string(),
+    };
+    let scope = scopes.entry(key).or_insert_with(|| AccountScope {
+        present: HashSet::new(),
+        dates: Vec::new(),
+        cross_check,
+    });
     scope.present.insert(identity.external_id.clone());
     scope.dates.push(occurred_date.to_string());
 }
@@ -484,17 +513,22 @@ fn observation_input(
 fn absent_ids(
     kernel: &Kernel,
     feed_id: &str,
-    scopes: &BTreeMap<String, AccountScope>,
+    scopes: &BTreeMap<ScopeKey, AccountScope>,
 ) -> Result<Vec<String>, ImportError> {
     let mut voids = Vec::new();
-    for (account_id, scope) in scopes {
+    for (key, scope) in scopes {
         let Some(coverage) = dates::span(scope.dates.iter().map(String::as_str)) else {
             continue;
         };
         let live = if scope.cross_check {
-            kernel.live_observations_for_cross_check(feed_id, account_id)
+            kernel.live_observations_for_cross_check_label(
+                feed_id,
+                &key.account_id,
+                SOURCE_ACCOUNT_PATH,
+                &key.source_account,
+            )
         } else {
-            kernel.live_observations_for_account(feed_id, account_id)
+            kernel.live_observations_for_account(feed_id, &key.account_id)
         }
         .map_err(ImportError::kernel)?;
         for obs in live {

@@ -166,6 +166,47 @@ fn payload(
     out
 }
 
+/// Monarch account name from a parsed payload, with surrounding spaces removed.
+/// Absence checks use this so payroll rows that share one cross-check account
+/// stay scoped to the account that produced them. `None` when the column is
+/// missing or blank.
+pub(crate) fn source_account(payload: &str) -> Option<String> {
+    const KEY: &str = "\"Account\":";
+    let start = payload.find(KEY)?;
+    let rest = payload[start + KEY.len()..].trim_start_matches(' ');
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let name = out.trim_matches(' ');
+                if name.is_empty() {
+                    return None;
+                }
+                return Some(name.to_string());
+            }
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
 /// Mark a parsed payload as the payroll cross-check role. The marker is the
 /// final key, so a source column cannot spoof it.
 pub fn mark_payroll(payload: &str) -> String {
@@ -440,6 +481,27 @@ mod tests {
         let payroll = interpret(8, &named).expect("payroll");
         assert_eq!(payroll.last4, None);
         assert_eq!(payroll.account_name, "Payroll Tracking");
+        assert_eq!(
+            source_account(&payroll.payload_json).as_deref(),
+            Some("Payroll Tracking")
+        );
+        assert_eq!(
+            source_account(&mark_payroll(&payroll.payload_json)).as_deref(),
+            Some("Payroll Tracking")
+        );
+        named[3] = "  Payroll A  ".to_string();
+        let padded = interpret(9, &named).expect("padded");
+        assert_eq!(
+            source_account(&padded.payload_json).as_deref(),
+            Some("Payroll A")
+        );
+        named[3] = "Payroll \"West\"".to_string();
+        let quoted = interpret(10, &named).expect("quoted");
+        assert_eq!(
+            source_account(&quoted.payload_json).as_deref(),
+            Some("Payroll \"West\"")
+        );
+        assert_eq!(source_account("{\"v\":1}"), None);
     }
 
     #[test]
