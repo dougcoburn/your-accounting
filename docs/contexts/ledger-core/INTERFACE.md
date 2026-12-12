@@ -6,7 +6,7 @@
 
 One entity database's books: reference rows (entity, parties, financial and ledger accounts), append-only events and postings, corrections, the commit seal, the numbered invariants no other context owns, the write freeze, the participant hook, and statement chain review (derived openings, balance mismatches, coverage gaps).
 
-**Code today:** crate `accounting-kernel`, module `v2` (`store.rs`, `chain.rs`, `participant.rs`, `doctor/`). Modules, not crates (ADR 0010, ADR 0016). `v2/contexts/` sits inside the same crate but belongs to other contexts.
+**Code today:** crate `accounting-kernel`, module `v2` (`store.rs`, `validator.rs`, `chain.rs`, `participant.rs`, `doctor/`). Settlement groups are `v2/settlement.rs` ([settlement](../settlement/INTERFACE.md)). Modules, not crates (ADR 0010, ADR 0016). `v2/contexts/` sits inside the same crate but belongs to other contexts.
 
 ## Owned terms (20)
 
@@ -14,7 +14,7 @@ Posting (= Line), Ledger account, Account type, Category, Superseded, Party, Par
 
 ## Published interface
 
-- **Write path** (KIS §3.1–§3.4, §3.9, §3.11): `open(path, clock, ids)`, `begin_transaction(expected_revision)`, `append_event(event, postings)` and `append_event_with` (payloads for participants), `correct_event` and `correct_event_with`, `commit`. Identical recipe retries are a no-op (§2.2).
+- **Write path** (KIS §3.1–§3.4, §3.9, §3.11): `open(path, clock, ids)`, `begin_transaction(expected_revision)`, `append_event(event, postings)` and `append_event_with` (payloads for participants), `correct_event` and `correct_event_with`, `commit`. Identical recipe retries are a no-op (§2.2). `commit` runs the commit validator before participant `validate` and before the `commits` row. `set_closed_month_check` installs the closed-month seam; the default reports nothing closed. U32 defines which months are closed.
 - **Reference writes:** `create_entity`, `create_party`, `add_party_alias`, `create_financial_account`, `create_ledger_account`, `ensure_cross_check_account`, `register_recipe`, `rename`.
 - **Participant hook** (KIS §3.14, ADR 0011): `ContextParticipant { stage, validate }` with a `ContextTx` that may only INSERT into its own tables.
 - **Write freeze** (§3.13): `record_write_freeze`, `clear_write_freeze`. The runner and checks are on the [doctor page](../doctor/INTERFACE.md).
@@ -50,7 +50,7 @@ As merged, the chain code is in the kernel crate (`v2/chain.rs`), not in an adap
 
 ## Out of scope
 
-Tags, observation, evidence and refund link semantics, feed and extractor formats, headings, paystubs, match hints, suggestion ranking, the registry, other entity databases, rate sources, viewer-relative presentation, screens. Settlement groups, obligations and claims are the settlement module (§3.3; U26, U32, not built).
+Tags, observation, evidence and refund link semantics, feed and extractor formats, headings, paystubs, match hints, suggestion ranking, the registry, other entity databases, rate sources, viewer-relative presentation, screens. Settlement groups are the settlement module (§3.3; draft, reconcile, and dissolve are built). Obligations, claims, and `assert_balance` remain U32.
 
 ## Load
 

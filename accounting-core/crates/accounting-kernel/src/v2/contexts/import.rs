@@ -1936,6 +1936,99 @@ fn subject_id(db: &Connection, table: &str, rowid: i64) -> Result<Option<String>
     }
 }
 
+pub(crate) struct ObservedLeg {
+    pub observation_id: String,
+    pub voided: bool,
+    pub current_posting_ids: Vec<String>,
+}
+
+/// Observations linked to `posting_id`, and each live observation's current postings.
+pub(crate) fn observed_legs(
+    conn: &Connection,
+    posting_id: &str,
+) -> Result<Vec<ObservedLeg>, Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT po.observation_id,
+                    EXISTS (SELECT 1 FROM observation_voids v WHERE v.observation_id = po.observation_id)
+             FROM posting_observations po
+             WHERE po.posting_id = ?1
+             ORDER BY po.observation_id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([posting_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })
+        .map_err(read_err)?;
+    let mut found = Vec::new();
+    for row in rows {
+        found.push(row.map_err(read_err)?);
+    }
+    drop(stmt);
+    let mut legs = Vec::with_capacity(found.len());
+    for (observation_id, voided) in found {
+        let current_posting_ids = if voided {
+            Vec::new()
+        } else {
+            current_interpreting_postings(conn, &observation_id)?
+        };
+        legs.push(ObservedLeg {
+            observation_id,
+            voided,
+            current_posting_ids,
+        });
+    }
+    Ok(legs)
+}
+
+fn current_interpreting_postings(
+    conn: &Connection,
+    observation_id: &str,
+) -> Result<Vec<String>, Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id FROM posting_observations po
+             JOIN journal_postings p ON p.id = po.posting_id
+             JOIN accounting_events e ON e.id = p.event_id
+             WHERE po.observation_id = ?1
+               AND e.superseded_by IS NULL
+               AND e.reverses_id IS NULL
+             ORDER BY p.id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([observation_id], |row| row.get(0))
+        .map_err(read_err)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row.map_err(read_err)?);
+    }
+    Ok(ids)
+}
+
+/// Whether `observation_id` links any posting in `posting_ids`.
+pub(crate) fn observation_links_any(
+    conn: &Connection,
+    observation_id: &str,
+    posting_ids: &[String],
+) -> Result<bool, Error> {
+    for posting_id in posting_ids {
+        let linked: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM posting_observations
+                 WHERE observation_id = ?1 AND posting_id = ?2",
+                params![observation_id, posting_id],
+                |row| row.get(0),
+            )
+            .map_err(read_err)?;
+        if linked > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn subject_sql(table: &str) -> Option<&'static str> {
     Some(match table {
         "evidence_deletions" => "SELECT id FROM evidence_deletions WHERE rowid = ?1",
