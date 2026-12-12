@@ -1632,6 +1632,103 @@ fn membership_keyed_heading_ref_is_written_as_given() {
 }
 
 #[test]
+fn import_monarch_hints_only_voids_with_complete_snapshot() {
+    let tmp = Tmp::new("hints-snapshot");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("import");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let created = mcp.call(
+        "create_account",
+        json!({
+            "entity": "example-household",
+            "name": "Pebble Checking",
+            "kind": "checking",
+            "last4": "2210",
+        }),
+    );
+    let account = created["account"]["financial_account_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        data.join("accounts.toml"),
+        format!(
+            "feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFEED\"\n\
+             feed_name = \"Bank statements\"\n\
+             hint_feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFE02\"\n\
+             hint_feed_name = \"Monarch hints\"\n\
+             \n[[hint_account]]\n\
+             last4 = \"2210\"\n\
+             financial_account_id = \"{account}\"\n\
+             entity = \"example-household\"\n"
+        ),
+    )
+    .unwrap();
+    let header = "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id";
+    let early = "2025-10-01,Early Shop (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-1.00,e-household,Casey Sample,Reviewed,2025-10-01 09:00:00,Rowan Checker,false,hintearly";
+    let mid = "2025-10-15,Middle Shop (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-2.00,e-household,Casey Sample,Reviewed,2025-10-15 09:00:00,Rowan Checker,false,hintmid";
+    let late = "2025-10-31,Late Shop (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-3.00,e-household,Casey Sample,Reviewed,2025-10-31 09:00:00,Rowan Checker,false,hintlate";
+    let all = root.join("all.csv");
+    let filtered = root.join("filtered.csv");
+    fs::write(
+        &all,
+        format!("# synthetic\n{header}\n{early}\n{mid}\n{late}\n"),
+    )
+    .unwrap();
+    fs::write(
+        &filtered,
+        format!("# synthetic\n{header}\n{early}\n{late}\n"),
+    )
+    .unwrap();
+    let all_path = all.to_str().unwrap();
+    let filtered_path = filtered.to_str().unwrap();
+
+    let first = mcp.call("import_monarch_hints", json!({ "path": all_path }));
+    assert_eq!(first["inserted"], 3);
+    // The default upload adds and updates only.
+    let narrowed = mcp.call("import_monarch_hints", json!({ "path": filtered_path }));
+    assert_eq!(narrowed["voided"], 0);
+    assert_eq!(narrowed["unchanged"], 2);
+    let restored = mcp.call("import_monarch_hints", json!({ "path": all_path }));
+    assert_eq!(restored["voided"], 0);
+    assert_eq!(restored["still_voided"], 0);
+    assert_eq!(restored["unchanged"], 3);
+
+    // The dry run reports the would-be void and writes nothing.
+    let plain = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": filtered_path, "dry_run": true }),
+    );
+    assert_eq!(plain["would_void"], 0);
+    let preview = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": filtered_path, "dry_run": true, "complete_snapshot": true }),
+    );
+    assert_eq!(preview["complete_snapshot"], true);
+    assert_eq!(preview["would_void"], 1);
+    let still = mcp.call("import_monarch_hints", json!({ "path": all_path }));
+    assert_eq!(still["unchanged"], 3);
+
+    let snapshot = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": filtered_path, "complete_snapshot": true }),
+    );
+    assert_eq!(snapshot["voided"], 1);
+    let again = mcp.call("import_monarch_hints", json!({ "path": all_path }));
+    assert_eq!(again["inserted"], 0);
+    assert_eq!(again["voided"], 0);
+    assert_eq!(again["still_voided"], 1);
+    let blob = again.to_string();
+    assert!(!blob.contains("Middle Shop"), "{blob}");
+    assert!(!blob.contains("2.00"), "{blob}");
+}
+
+#[test]
 fn import_monarch_hints_is_idempotent_and_names_no_merchant() {
     let tmp = Tmp::new("hints");
     let data = tmp.path().join("data");

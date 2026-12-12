@@ -996,6 +996,36 @@ impl Kernel {
         Ok(out)
     }
 
+    /// External ids on `feed_id` bound to `account_id` (a financial or a
+    /// cross-check account) that already carry a void tombstone. No source text.
+    pub fn voided_external_ids(
+        &self,
+        feed_id: &str,
+        account_id: &str,
+    ) -> Result<Vec<String>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT o.external_id
+                 FROM observations o
+                 WHERE o.feed_id = ?1
+                   AND (o.financial_account_id = ?2 OR o.cross_check_account_id = ?2)
+                   AND EXISTS (
+                     SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id
+                   )
+                 ORDER BY o.external_id",
+            )
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let rows = stmt
+            .query_map(params![feed_id, account_id], |row| row.get::<_, String>(0))
+            .map_err(|err| map_sql(err, SqlSite::Read))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| map_sql(err, SqlSite::Read))?);
+        }
+        Ok(out)
+    }
+
     pub fn observation_review_state(&self, observation_id: &str) -> Result<Option<String>, Error> {
         self.conn
             .query_row(

@@ -74,7 +74,7 @@ A voided identity is not revised and is not inserted again. Doug decided the rea
 
 ### Voids
 
-The adapter, not the kernel, decides absence. For each account in the pull, coverage is the min and max occurred date of that account's rows. An existing live observation on that feed and account is voided with reason `other` when its id is absent and the coverage includes `[occurred_date - 7 days, occurred_date + 7 days]`. The void is `void_observation`: an `observation_voids` row, commit kind `import`, no kernel reversal. Reason `other` is the existing closed set. A dedicated reason code is not added here.
+The adapter, not the kernel, decides absence. For each account in the pull, coverage is the min and max occurred date of that account's rows. An existing live observation on that feed and account is voided with reason `other` when its id is absent and the coverage includes `[occurred_date - 7 days, occurred_date + 7 days]`. The void is `void_observation`: an `observation_voids` row, commit kind `import`, no kernel reversal. Reason `other` is the existing closed set. A dedicated reason code is not added here. Amended: an ordinary upload never voids, because a filtered export is indistinguishable from a complete one by its date span. The adapter voids only when the caller states the file is a complete snapshot (`void_missing`), and the preview reports how many rows that would void first.
 
 ### Provisional transactions (decided 2026-11-28)
 

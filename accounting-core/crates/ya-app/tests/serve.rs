@@ -2431,7 +2431,20 @@ fn the_transactions_page_does_not_log_descriptions_or_amounts() {
 }
 
 fn upload_csv(app: &App, name: &str, csv: &str) -> Response {
+    upload_csv_with(app, name, csv, &[])
+}
+
+/// Like `upload_csv`, with extra plain form fields before the file.
+fn upload_csv_with(app: &App, name: &str, csv: &str, fields: &[(&str, &str)]) -> Response {
     let mut body = Vec::new();
+    for (field, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
     body.extend_from_slice(
         format!(
             "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/csv\r\n\r\n"
@@ -2446,6 +2459,125 @@ fn upload_csv(app: &App, name: &str, csv: &str) -> Response {
         Some(&format!("multipart/form-data; boundary={BOUNDARY}")),
         body,
     ))
+}
+
+#[test]
+fn a_filtered_monarch_upload_voids_nothing_and_a_complete_snapshot_is_opt_in() {
+    let tmp = Tmp::new("hints-snapshot");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let created = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Pebble Checking"),
+            ("kind", "checking"),
+            ("last4", "2210"),
+        ],
+    );
+    assert_eq!(created.status, 303, "{}", created.body_text());
+    let (_, kernel) = Registry::open(tmp.path())
+        .expect("registry")
+        .open_checked(&slug)
+        .expect("open");
+    let account = kernel.list_financial_accounts().expect("accounts")[0]
+        .id
+        .clone();
+    drop(kernel);
+    let mapped = post_form(
+        &app,
+        &format!("/e/{slug}/hint-mappings"),
+        &[
+            ("role", "last4"),
+            ("financial_account_id", &account),
+            ("name", ""),
+        ],
+    );
+    assert_eq!(mapped.status, 303, "{}", mapped.body_text());
+
+    let header = "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id";
+    let early = "2025-10-01,Early Shop (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-1.00,e-household,Casey Sample,Reviewed,2025-10-01 09:00:00,Rowan Checker,false,hintearly";
+    let mid = "2025-10-15,Middle Shop (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-2.00,e-household,Casey Sample,Reviewed,2025-10-15 09:00:00,Rowan Checker,false,hintmid";
+    let late = "2025-10-31,Late Shop (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-3.00,e-household,Casey Sample,Reviewed,2025-10-31 09:00:00,Rowan Checker,false,hintlate";
+    let original = format!("# synthetic\n{header}\n{early}\n{mid}\n{late}\n");
+    let filtered = format!("# synthetic\n{header}\n{early}\n{late}\n");
+
+    let first = upload_csv(&app, "all.csv", &original).body_text();
+    assert!(
+        first.contains("Imported 3 new, 0 revised, 0 unchanged, 0 voided."),
+        "{first}"
+    );
+    // An ordinary filtered upload voids nothing.
+    let narrowed = upload_csv(&app, "filtered.csv", &filtered).body_text();
+    assert!(
+        narrowed.contains("Imported 0 new, 0 revised, 2 unchanged, 0 voided."),
+        "{narrowed}"
+    );
+    let restored = upload_csv(&app, "all.csv", &original).body_text();
+    assert!(
+        restored.contains("Imported 0 new, 0 revised, 3 unchanged, 0 voided."),
+        "{restored}"
+    );
+    assert!(!restored.contains("left voided"), "{restored}");
+    let page = get(&app, &format!("/e/{slug}/transactions")).body_text();
+    assert!(page.contains("Middle Shop (fictional)"), "{page}");
+    assert!(!page.contains("Voided"), "{page}");
+
+    // The form offers the opt-in as a plain checkbox and a preview button.
+    let form = get(&app, "/hints").body_text();
+    assert!(form.contains("name=\"complete_snapshot\""), "{form}");
+    assert!(form.contains("value=\"preview\""), "{form}");
+
+    // A preview with the box ticked reports the void and writes nothing.
+    let preview = upload_csv_with(
+        &app,
+        "filtered.csv",
+        &filtered,
+        &[("complete_snapshot", "1"), ("action", "preview")],
+    )
+    .body_text();
+    assert!(preview.contains("would void 1 stored rows"), "{preview}");
+    assert!(!preview.contains("Middle Shop"), "{preview}");
+    let plain_preview =
+        upload_csv_with(&app, "filtered.csv", &filtered, &[("action", "preview")]).body_text();
+    assert!(
+        plain_preview.contains("An ordinary import voids nothing."),
+        "{plain_preview}"
+    );
+    let unchanged = get(&app, &format!("/e/{slug}/transactions")).body_text();
+    assert!(!unchanged.contains("Voided"), "{unchanged}");
+
+    // Only the explicit opt-in voids.
+    let snapshot = upload_csv_with(
+        &app,
+        "filtered.csv",
+        &filtered,
+        &[("complete_snapshot", "1")],
+    )
+    .body_text();
+    assert!(
+        snapshot.contains("Imported 0 new, 0 revised, 2 unchanged, 1 voided."),
+        "{snapshot}"
+    );
+    let voided = get(&app, &format!("/e/{slug}/transactions")).body_text();
+    assert!(voided.contains("Voided"), "{voided}");
+
+    // Uploading the full file again does not error and says the row stays voided.
+    let again = upload_csv(&app, "all.csv", &original);
+    assert_eq!(again.status, 200, "{}", again.body_text());
+    let again_html = again.body_text();
+    assert!(
+        again_html.contains(
+            "Imported 0 new, 0 revised, 3 unchanged, 0 voided. 1 already voided and left voided."
+        ),
+        "{again_html}"
+    );
+    for secret in ["Middle Shop", "Early Shop", "2.00"] {
+        assert!(
+            !again_html.contains(secret),
+            "{secret} leaked: {again_html}"
+        );
+    }
 }
 
 #[test]

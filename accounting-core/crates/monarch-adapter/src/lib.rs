@@ -13,10 +13,13 @@
 //! configured name with no last 4 is stored as a payroll cross-check
 //! observation and is not posted.
 //!
-//! A later pull voids an observation only when that pull, for the same
-//! account, covers at least seven days on either side of the observation's
-//! date and the id is absent. A narrower export voids nothing. The void is
-//! the import-context tombstone (commit kind `import`, no kernel reversal).
+//! An ordinary upload only adds and updates; it never voids. A caller that
+//! knows the file is a complete snapshot opts in with `void_missing`. Then a
+//! pull voids an observation only when it, for the same account, covers at
+//! least seven days on either side of the observation's date and the id is
+//! absent. The void is the import-context tombstone (commit kind `import`, no
+//! kernel reversal). A voided identity that reappears stays voided (ADR 0012,
+//! U42 is the explicit restore); the report counts it in `still_voided`.
 //!
 //! The kernel must be opened with the observation-import participant.
 
@@ -48,6 +51,10 @@ pub struct ImportRequest<'a> {
     /// Monarch account name, with no last 4, that binds to the payroll
     /// cross-check role. `None` leaves a name-only account unmapped.
     pub payroll_cross_check_name: Option<&'a str>,
+    /// Treat the file as a complete snapshot: void stored rows of the same
+    /// accounts that are absent from it and sit inside its coverage. Off by
+    /// default; a partial or filtered export must never void anything.
+    pub void_missing: bool,
 }
 
 /// A financial-movement observation already bound to one account.
@@ -84,6 +91,9 @@ pub struct ImportReport {
     pub revised: u32,
     pub unchanged: u32,
     pub voided: u32,
+    /// Rows in this import whose identity was voided earlier. They stay
+    /// voided (ADR 0012); the owner has to know.
+    pub still_voided: u32,
     pub observation_ids: Vec<String>,
     pub noop: bool,
     pub seq: i64,
@@ -124,6 +134,19 @@ pub struct ResolvedImport<'a> {
     pub feed_name: &'a str,
     pub expected_revision: i64,
     pub rows: &'a [ResolvedRow],
+    /// Void stored rows of the same accounts that are absent from `rows` and
+    /// inside their coverage. Off for an ordinary upload, which only adds and
+    /// updates.
+    pub void_missing: bool,
+}
+
+/// What an import would do to rows already stored. Writes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoidPreview {
+    /// Live rows a complete-snapshot import would void.
+    pub would_void: u32,
+    /// Rows in the import that were voided earlier and stay voided.
+    pub still_voided: u32,
 }
 
 /// Parse a Monarch CSV into unbound rows. A fault names a row and a column.
@@ -202,7 +225,6 @@ pub fn import_resolved_rows(
 
     let strategy = FeedIdStrategy;
     let mut rows = Vec::with_capacity(request.rows.len());
-    let mut scopes: BTreeMap<String, AccountScope> = BTreeMap::new();
     let mut payroll_rows = Vec::new();
     for row in request.rows {
         if row.payroll {
@@ -212,30 +234,15 @@ pub fn import_resolved_rows(
         let identity = strategy
             .identify(&row.observation.external_id, &row.financial_account_id)
             .map_err(ImportError::Identity)?;
-        push_scope(
-            &mut scopes,
-            &identity,
-            &row.observation.occurred_date,
-            false,
-        );
         rows.push(observation_input(identity, "USD", &row.observation, None));
     }
-    let existing_payroll = if payroll_rows.is_empty() {
-        None
+    let scopes = scopes_for(kernel, request.rows)?;
+    let still_voided = still_voided_count(kernel, request.feed_id, &scopes)?;
+    let voids = if request.void_missing {
+        absent_ids(kernel, request.feed_id, &scopes)?
     } else {
-        kernel
-            .cross_check_account_id("payroll")
-            .map_err(ImportError::kernel)?
+        Vec::new()
     };
-    if let Some(account_id) = &existing_payroll {
-        for row in &payroll_rows {
-            let identity = strategy
-                .identify(&row.observation.external_id, account_id)
-                .map_err(ImportError::Identity)?;
-            push_scope(&mut scopes, &identity, &row.observation.occurred_date, true);
-        }
-    }
-    let voids = absent_ids(kernel, request.feed_id, &scopes)?;
     let mut tx = kernel
         .begin_transaction(Some(request.expected_revision))
         .map_err(ImportError::kernel)?;
@@ -283,7 +290,26 @@ pub fn import_resolved_rows(
         data_rows,
         &imported,
         voids.len(),
+        still_voided,
     ))
+}
+
+/// What `import_resolved_rows` would void, and what already-voided rows it
+/// would leave voided. Reads only.
+pub fn preview_void(
+    kernel: &Kernel,
+    request: &ResolvedImport<'_>,
+) -> Result<VoidPreview, ImportError> {
+    let scopes = scopes_for(kernel, request.rows)?;
+    let would_void = if request.void_missing {
+        absent_ids(kernel, request.feed_id, &scopes)?.len()
+    } else {
+        0
+    };
+    Ok(VoidPreview {
+        would_void: u32::try_from(would_void).unwrap_or(u32::MAX),
+        still_voided: still_voided_count(kernel, request.feed_id, &scopes)?,
+    })
 }
 
 /// Import `request.csv`. A parse fault or an account that is not exactly one
@@ -331,6 +357,7 @@ pub fn import_monarch_csv(
             feed_name: request.feed_name,
             expected_revision: request.expected_revision,
             rows: &financial,
+            void_missing: request.void_missing,
         },
     )
 }
@@ -387,6 +414,12 @@ pub fn add_observations(
     } else {
         Vec::new()
     };
+    let still_voided = kernel
+        .voided_external_ids(request.feed_id, request.financial_account_id)
+        .map_err(ImportError::kernel)?
+        .iter()
+        .filter(|id| present.contains(*id))
+        .count();
     let mut tx = kernel
         .begin_transaction(Some(request.expected_revision))
         .map_err(ImportError::kernel)?;
@@ -416,7 +449,66 @@ pub fn add_observations(
         data_rows,
         &imported,
         voids.len(),
+        u32::try_from(still_voided).unwrap_or(u32::MAX),
     ))
+}
+
+/// Per-account scope of the rows: which ids are present and their dates.
+/// Payroll rows join the existing payroll cross-check account, if any.
+fn scopes_for(
+    kernel: &Kernel,
+    resolved: &[ResolvedRow],
+) -> Result<BTreeMap<String, AccountScope>, ImportError> {
+    let strategy = FeedIdStrategy;
+    let mut scopes: BTreeMap<String, AccountScope> = BTreeMap::new();
+    let mut payroll_rows = Vec::new();
+    for row in resolved {
+        if row.payroll {
+            payroll_rows.push(row);
+            continue;
+        }
+        let identity = strategy
+            .identify(&row.observation.external_id, &row.financial_account_id)
+            .map_err(ImportError::Identity)?;
+        push_scope(
+            &mut scopes,
+            &identity,
+            &row.observation.occurred_date,
+            false,
+        );
+    }
+    if payroll_rows.is_empty() {
+        return Ok(scopes);
+    }
+    let existing = kernel
+        .cross_check_account_id("payroll")
+        .map_err(ImportError::kernel)?;
+    if let Some(account_id) = &existing {
+        for row in payroll_rows {
+            let identity = strategy
+                .identify(&row.observation.external_id, account_id)
+                .map_err(ImportError::Identity)?;
+            push_scope(&mut scopes, &identity, &row.observation.occurred_date, true);
+        }
+    }
+    Ok(scopes)
+}
+
+fn still_voided_count(
+    kernel: &Kernel,
+    feed_id: &str,
+    scopes: &BTreeMap<String, AccountScope>,
+) -> Result<u32, ImportError> {
+    let mut count = 0usize;
+    for (account_id, scope) in scopes {
+        count += kernel
+            .voided_external_ids(feed_id, account_id)
+            .map_err(ImportError::kernel)?
+            .iter()
+            .filter(|id| scope.present.contains(*id))
+            .count();
+    }
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 fn push_scope(
@@ -517,6 +609,7 @@ fn empty_report(feed_id: &str, data_rows: u32, seq: i64) -> ImportReport {
         revised: 0,
         unchanged: 0,
         voided: 0,
+        still_voided: 0,
         observation_ids: Vec::new(),
         noop: true,
         seq,
@@ -529,6 +622,7 @@ fn finish(
     data_rows: u32,
     imported: &accounting_kernel::v2::ImportOutcome,
     voided: usize,
+    still_voided: u32,
 ) -> ImportReport {
     let unchanged = u32::try_from(imported.observation_ids.len())
         .unwrap_or(u32::MAX)
@@ -541,6 +635,7 @@ fn finish(
         revised: imported.revised,
         unchanged,
         voided: u32::try_from(voided).unwrap_or(u32::MAX),
+        still_voided,
         observation_ids: imported.observation_ids.clone(),
         noop: sealed.noop,
         seq: sealed.seq,

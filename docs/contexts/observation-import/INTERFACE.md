@@ -43,7 +43,7 @@ Ledger-core: the participant hook (`ContextTx`, INSERT-only into this context's 
 - INV-014: source facts stay. `observations` is append-only. Revisions append.
 - A void tombstones the observation and ends its live links. It never reverses a kernel event. A line that loses its only live link reads Expected.
 - A voided identity stays voided when the same row reappears. There is no auto-restore (U42 is the explicit restore, not built).
-- The adapter decides absence. Monarch voids need a pull covering ±7 days. Statement import never voids.
+- The adapter decides absence. An ordinary Monarch upload only adds and updates and never voids. A complete-snapshot upload (explicit opt-in) voids rows it leaves out, and only where its pull covers ±7 days. Statement import never voids.
 - Payroll cross-check rows are stored, never posted.
 - This context posts no kernel events. Provisional events (U41) are not built.
 - Errors name columns, ids and codes, not descriptions or amounts.
