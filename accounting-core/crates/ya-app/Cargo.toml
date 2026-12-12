@@ -14,6 +14,7 @@ paystub-adapter = { path = "../paystub-adapter" }
 statement-adapter = { path = "../statement-adapter" }
 accounting-recipes = { path = "../accounting-recipes" }
 regex = "1"
+sha2 = "0.10"
 
 [lints]
 workspace = true

@@ -2757,6 +2757,184 @@ fn subject_sql(table: &str) -> Option<&'static str> {
     })
 }
 
+/// One hint-feed observation for the review gate. No description, amount or payload.
+/// external_id is the feed's own row id (the Monarch Id), which the gate hashes
+/// into a key row ref in memory and never prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateHintRow {
+    pub id: String,
+    pub external_id: String,
+    pub occurred_date: String,
+    pub voided: bool,
+}
+
+/// A settlement group's recipe and instance id, in any state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateGroupRow {
+    pub group_id: String,
+    pub recipe_id: String,
+    pub recipe_instance_id: Option<String>,
+}
+
+/// One journal line of an event effective in the gated month, for the
+/// append-only digest. It stays in memory; the gate prints counts only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateEventLine {
+    pub event_id: String,
+    pub effective_date: String,
+    pub ledger_account_id: String,
+    pub side: String,
+    pub amount_minor: i64,
+    pub currency: String,
+}
+
+/// Rows the review gate (slice 9) reads beside the worklist and the hint join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewGateFacts {
+    pub hint_rows: Vec<GateHintRow>,
+    pub groups: Vec<GateGroupRow>,
+    /// Reversal events effective in the month.
+    pub reversals: i64,
+    /// Reversals in the month whose original is not marked superseded.
+    pub reversals_not_superseded: i64,
+    /// Events whose lines do not balance per currency (any month).
+    pub unbalanced_events: i64,
+    pub month_event_lines: Vec<GateEventLine>,
+    /// (seq, commit id) in seq order.
+    pub commits: Vec<(i64, String)>,
+}
+
+/// Load the review gate's rows for month (YYYY-MM). Hint feed ids that are not
+/// ULIDs are ignored; with none, hint_rows is empty. This read writes nothing.
+pub fn review_gate_facts(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    month: &str,
+) -> Result<ReviewGateFacts, Error> {
+    let ids: Vec<&str> = hint_feed_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_ulid(id))
+        .collect();
+    let conn = kernel.connection();
+    let mut hint_rows = Vec::new();
+    if !ids.is_empty() {
+        let marks = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT o.id, c.external_id, c.occurred_date,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id
+                    ) THEN 1 ELSE 0 END
+             FROM observations o
+             JOIN observation_current c ON c.id = o.id
+             WHERE o.feed_id IN ({marks}) AND o.corroborates_id IS NULL
+             ORDER BY o.id"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(read_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(ids), |row| {
+                let voided: i64 = row.get(3)?;
+                Ok(GateHintRow {
+                    id: row.get(0)?,
+                    external_id: row.get(1)?,
+                    occurred_date: row.get(2)?,
+                    voided: voided != 0,
+                })
+            })
+            .map_err(read_err)?;
+        for row in rows {
+            hint_rows.push(row.map_err(read_err)?);
+        }
+    }
+    let mut groups = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, recipe_id, recipe_instance_id FROM settlement_groups ORDER BY id")
+            .map_err(read_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(GateGroupRow {
+                    group_id: row.get(0)?,
+                    recipe_id: row.get(1)?,
+                    recipe_instance_id: row.get(2)?,
+                })
+            })
+            .map_err(read_err)?;
+        for row in rows {
+            groups.push(row.map_err(read_err)?);
+        }
+    }
+    let pattern = format!("{month}-%");
+    let (reversals, reversals_not_superseded) = conn
+        .query_row(
+            "SELECT count(*), coalesce(sum(o.superseded_by IS NULL), 0)
+             FROM accounting_events r
+             JOIN accounting_events o ON o.id = r.reverses_id
+             WHERE r.effective_date LIKE ?1",
+            [&pattern],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .map_err(read_err)?;
+    let unbalanced_events = conn
+        .query_row(
+            "SELECT count(DISTINCT event_id) FROM doctor_unbalanced_events",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(read_err)?;
+    let mut month_event_lines = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.id, e.effective_date, p.ledger_account_id, p.side, p.amount_minor,
+                        p.currency
+                 FROM accounting_events e
+                 JOIN journal_postings p ON p.event_id = e.id
+                 WHERE e.effective_date LIKE ?1
+                 ORDER BY e.id, p.rowid",
+            )
+            .map_err(read_err)?;
+        let rows = stmt
+            .query_map([&pattern], |row| {
+                Ok(GateEventLine {
+                    event_id: row.get(0)?,
+                    effective_date: row.get(1)?,
+                    ledger_account_id: row.get(2)?,
+                    side: row.get(3)?,
+                    amount_minor: row.get(4)?,
+                    currency: row.get(5)?,
+                })
+            })
+            .map_err(read_err)?;
+        for row in rows {
+            month_event_lines.push(row.map_err(read_err)?);
+        }
+    }
+    let mut commits = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT seq, id FROM commits ORDER BY seq")
+            .map_err(read_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(read_err)?;
+        for row in rows {
+            commits.push(row.map_err(read_err)?);
+        }
+    }
+    Ok(ReviewGateFacts {
+        hint_rows,
+        groups,
+        reversals,
+        reversals_not_superseded,
+        unbalanced_events,
+        month_event_lines,
+        commits,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

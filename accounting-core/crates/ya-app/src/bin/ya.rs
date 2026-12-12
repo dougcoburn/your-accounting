@@ -10,6 +10,11 @@
 //! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`: each account
 //!   section goes to the entity that owns its mapped account; `--entity` is the
 //!   default for rows written without an entity.
+//! - `ya review-gate --key <key.json> [--json] [--baseline-out <file>]
+//!   [--after-reimport <file>] [--after-next-month <file>]`: the slice 9 gate
+//!   against a counts-only `ya-review-key/1` key. Reads the books, never writes
+//!   them. Prints counts, key group ids and failure classes only. Exit 0 pass,
+//!   1 fail or error, 2 incomplete (G6 or G8 had no baseline).
 
 use std::env;
 use std::path::PathBuf;
@@ -21,10 +26,12 @@ use ya_app::http::{bind, serve};
 use ya_app::intake::Roots;
 use ya_app::mcp::Server;
 use ya_app::registry::Registry;
+use ya_app::review_gate;
 use ya_app::routing::{import_routed, SectionStatus};
+use ya_app::service::Books;
 use ya_app::web::App;
 
-const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...";
+const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
 const DEFAULT_PORT: u16 = 5170;
 
 fn main() -> ExitCode {
@@ -34,6 +41,7 @@ fn main() -> ExitCode {
         Some("serve") => serve_cmd(args.collect()),
         Some("mcp") => mcp_cmd(args.collect()),
         Some("import-statements") => import(args.collect()),
+        Some("review-gate") => review_gate_cmd(args.collect()),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(1)
@@ -272,4 +280,98 @@ fn import(args: Vec<String>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[derive(Default)]
+struct GateArgs {
+    key: Option<PathBuf>,
+    json: bool,
+    baseline_out: Option<PathBuf>,
+    after_reimport: Option<PathBuf>,
+    after_next_month: Option<PathBuf>,
+}
+
+fn gate_args(args: Vec<String>) -> Option<GateArgs> {
+    let mut out = GateArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let slot = match arg.as_str() {
+            "--json" => {
+                out.json = true;
+                continue;
+            }
+            "--key" => &mut out.key,
+            "--baseline-out" => &mut out.baseline_out,
+            "--after-reimport" => &mut out.after_reimport,
+            "--after-next-month" => &mut out.after_next_month,
+            _ => return None,
+        };
+        *slot = Some(PathBuf::from(iter.next()?));
+    }
+    out.key.is_some().then_some(out)
+}
+
+/// Counts only: a read error names the file role, never a path or a value.
+fn read_baseline(
+    path: Option<&PathBuf>,
+    role: &str,
+) -> Result<Option<review_gate::Baseline>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| format!("column={role}: cannot read the baseline file"))?;
+    review_gate::parse_baseline(&text)
+        .map(Some)
+        .map_err(|err| format!("column={role}: {}", err.message))
+}
+
+fn review_gate_cmd(args: Vec<String>) -> ExitCode {
+    let Some(args) = gate_args(args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    };
+    let Ok(text) = std::fs::read_to_string(args.key.as_ref().expect("key")) else {
+        eprintln!("column=key: cannot read the key file");
+        return ExitCode::from(1);
+    };
+    let key = match review_gate::parse_key(&text) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let (reimport, next_month) = match (
+        read_baseline(args.after_reimport.as_ref(), "after_reimport"),
+        read_baseline(args.after_next_month.as_ref(), "after_next_month"),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(err), _) | (_, Err(err)) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let books = Books::new(data_dir());
+    let input = match review_gate::collect(&books, &key.month) {
+        Ok(input) => input,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    let report = review_gate::evaluate(&key, &input, reimport.as_ref(), next_month.as_ref());
+    if let Some(path) = &args.baseline_out {
+        let baseline = review_gate::baseline_to_json(&review_gate::baseline(&key, &input));
+        if std::fs::write(path, format!("{baseline:#}\n")).is_err() {
+            eprintln!("column=baseline_out: cannot write the baseline file");
+            return ExitCode::from(1);
+        }
+    }
+    if args.json {
+        println!("{:#}", review_gate::to_json(&report));
+    } else {
+        print!("{}", review_gate::render_text(&report));
+    }
+    ExitCode::from(report.exit_code())
 }

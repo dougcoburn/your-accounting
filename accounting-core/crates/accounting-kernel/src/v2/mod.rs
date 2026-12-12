@@ -31,15 +31,16 @@ pub use chain::{
 };
 pub use contexts::{
     hint_join, match_observations, observation_descriptions, observation_links,
-    recipe_instance_ids, register_hint_feed_check, review_command_facts, worklist_counts,
-    worklist_facts, AmbiguousHintTie, DraftGroupFact, DraftMemberRow, DraftParticipant, EventFact,
-    EventLineFact, EvidenceRecord, EvidenceTarget, GroupLegFact, HintFeedPostingCheck, HintJoin,
-    HintJoinCounts, ImportBatch, ImportOutcome, JoinedHint, MatchObservation, NewEvidence, NewFeed,
+    recipe_instance_ids, register_hint_feed_check, review_command_facts, review_gate_facts,
+    worklist_counts, worklist_facts, AmbiguousHintTie, DraftGroupFact, DraftMemberRow,
+    DraftParticipant, EventFact, EventLineFact, EvidenceRecord, EvidenceTarget, GateEventLine,
+    GateGroupRow, GateHintRow, GroupLegFact, HintFeedPostingCheck, HintJoin, HintJoinCounts,
+    ImportBatch, ImportOutcome, JoinedHint, MatchObservation, NewEvidence, NewFeed,
     ObservationImport, ObservationInput, ObservationLink, ObservationStanding, ReconciledGroupRow,
-    ReconciledLink, ReviewCommandFacts, WorklistCounts, WorklistFacts, WorklistObservation,
-    WorklistStamp, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH, CHECK_HINT_FEED_POSTED,
-    CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED as CHECK_IMPORT_UNSEALED, HINT_JOIN_WINDOW_DAYS,
-    OBSERVATION_IMPORT_ID,
+    ReconciledLink, ReviewCommandFacts, ReviewGateFacts, WorklistCounts, WorklistFacts,
+    WorklistObservation, WorklistStamp, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
+    CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED as CHECK_IMPORT_UNSEALED,
+    HINT_JOIN_WINDOW_DAYS, OBSERVATION_IMPORT_ID,
 };
 pub use correction::{
     draft_without, lines_balance, parse_review_place, parse_void_reason, plan_correction,
