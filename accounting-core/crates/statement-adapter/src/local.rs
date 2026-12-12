@@ -9,12 +9,14 @@
 //! `bankstmt extract <pdf> -o <data>/extracted/<name>.json`, with absolute
 //! paths, run from the data directory so the extractor's own map is
 //! `<data>/local/accounts.toml`.
+//! A PDF keeps its file name in the inbox; a different PDF with the same name
+//! is stored as <stem>-<sha256 prefix>.pdf, never over the earlier one.
 //! Exit 2 and exit 3 are distinct per-file errors. Other files still run.
 //! A missing executable stops PDF extraction and explains how to install it.
 //! Extractor stderr is not printed.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1013,16 +1015,73 @@ fn extract_pdf(
     }
 }
 
+/// Copy one PDF into the inbox and return the stored path. A file keeps its
+/// own name when that name is free. When the name is taken by a file with
+/// different bytes (two folders can each hold a "statement.pdf"), the copy
+/// is stored as "<stem>-<sha256 prefix>.<ext>" instead, so no earlier
+/// statement is overwritten. An existing copy is reused only after its
+/// SHA-256 matches the source. The extracted JSON is named from the stored
+/// path, so it is unique per distinct document too.
 fn copy_inbox(data_dir: &Path, src: &Path) -> std::io::Result<PathBuf> {
     let name = src
         .file_name()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "file name"))?;
-    let dest = data_dir.join("inbox").join(name);
-    if dest.exists() && same_file(src, &dest) {
-        return Ok(dest);
+    let inbox = data_dir.join("inbox");
+    let plain = inbox.join(name);
+    if plain.exists() && same_file(src, &plain) {
+        return Ok(plain);
     }
-    fs::copy(src, &dest)?;
-    Ok(dest)
+    let bytes = fs::read(src)?;
+    let digest = hex_digest(&bytes);
+    let stem = src
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = src
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    let mut candidates = vec![plain];
+    candidates.push(inbox.join(format!("{stem}-{}{ext}", &digest[..16])));
+    for counter in 2..=MAX_INBOX_VARIANTS {
+        candidates.push(inbox.join(format!("{stem}-{}-{counter}{ext}", &digest[..16])));
+    }
+    for dest in candidates {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(&bytes) {
+                    drop(file);
+                    let _ = fs::remove_file(&dest);
+                    return Err(err);
+                }
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => match fs::read(&dest) {
+                Ok(existing) if hex_digest(&existing) == digest => return Ok(dest),
+                _ => continue,
+            },
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "inbox name taken",
+    ))
+}
+
+/// Same-name copies with different bytes that one inbox will hold.
+const MAX_INBOX_VARIANTS: u32 = 1000;
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {

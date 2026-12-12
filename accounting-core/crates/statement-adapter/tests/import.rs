@@ -9,7 +9,8 @@ use accounting_kernel::v2::{
     SequenceIds, TrackingMode,
 };
 use statement_adapter::{
-    import_statement_json, import_statement_paths, AccountBinding, ImportConfig, ImportRequest,
+    extract_statement_files, import_statement_json, import_statement_paths, AccountBinding,
+    ImportConfig, ImportRequest,
 };
 
 const WHEN: &str = "2026-01-02T03:04:05Z";
@@ -1560,4 +1561,109 @@ fn a_preview_reports_breaks_on_both_sides() {
     assert_eq!(after.kind, statement_adapter::ChainKind::BalanceMismatch);
     assert_eq!(after.days_apart, 1);
     assert_eq!(after.gap, None);
+}
+
+#[test]
+fn same_named_pdfs_from_two_folders_are_both_kept() {
+    let tmp = Tmp::new("collide");
+    let data = tmp.path().join("data");
+    let first_dir = tmp.path().join("acme-jan");
+    let second_dir = tmp.path().join("acme-feb");
+    fs::create_dir_all(&first_dir).expect("first dir");
+    fs::create_dir_all(&second_dir).expect("second dir");
+    let first = first_dir.join("statement.pdf");
+    let second = second_dir.join("statement.pdf");
+    fs::write(&first, b"%PDF-1.4 synthetic Acme Corp January\n").expect("first pdf");
+    fs::write(&second, b"%PDF-1.4 synthetic Acme Corp February\n").expect("second pdf");
+
+    // An extractor that echoes its input, so each output names its source.
+    let script = tmp.path().join("echo-extractor");
+    fs::write(&script, "#!/bin/sh\nset -eu\ncp \"$2\" \"$4\"\n").expect("script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let command = script.to_str().expect("utf8");
+    let config = ImportConfig {
+        feed_id: FEED.to_string(),
+        feed_name: "Synthetic statements".to_string(),
+        bankstmt_cmd: None,
+        bankstmt_debug: false,
+        hint_feed_id: None,
+        hint_feed_name: None,
+        hint_account: Vec::new(),
+        account: Vec::new(),
+    };
+    let scan = |paths: &[PathBuf]| {
+        extract_statement_files(&config, &data, paths, Some(command)).expect("extract")
+    };
+    let listing = |dir: &str| {
+        let mut names: Vec<String> = fs::read_dir(data.join(dir))
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    let results = scan(&[first.clone(), second.clone()]);
+    assert_eq!(
+        results[0].json.as_deref().expect("first json"),
+        "%PDF-1.4 synthetic Acme Corp January\n"
+    );
+    assert_eq!(
+        results[1].json.as_deref().expect("second json"),
+        "%PDF-1.4 synthetic Acme Corp February\n"
+    );
+    let inbox = listing("inbox");
+    let extracted = listing("extracted");
+    assert_eq!(inbox.len(), 2, "{inbox:?}");
+    assert_eq!(extracted.len(), 2, "{extracted:?}");
+    assert!(inbox.contains(&"statement.pdf".to_string()));
+    let mut contents: Vec<Vec<u8>> = inbox
+        .iter()
+        .map(|name| fs::read(data.join("inbox").join(name)).expect("stored"))
+        .collect();
+    contents.sort();
+    assert_eq!(
+        contents,
+        vec![
+            b"%PDF-1.4 synthetic Acme Corp February\n".to_vec(),
+            b"%PDF-1.4 synthetic Acme Corp January\n".to_vec(),
+        ]
+    );
+    // Each stored PDF has its own extraction, named from the stored file.
+    for name in &inbox {
+        let stem = name.trim_end_matches(".pdf");
+        let json = fs::read(data.join("extracted").join(format!("{stem}.json")))
+            .expect("extraction beside stored pdf");
+        assert_eq!(json, fs::read(data.join("inbox").join(name)).expect("pdf"));
+    }
+
+    // Scanning the same files again reuses both copies.
+    let again = scan(&[second.clone(), first.clone()]);
+    assert_eq!(again.len(), 2);
+    assert_eq!(listing("inbox"), inbox);
+    assert_eq!(listing("extracted"), extracted);
+
+    // A stored copy is reused only when its bytes match: a third, different
+    // file with the same name gets a third copy and the others stay intact.
+    let third_dir = tmp.path().join("acme-mar");
+    fs::create_dir_all(&third_dir).expect("third dir");
+    let third = third_dir.join("statement.pdf");
+    fs::write(&third, b"%PDF-1.4 synthetic Acme Corp March\n").expect("third pdf");
+    scan(&[third]);
+    assert_eq!(listing("inbox").len(), 3);
+    assert_eq!(listing("extracted").len(), 3);
+    assert_eq!(
+        fs::read(data.join("inbox").join("statement.pdf")).expect("plain"),
+        b"%PDF-1.4 synthetic Acme Corp January\n"
+    );
 }
