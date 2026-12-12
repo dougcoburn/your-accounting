@@ -69,6 +69,14 @@ fn request(csv: &str, revision: i64) -> ImportRequest<'_> {
         feed_name: "Synthetic October",
         expected_revision: revision,
         payroll_cross_check_name: Some("Payroll Tracking"),
+        void_missing: false,
+    }
+}
+
+fn snapshot(csv: &str, revision: i64) -> ImportRequest<'_> {
+    ImportRequest {
+        void_missing: true,
+        ..request(csv, revision)
     }
 }
 
@@ -597,7 +605,7 @@ fn a_wide_pull_voids_a_missing_row_and_a_narrow_pull_does_not() {
     let narrow = format!(
         "# synthetic\n{HEADER}\n2025-10-02,Harbor Books,Shopping,Checking ...1234,POS,,-4.00,e-household,Casey Sample,false,2025-10-02 11:00:00,Rowan Checker,false,other\n"
     );
-    let second = import_monarch_csv(&mut kernel, &request(&narrow, first.seq)).expect("narrow");
+    let second = import_monarch_csv(&mut kernel, &snapshot(&narrow, first.seq)).expect("narrow");
     assert_eq!(second.voided, 0);
     assert_eq!(second.inserted, 1);
     assert!(kernel
@@ -614,7 +622,7 @@ fn a_wide_pull_voids_a_missing_row_and_a_narrow_pull_does_not() {
     let wide = format!(
         "# synthetic\n{HEADER}\n2025-10-01,Harbor Books,Shopping,Checking ...1234,POS,,-5.00,e-household,Casey Sample,false,2025-10-01 10:00:00,Rowan Checker,false,edge\n2025-10-31,Northwind Market,Groceries,Checking ...1234,POS,,-3.00,e-household,Casey Sample,false,2025-10-31 10:00:00,Rowan Checker,false,late\n"
     );
-    let third = import_monarch_csv(&mut kernel, &request(&wide, second.seq)).expect("wide");
+    let third = import_monarch_csv(&mut kernel, &snapshot(&wide, second.seq)).expect("wide");
     assert_eq!(third.voided, 1);
     let mid = kernel
         .observation_by_external_id(FEED, "mid")
@@ -640,6 +648,82 @@ fn a_wide_pull_voids_a_missing_row_and_a_narrow_pull_does_not() {
         .expect("read")
         .expect("late");
     assert_eq!(late.amount_minor, 300);
+}
+
+const THREE_ROWS: &str = "2025-10-01,Northwind Market,Groceries,Checking ...1234,POS,,-1.00,e-household,Casey Sample,false,2025-10-01 10:00:00,Rowan Checker,false,early\n\
+2025-10-15,Northwind Market,Groceries,Checking ...1234,POS,,-2.00,e-household,Casey Sample,false,2025-10-15 10:00:00,Rowan Checker,false,mid\n\
+2025-10-31,Northwind Market,Groceries,Checking ...1234,POS,,-3.00,e-household,Casey Sample,false,2025-10-31 10:00:00,Rowan Checker,false,late\n";
+const FILTERED_ROWS: &str = "2025-10-01,Northwind Market,Groceries,Checking ...1234,POS,,-1.00,e-household,Casey Sample,false,2025-10-01 10:00:00,Rowan Checker,false,early\n\
+2025-10-31,Northwind Market,Groceries,Checking ...1234,POS,,-3.00,e-household,Casey Sample,false,2025-10-31 10:00:00,Rowan Checker,false,late\n";
+
+fn live_ids(kernel: &Kernel) -> Vec<String> {
+    let account = kernel.list_financial_accounts().expect("accounts")[0]
+        .id
+        .clone();
+    kernel
+        .live_observations_for_account(FEED, &account)
+        .expect("live")
+        .into_iter()
+        .map(|obs| obs.external_id)
+        .collect()
+}
+
+#[test]
+fn a_filtered_upload_then_the_original_keeps_every_row() {
+    let tmp = Tmp::new("filtered");
+    let mut kernel = open(tmp.path());
+    let (revision, _) = setup_checking(&mut kernel);
+    let original = format!("# synthetic\n{HEADER}\n{THREE_ROWS}");
+    let filtered = format!("# synthetic\n{HEADER}\n{FILTERED_ROWS}");
+
+    let first = import_monarch_csv(&mut kernel, &request(&original, revision)).expect("first");
+    assert_eq!(first.inserted, 3);
+    let second = import_monarch_csv(&mut kernel, &request(&filtered, first.seq)).expect("filtered");
+    assert_eq!(second.voided, 0);
+    assert_eq!(second.still_voided, 0);
+    assert_eq!(second.unchanged, 2);
+    let third = import_monarch_csv(&mut kernel, &request(&original, second.seq)).expect("again");
+    assert_eq!(third.voided, 0);
+    assert_eq!(third.still_voided, 0);
+    assert_eq!(third.unchanged, 3);
+    assert_eq!(live_ids(&kernel), ["early", "late", "mid"]);
+    let mid = kernel
+        .observation_by_external_id(FEED, "mid")
+        .expect("read")
+        .expect("mid");
+    assert!(kernel
+        .observation_review_state(&mid.id)
+        .expect("review")
+        .is_some());
+}
+
+#[test]
+fn a_complete_snapshot_voids_the_missing_row_and_the_row_stays_voided_when_uploaded_again() {
+    let tmp = Tmp::new("snapshot");
+    let mut kernel = open(tmp.path());
+    let (revision, _) = setup_checking(&mut kernel);
+    let original = format!("# synthetic\n{HEADER}\n{THREE_ROWS}");
+    let filtered = format!("# synthetic\n{HEADER}\n{FILTERED_ROWS}");
+
+    let first = import_monarch_csv(&mut kernel, &request(&original, revision)).expect("first");
+    let voided = import_monarch_csv(&mut kernel, &snapshot(&filtered, first.seq)).expect("void");
+    assert_eq!(voided.voided, 1);
+    assert_eq!(live_ids(&kernel), ["early", "late"]);
+
+    // A voided identity is not restored by an upload (ADR 0012, U42). The
+    // import succeeds, adds nothing, and says so.
+    let again = import_monarch_csv(&mut kernel, &request(&original, voided.seq)).expect("again");
+    assert_eq!(again.inserted, 0);
+    assert_eq!(again.revised, 0);
+    assert_eq!(again.voided, 0);
+    assert_eq!(again.still_voided, 1);
+    assert_eq!(live_ids(&kernel), ["early", "late"]);
+
+    // A second snapshot does not try to void the voided row again.
+    let snapshot_again =
+        import_monarch_csv(&mut kernel, &snapshot(&original, again.seq)).expect("snapshot");
+    assert_eq!(snapshot_again.voided, 0);
+    assert_eq!(snapshot_again.still_voided, 1);
 }
 
 #[test]
@@ -745,7 +829,12 @@ fn payroll_line(date: &str, account: &str, amount: &str, id: &str) -> String {
     )
 }
 
-fn import_payroll_rows(kernel: &mut Kernel, revision: i64, lines: &str) -> ImportReport {
+fn import_payroll_rows(
+    kernel: &mut Kernel,
+    revision: i64,
+    lines: &str,
+    void_missing: bool,
+) -> ImportReport {
     let csv = format!("# synthetic\n{HEADER}\n{lines}");
     let parsed = parse_monarch_csv(&csv).expect("parse");
     let rows: Vec<ResolvedRow> = parsed
@@ -766,6 +855,7 @@ fn import_payroll_rows(kernel: &mut Kernel, revision: i64, lines: &str) -> Impor
             feed_name: "Synthetic payroll",
             expected_revision: revision,
             rows: &rows,
+            void_missing,
         },
     )
     .expect("import")
@@ -796,6 +886,7 @@ fn payroll_absence_is_scoped_to_the_monarch_account() {
         &mut kernel,
         revision,
         &payroll_line("2025-10-15", "Payroll A", "1000.00", "pay-a-15"),
+        false,
     );
     assert_eq!(first.inserted, 1);
     assert_eq!(first.voided, 0);
@@ -812,6 +903,7 @@ fn payroll_absence_is_scoped_to_the_monarch_account() {
             payroll_line("2025-10-01", "Payroll B", "40.00", "pay-b-01"),
             payroll_line("2025-10-31", "Payroll B", "25.50", "pay-b-31"),
         ),
+        true,
     );
     assert_eq!(second.inserted, 2);
     assert_eq!(second.voided, 0);
@@ -832,6 +924,7 @@ fn payroll_absence_is_scoped_to_the_monarch_account() {
         &mut kernel,
         second.seq,
         &payroll_line("2025-10-15", "Payroll B", "10.00", "pay-b-15"),
+        true,
     );
     assert_eq!(narrow.inserted, 1);
     assert_eq!(narrow.voided, 0);
@@ -844,7 +937,7 @@ fn payroll_absence_is_scoped_to_the_monarch_account() {
         Some("unreviewed")
     );
 
-    let wide = import_payroll_rows(
+    let ordinary = import_payroll_rows(
         &mut kernel,
         narrow.seq,
         &format!(
@@ -852,8 +945,27 @@ fn payroll_absence_is_scoped_to_the_monarch_account() {
             payroll_line("2025-10-01", "Payroll A", "80.00", "pay-a-01"),
             payroll_line("2025-10-31", "Payroll A", "15.00", "pay-a-31"),
         ),
+        false,
     );
-    assert_eq!(wide.inserted, 2);
+    assert_eq!(ordinary.inserted, 2);
+    assert_eq!(ordinary.voided, 0);
+    assert_eq!(
+        review_state(&kernel, "pay-a-15").as_deref(),
+        Some("unreviewed")
+    );
+
+    let wide = import_payroll_rows(
+        &mut kernel,
+        ordinary.seq,
+        &format!(
+            "{}{}",
+            payroll_line("2025-10-01", "Payroll A", "80.00", "pay-a-01"),
+            payroll_line("2025-10-31", "Payroll A", "15.00", "pay-a-31"),
+        ),
+        true,
+    );
+    assert_eq!(wide.inserted, 0);
+    assert_eq!(wide.unchanged, 2);
     assert_eq!(wide.voided, 1);
     assert_eq!(review_state(&kernel, "pay-a-15"), None);
     assert_eq!(

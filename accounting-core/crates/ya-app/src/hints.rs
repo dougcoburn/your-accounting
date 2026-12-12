@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use accounting_kernel::v2::{worklist_counts, WorklistCounts};
 use monarch_adapter::{
-    import_resolved_rows, parse_monarch_csv, ParsedMonarchRow, ResolvedImport, ResolvedRow,
+    import_resolved_rows, parse_monarch_csv, preview_void, ParsedMonarchRow, ResolvedImport,
+    ResolvedRow,
 };
 use statement_adapter::{append_hint_account, ensure_hint_feed, new_id, HintAccount, ImportConfig};
 
@@ -26,6 +27,9 @@ pub struct HintImport {
     pub revised: u32,
     pub unchanged: u32,
     pub voided: u32,
+    /// Rows that were voided earlier and stay voided. A voided row does not
+    /// come back by uploading it again (ADR 0012; the restore is U42).
+    pub still_voided: u32,
     pub worklist: WorklistCounts,
 }
 
@@ -34,6 +38,10 @@ pub struct HintImport {
 pub struct HintPreview {
     pub data_rows: u32,
     pub accounts: Vec<HintPreviewAccount>,
+    /// Stored rows a complete-snapshot import would void. 0 unless asked for.
+    pub would_void: u32,
+    /// Rows in the file that were voided earlier and stay voided.
+    pub still_voided: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,24 +145,71 @@ pub fn mappings_for(config: Option<&ImportConfig>, slug: &str) -> Vec<HintAccoun
         .collect()
 }
 
-/// Bind `csv` and report the mapping. Writes nothing.
-pub fn preview_csv(books: &Books, csv: &str) -> Result<HintPreview, AppError> {
+/// Bind `csv` and report the mapping. Writes nothing. With
+/// `complete_snapshot` it also counts the stored rows that import would void.
+pub fn preview_csv(
+    books: &Books,
+    csv: &str,
+    complete_snapshot: bool,
+) -> Result<HintPreview, AppError> {
     let parsed = parse_monarch_csv(csv)?;
     if parsed.is_empty() {
         return Ok(HintPreview {
             data_rows: 0,
             accounts: Vec::new(),
+            would_void: 0,
+            still_voided: 0,
         });
     }
     let bound = bind(books, &parsed)?;
+    let mut would_void = 0;
+    let mut still_voided = 0;
+    // Before the first import there is no hint feed, so nothing is stored.
+    if let Some(feed_id) = books.config()?.and_then(|config| config.hint_feed_id) {
+        let feed_name = String::new();
+        for (slug, rows) in group_by_entity(bound.iter().map(|item| (&item.entity, &item.row))) {
+            let (_, kernel) = books.entity_kernel(&slug)?;
+            let counts = preview_void(
+                &kernel,
+                &ResolvedImport {
+                    feed_id: &feed_id,
+                    feed_name: &feed_name,
+                    expected_revision: 0,
+                    rows: &rows,
+                    void_missing: complete_snapshot,
+                },
+            )?;
+            would_void += counts.would_void;
+            still_voided += counts.still_voided;
+        }
+    }
     Ok(HintPreview {
         data_rows: u32::try_from(parsed.len()).unwrap_or(u32::MAX),
         accounts: summarize(&bound),
+        would_void,
+        still_voided,
     })
 }
 
-/// Import `csv` into each mapped entity. Re-importing the same file adds no rows.
-pub fn import_csv(books: &Books, csv: &str) -> Result<HintImport, AppError> {
+fn group_by_entity<'a>(
+    items: impl Iterator<Item = (&'a String, &'a ResolvedRow)>,
+) -> BTreeMap<String, Vec<ResolvedRow>> {
+    let mut grouped: BTreeMap<String, Vec<ResolvedRow>> = BTreeMap::new();
+    for (entity, row) in items {
+        grouped.entry(entity.clone()).or_default().push(row.clone());
+    }
+    grouped
+}
+
+/// Import `csv` into each mapped entity. Re-importing the same file adds no
+/// rows. An ordinary upload only adds and updates: rows missing from the file
+/// stay as they are, so a filtered export cannot void anything. Only
+/// `complete_snapshot` voids stored rows that the file leaves out.
+pub fn import_csv(
+    books: &Books,
+    csv: &str,
+    complete_snapshot: bool,
+) -> Result<HintImport, AppError> {
     let parsed = parse_monarch_csv(csv)?;
     let data_rows = u32::try_from(parsed.len()).unwrap_or(u32::MAX);
     if parsed.is_empty() {
@@ -164,6 +219,7 @@ pub fn import_csv(books: &Books, csv: &str) -> Result<HintImport, AppError> {
             revised: 0,
             unchanged: 0,
             voided: 0,
+            still_voided: 0,
             worklist: WorklistCounts {
                 unreviewed: 0,
                 interpreted: 0,
@@ -185,14 +241,12 @@ pub fn import_csv(books: &Books, csv: &str) -> Result<HintImport, AppError> {
         .hint_feed_name
         .clone()
         .unwrap_or_else(|| "Monarch hints".to_string());
-    let mut grouped: BTreeMap<String, Vec<ResolvedRow>> = BTreeMap::new();
-    for item in bound {
-        grouped.entry(item.entity).or_default().push(item.row);
-    }
+    let grouped = group_by_entity(bound.iter().map(|item| (&item.entity, &item.row)));
     let mut inserted = 0;
     let mut revised = 0;
     let mut unchanged = 0;
     let mut voided = 0;
+    let mut still_voided = 0;
     for (slug, rows) in &grouped {
         let (_, mut kernel) = books.entity_kernel(slug)?;
         let revision = kernel.revision()?;
@@ -203,12 +257,14 @@ pub fn import_csv(books: &Books, csv: &str) -> Result<HintImport, AppError> {
                 feed_name: &feed_name,
                 expected_revision: revision,
                 rows,
+                void_missing: complete_snapshot,
             },
         )?;
         inserted += report.inserted;
         revised += report.revised;
         unchanged += report.unchanged;
         voided += report.voided;
+        still_voided += report.still_voided;
     }
     Ok(HintImport {
         data_rows,
@@ -216,6 +272,7 @@ pub fn import_csv(books: &Books, csv: &str) -> Result<HintImport, AppError> {
         revised,
         unchanged,
         voided,
+        still_voided,
         worklist: worklist(books, &feed_id)?,
     })
 }

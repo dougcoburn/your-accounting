@@ -496,11 +496,15 @@ impl Server {
         let checked = self.roots.check(std::path::Path::new(path))?;
         let csv = std::fs::read_to_string(&checked)
             .map_err(|_| AppError::new("file", "cannot read the file"))?;
+        let complete_snapshot = flag(args, "complete_snapshot")?;
         if flag(args, "dry_run")? {
-            let preview = crate::hints::preview_csv(&self.books, &csv)?;
+            let preview = crate::hints::preview_csv(&self.books, &csv, complete_snapshot)?;
             return Ok(json!({
                 "dry_run": true,
+                "complete_snapshot": complete_snapshot,
                 "data_rows": preview.data_rows,
+                "would_void": preview.would_void,
+                "still_voided": preview.still_voided,
                 "accounts": preview.accounts.iter().map(|account| json!({
                     "last4": account.last4,
                     "entity": account.entity,
@@ -509,13 +513,14 @@ impl Server {
                 })).collect::<Vec<_>>(),
             }));
         }
-        let report = crate::hints::import_csv(&self.books, &csv)?;
+        let report = crate::hints::import_csv(&self.books, &csv, complete_snapshot)?;
         Ok(json!({
             "data_rows": report.data_rows,
             "inserted": report.inserted,
             "revised": report.revised,
             "unchanged": report.unchanged,
             "voided": report.voided,
+            "still_voided": report.still_voided,
             "worklist": {
                 "unreviewed": report.worklist.unreviewed,
                 "interpreted": report.worklist.interpreted,
@@ -1215,17 +1220,18 @@ pub fn tools() -> Value {
         {
             "name": "import_monarch_hints",
             "title": "Import Monarch hints",
-            "description": "Import a Monarch CSV as a hint feed. Rows are stored and are not posted, and they are not worklist rows. Map each account on the Accounts page first (a last 4, or a payroll name). Re-importing the same file adds 0. dry_run reports mapped last 4, entity and row counts and writes nothing. Results are counts only.",
+            "description": "Import a Monarch CSV as a hint feed. Rows are stored and are not posted, and they are not worklist rows. Map each account on the Accounts page first (a last 4, or a payroll name). Re-importing the same file adds 0. An ordinary import only adds and updates: rows missing from the file are kept, so a filtered or partial export is safe. Set complete_snapshot only when the file is the full export for its accounts and date range; it voids stored rows the file leaves out, and a voided row stays voided if it is uploaded again (still_voided counts those). Run dry_run with complete_snapshot first: it reports would_void and writes nothing. Results are counts only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "CSV file inside an import root." },
-                    "dry_run": { "type": "boolean", "description": "Report the mapping and write nothing." },
+                    "dry_run": { "type": "boolean", "description": "Report the mapping and would_void, and write nothing." },
+                    "complete_snapshot": { "type": "boolean", "description": "The file is a complete export: void stored rows of the same accounts that it leaves out (only where it covers 7 days either side). Default false." },
                 },
                 "required": ["path"],
                 "additionalProperties": false,
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
         },
     ])
 }

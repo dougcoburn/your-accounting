@@ -17,7 +17,7 @@ use crate::accounts::{
 };
 use crate::error::AppError;
 use crate::extractor_map::{map_path, ExtractorMap};
-use crate::hints::{self, HintImport};
+use crate::hints::{self, HintImport, HintPreview};
 use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
 use crate::intake::{Candidate, Format};
@@ -602,7 +602,11 @@ a last 4, or a payroll name with no last 4.</p>",
         body.push_str(
             "<section><form method=\"post\" action=\"/hints\" enctype=\"multipart/form-data\">\
 <label><span>Monarch CSV</span><input type=\"file\" name=\"file\" accept=\".csv,text/csv\" required></label>\
-<button>Import hints</button></form></section>",
+<label class=\"check\"><input type=\"checkbox\" name=\"complete_snapshot\" value=\"1\"> \
+<span>Complete snapshot: void stored rows for these accounts that this file leaves out. \
+Leave this off for a filtered or partial export. A voided row stays voided if it is uploaded again.</span></label>\
+<button name=\"action\" value=\"import\">Import hints</button> \
+<button name=\"action\" value=\"preview\">Preview (writes nothing)</button></form></section>",
         );
         let status = if message.is_some_and(|(_, error)| error) {
             400
@@ -631,7 +635,22 @@ a last 4, or a payroll name with no last 4.</p>",
         }
         let csv = String::from_utf8(file.data.clone())
             .map_err(|_| AppError::new("file", "the file is not text"))?;
-        match hints::import_csv(&self.books(), &csv) {
+        let text_field = |name: &str| {
+            parts
+                .iter()
+                .find(|part| part.name == name && part.filename.is_none())
+                .map(|part| String::from_utf8_lossy(&part.data).into_owned())
+        };
+        let complete_snapshot = text_field("complete_snapshot").is_some_and(|value| value == "1");
+        if text_field("action").is_some_and(|value| value == "preview") {
+            return match hints::preview_csv(&self.books(), &csv, complete_snapshot) {
+                Ok(preview) => {
+                    self.hints_page(Some((&hint_preview(&preview, complete_snapshot), false)))
+                }
+                Err(err) => self.hints_page(Some((&err.message, true))),
+            };
+        }
+        match hints::import_csv(&self.books(), &csv, complete_snapshot) {
             Ok(report) => self.hints_page(Some((&hint_result(&report), false))),
             Err(err) => self.hints_page(Some((&err.message, true))),
         }
@@ -1140,16 +1159,44 @@ fn hint_mapping_list(rows: &[HintAccount]) -> String {
 }
 
 fn hint_result(report: &HintImport) -> String {
-    format!(
-        "Imported {} new, {} revised, {} unchanged, {} voided. Worklist: {} unreviewed, {} interpreted, {} reconciled.",
-        report.inserted,
-        report.revised,
-        report.unchanged,
-        report.voided,
-        report.worklist.unreviewed,
-        report.worklist.interpreted,
-        report.worklist.reconciled
-    )
+    let mut text = format!(
+        "Imported {} new, {} revised, {} unchanged, {} voided.",
+        report.inserted, report.revised, report.unchanged, report.voided
+    );
+    if report.still_voided > 0 {
+        text.push_str(&format!(
+            " {} already voided and left voided.",
+            report.still_voided
+        ));
+    }
+    text.push_str(&format!(
+        " Worklist: {} unreviewed, {} interpreted, {} reconciled.",
+        report.worklist.unreviewed, report.worklist.interpreted, report.worklist.reconciled
+    ));
+    text
+}
+
+fn hint_preview(preview: &HintPreview, complete_snapshot: bool) -> String {
+    let mut text = format!(
+        "Preview, nothing written: {} rows across {} mapped accounts.",
+        preview.data_rows,
+        preview.accounts.len()
+    );
+    if complete_snapshot {
+        text.push_str(&format!(
+            " A complete snapshot would void {} stored rows.",
+            preview.would_void
+        ));
+    } else {
+        text.push_str(" An ordinary import voids nothing.");
+    }
+    if preview.still_voided > 0 {
+        text.push_str(&format!(
+            " {} rows were voided earlier and stay voided.",
+            preview.still_voided
+        ));
+    }
+    text
 }
 
 fn map_existing_form(slug: &str, accounts: &[AccountListing]) -> String {

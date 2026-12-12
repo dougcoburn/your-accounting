@@ -101,7 +101,7 @@ Entity databases created before 2026-11-29 are schema migration 1. The first tim
 
 ### Monarch hints
 
-**Monarch hints** in the header imports a Monarch CSV. On each entity's Accounts page, map a Monarch account first: a last 4 of a financial account (the cell looks like `Name (...2210)`), or a payroll name with no last 4. Those rows are a hint feed (`hint_feed_id` in `local-data/accounts.toml`, beside the statement `feed_id`). They are stored and can be imported again, and they are not posted. They do not appear in the worklist count on the Transactions page. The import result is counts only. `ya mcp` does the same import with `import_monarch_hints`.
+**Monarch hints** in the header imports a Monarch CSV. On each entity's Accounts page, map a Monarch account first: a last 4 of a financial account (the cell looks like `Name (...2210)`), or a payroll name with no last 4. Those rows are a hint feed (`hint_feed_id` in `local-data/accounts.toml`, beside the statement `feed_id`). They are stored and can be imported again, and they are not posted. They do not appear in the worklist count on the Transactions page. The import result is counts only. An ordinary import only adds and updates: rows missing from the file stay, so a filtered export voids nothing. Tick **Complete snapshot** only when the file is the full export for those accounts; it voids stored rows the file leaves out (where the file covers 7 days either side). **Preview** shows how many rows that would void and writes nothing. A voided row stays voided if it is uploaded again; the result says how many (restore is not built yet). `ya mcp` does the same import with `import_monarch_hints` and `complete_snapshot`.
 
 ### Extractor map page
 
