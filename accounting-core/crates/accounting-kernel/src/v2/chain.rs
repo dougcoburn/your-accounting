@@ -15,7 +15,11 @@
 //! not the earlier closing is a `balance_mismatch` account issue the owner
 //! resolves. A pair further apart is a [`CoverageGap`]: information (the
 //! uncovered dates and the net movement still to account for), computed on
-//! the fly, never stored, gone once statements fill it.
+//! the fly, never stored, gone once statements fill it. Coverage gaps are found
+//! from the union of
+//! all statement periods (overlapping, touching and adjacent periods merge),
+//! separately from the balance comparisons, so an overlapping statement that
+//! covers the days between two others leaves no gap.
 //!
 //! `sync_account_issues` recomputes every pair of one account, so a statement
 //! imported out of order rechecks its neighbours on both sides: a pair that
@@ -228,6 +232,54 @@ fn pairs(rows: &[ChainStatement]) -> Vec<(usize, usize)> {
     out
 }
 
+/// The covered stretches of an account: statement periods merged when they
+/// overlap, touch (the next starts the day after the earlier ends) or are
+/// [`is_adjacent`] (at most [`ADJACENT_DAYS`] days after). Each stretch is
+/// `(first, last)`: `first` starts it, `last` is the statement whose period
+/// end reaches furthest (ties: the later period start, then id).
+fn covered_stretches(rows: &[ChainStatement]) -> Vec<(usize, usize)> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&rows[a], &rows[b]);
+        (
+            a.period_start.as_str(),
+            a.period_end.as_str(),
+            a.id.as_str(),
+        )
+            .cmp(&(
+                b.period_start.as_str(),
+                b.period_end.as_str(),
+                b.id.as_str(),
+            ))
+    });
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for index in order {
+        let row = &rows[index];
+        if let Some(stretch) = out.last_mut() {
+            let reach = &rows[stretch.1];
+            let joins = row.period_start.as_str() <= reach.period_end.as_str()
+                || is_adjacent(&reach.period_end, &row.period_start);
+            if joins {
+                let further = (
+                    row.period_end.as_str(),
+                    row.period_start.as_str(),
+                    row.id.as_str(),
+                ) > (
+                    reach.period_end.as_str(),
+                    reach.period_start.as_str(),
+                    reach.id.as_str(),
+                );
+                if further {
+                    stretch.1 = index;
+                }
+                continue;
+            }
+        }
+        out.push((index, index));
+    }
+    out
+}
+
 const ISSUE_COLUMNS: &str = "id, financial_account_id, kind, prior_statement_id, statement_id,
     prior_period_end, period_start, prior_closing_minor, opening_minor,
     opening_source, currency, status, detected_at, closed_at, resolution_note";
@@ -421,40 +473,50 @@ impl Kernel {
                 opening_source: first.opening_source.clone(),
                 currency: first.currency.clone(),
             });
-        let mut gaps = Vec::new();
-        for (prior, index) in pairs(&statements) {
-            let (earlier, later) = (&statements[prior], &statements[index]);
-            if is_adjacent(&earlier.period_end, &later.period_start) {
-                continue;
-            }
-            let Some((gap_start, gap_end)) = date_gap(&earlier.period_end, &later.period_start)
-            else {
-                continue;
-            };
-            gaps.push(CoverageGap {
-                financial_account_id: account_id.to_string(),
-                prior_statement_id: earlier.id.clone(),
-                statement_id: later.id.clone(),
-                prior_period_end: earlier.period_end.clone(),
-                prior_closing_minor: earlier.closing_minor,
-                period_start: later.period_start.clone(),
-                opening_minor: later.opening_minor,
-                opening_source: later.opening_source.clone(),
-                gap_start,
-                gap_end,
-                days_apart: days_apart(&earlier.period_end, &later.period_start).unwrap_or(0),
-                movement_minor: later.opening_minor - earlier.closing_minor,
-                currency: later.currency.clone(),
-            });
-        }
-        gaps.sort_by(|a, b| a.gap_start.cmp(&b.gap_start));
+        // Coverage gaps come from the union of the statement periods, not
+        // from the predecessor pairs used for balance checks: an overlapping
+        // statement can cover days that the pair before the next one leaves
+        // out.
+        let gaps = coverage_gaps_of(account_id, &statements);
         Ok(AccountChain {
             statements,
             opening,
             gaps,
         })
     }
+}
 
+/// Coverage gaps of one account from its statements, oldest first: the
+/// uncovered runs between the covered stretches (union of the periods).
+fn coverage_gaps_of(account_id: &str, statements: &[ChainStatement]) -> Vec<CoverageGap> {
+    let mut gaps = Vec::new();
+    let stretches = covered_stretches(statements);
+    for stretch in stretches.windows(2) {
+        let (earlier, later) = (&statements[stretch[0].1], &statements[stretch[1].0]);
+        let Some((gap_start, gap_end)) = date_gap(&earlier.period_end, &later.period_start) else {
+            continue;
+        };
+        gaps.push(CoverageGap {
+            financial_account_id: account_id.to_string(),
+            prior_statement_id: earlier.id.clone(),
+            statement_id: later.id.clone(),
+            prior_period_end: earlier.period_end.clone(),
+            prior_closing_minor: earlier.closing_minor,
+            period_start: later.period_start.clone(),
+            opening_minor: later.opening_minor,
+            opening_source: later.opening_source.clone(),
+            gap_start,
+            gap_end,
+            days_apart: days_apart(&earlier.period_end, &later.period_start).unwrap_or(0),
+            movement_minor: later.opening_minor - earlier.closing_minor,
+            currency: later.currency.clone(),
+        });
+    }
+    gaps.sort_by(|a, b| a.gap_start.cmp(&b.gap_start));
+    gaps
+}
+
+impl Kernel {
     /// Coverage gaps of one account, oldest first (computed on the fly).
     pub fn coverage_gaps(&self, account_id: &str) -> Result<Vec<CoverageGap>, Error> {
         Ok(self.account_chain(account_id)?.gaps)
@@ -714,5 +776,123 @@ mod tests {
         assert!(!is_adjacent("2026-09-30", "2026-10-08"));
         assert!(!is_adjacent("2026-12-28", "2027-01-05"));
         assert!(is_adjacent("bad", "2026-10-08"));
+    }
+    fn statement(id: &str, start: &str, end: &str) -> ChainStatement {
+        ChainStatement {
+            id: id.to_string(),
+            period_start: start.to_string(),
+            period_end: end.to_string(),
+            closing_minor: 0,
+            opening_minor: 0,
+            opening_source: "printed".to_string(),
+            currency: "USD".to_string(),
+        }
+    }
+
+    /// Gap bounds (`gap_start`, `gap_end`) and the bounding statement ids.
+    fn union_gaps(rows: &[ChainStatement]) -> Vec<(String, String, String, String)> {
+        coverage_gaps_of("acct", rows)
+            .into_iter()
+            .map(|gap| {
+                (
+                    gap.gap_start,
+                    gap.gap_end,
+                    gap.prior_statement_id,
+                    gap.statement_id,
+                )
+            })
+            .collect()
+    }
+
+    fn gap(start: &str, end: &str, prior: &str, next: &str) -> (String, String, String, String) {
+        (
+            start.to_string(),
+            end.to_string(),
+            prior.to_string(),
+            next.to_string(),
+        )
+    }
+
+    #[test]
+    fn overlapping_statements_leave_no_coverage_gap() {
+        // Jan 1-31, Jan 20-Feb 20, Feb 15-Mar 15: continuous coverage, even
+        // though Jan 1-31 ends more than 7 days before Feb 15.
+        let rows = [
+            statement("jan", "2026-01-01", "2026-01-31"),
+            statement("mid", "2026-01-20", "2026-02-20"),
+            statement("feb", "2026-02-15", "2026-03-15"),
+        ];
+        assert!(union_gaps(&rows).is_empty());
+        // Import order does not matter.
+        let reversed = [rows[2].clone(), rows[0].clone(), rows[1].clone()];
+        assert!(union_gaps(&reversed).is_empty());
+        // The old predecessor pair (jan, feb) is still what balance checks use.
+        assert_eq!(pairs(&rows), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn overlapping_statements_followed_by_a_real_gap_report_it() {
+        let rows = [
+            statement("jan", "2026-01-01", "2026-01-31"),
+            statement("mid", "2026-01-20", "2026-02-20"),
+            statement("apr", "2026-04-01", "2026-04-30"),
+        ];
+        assert_eq!(
+            union_gaps(&rows),
+            vec![gap("2026-02-21", "2026-03-31", "mid", "apr")]
+        );
+    }
+
+    #[test]
+    fn real_gaps_are_still_reported_between_covered_stretches() {
+        // Two disjoint gaps; the middle stretch is itself two overlapping
+        // statements, so the second gap starts after the furthest end.
+        let rows = [
+            statement("jun", "2026-06-10", "2026-07-10"),
+            statement("jan", "2026-01-01", "2026-01-31"),
+            statement("may", "2026-05-20", "2026-06-15"),
+            statement("sep", "2026-09-01", "2026-09-30"),
+        ];
+        assert_eq!(
+            union_gaps(&rows),
+            vec![
+                gap("2026-02-01", "2026-05-19", "jan", "may"),
+                gap("2026-07-11", "2026-08-31", "jun", "sep"),
+            ]
+        );
+    }
+
+    #[test]
+    fn contained_adjacent_and_short_chains_have_no_false_gaps() {
+        // A nested period inside a longer one.
+        let nested = [
+            statement("q1", "2026-01-01", "2026-03-31"),
+            statement("feb", "2026-02-01", "2026-02-28"),
+            statement("apr", "2026-04-01", "2026-04-30"),
+        ];
+        assert!(union_gaps(&nested).is_empty());
+        // Back to back across a month boundary, and a contained statement.
+        let adjacent = [
+            statement("jan", "2026-01-01", "2026-01-31"),
+            statement("feb", "2026-02-01", "2026-02-28"),
+            statement("part", "2026-01-10", "2026-01-20"),
+        ];
+        assert!(union_gaps(&adjacent).is_empty());
+        // Within 7 days is adjacent, not a gap; 8 days is.
+        let seven = [
+            statement("a", "2026-01-01", "2026-01-31"),
+            statement("b", "2026-02-07", "2026-03-06"),
+        ];
+        assert!(union_gaps(&seven).is_empty());
+        let eight = [
+            statement("a", "2026-01-01", "2026-01-31"),
+            statement("b", "2026-02-08", "2026-03-07"),
+        ];
+        assert_eq!(
+            union_gaps(&eight),
+            vec![gap("2026-02-01", "2026-02-07", "a", "b")]
+        );
+        assert!(union_gaps(&[]).is_empty());
+        assert!(union_gaps(&[statement("only", "2026-01-01", "2026-01-31")]).is_empty());
     }
 }

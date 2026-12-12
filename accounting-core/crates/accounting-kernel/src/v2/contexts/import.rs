@@ -7,12 +7,15 @@
 //! different hash appends `observation_revisions` and leaves the first snapshot
 //! in place (ADR 0012, Accepted 2026-11-27). A Monarch `Date` is the posted date when the
 //! adapter copies it into `posted_date` (U23). This module does not read feed files.
+//! A hint join is computed on read from live observations. It pairs a hint-feed
+//! row with a statement row and writes nothing.
 //!
 //! Evidence bytes are not a schema column. `put_evidence` writes them into the
 //! directory given at registration, then stores `sha256` and size. A file with
 //! no committed `evidence_objects` row is `OrphanEvidence`. A committed hash
 //! whose file is missing or does not hash back is `EvidenceHashMismatch`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection};
@@ -283,6 +286,551 @@ pub fn worklist_counts(kernel: &Kernel, hint_feed_ids: &[String]) -> Result<Work
 
 fn read_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// Inclusive Occurred-date window for [`hint_join`], in calendar days.
+///
+/// The default from the recipe-review plan, set for posting lag. Pass a
+/// different `window_days` to change it. Not a kernel column.
+pub const HINT_JOIN_WINDOW_DAYS: i64 = 3;
+
+/// One pair whose assignment is the only maximum matching in its component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinedHint {
+    pub hint_observation_id: String,
+    pub statement_observation_id: String,
+    /// Absolute Occurred-date difference, in calendar days.
+    pub day_difference: i64,
+}
+
+/// A component with more than one maximum assignment. Nothing in it is joined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousHintTie {
+    pub hint_observation_ids: Vec<String>,
+    pub statement_observation_ids: Vec<String>,
+}
+
+/// Hint-feed observations corresponded to statement observations.
+///
+/// Computed on read. A voided observation and a corroborating row are absent.
+/// Payroll cross-check hints have no financial account, so they are unjoined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintJoin {
+    /// Pairs in components whose maximum matching is unique.
+    pub joined: Vec<JoinedHint>,
+    /// Hint observations with no statement candidate, including cross-check rows.
+    pub unjoined_hint_ids: Vec<String>,
+    /// Statement observations with no hint candidate.
+    pub unhinted_statement_ids: Vec<String>,
+    /// Ties. Each row in a tie is in none of the other three lists.
+    pub ambiguous: Vec<AmbiguousHintTie>,
+}
+
+/// Counts from a [`HintJoin`]. `ambiguous` is the number of ties, not rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HintJoinCounts {
+    pub joined: i64,
+    pub unjoined: i64,
+    pub unhinted: i64,
+    pub ambiguous: i64,
+}
+
+impl HintJoin {
+    pub fn counts(&self) -> HintJoinCounts {
+        HintJoinCounts {
+            joined: i64::try_from(self.joined.len()).unwrap_or(i64::MAX),
+            unjoined: i64::try_from(self.unjoined_hint_ids.len()).unwrap_or(i64::MAX),
+            unhinted: i64::try_from(self.unhinted_statement_ids.len()).unwrap_or(i64::MAX),
+            ambiguous: i64::try_from(self.ambiguous.len()).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+/// Correspond hint-feed observations to statement observations.
+///
+/// A candidate pair shares the financial account, direction and `amount_minor`,
+/// and the absolute Occurred-date difference is at most `window_days`. Posted
+/// date is not used. Pairs are ordered by that difference, then the hint's
+/// external id, then the statement observation id.
+///
+/// A connected component is joined only when exactly one maximum assignment
+/// exists. That assignment is the one reported, including when a closer date
+/// is not part of it. When more than one maximum assignment exists, the
+/// component is an ambiguous tie and none of its rows are joined. An id that
+/// is not a ULID is ignored. An empty list joins nothing: every financial-account
+/// observation is unhinted.
+pub fn hint_join(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    window_days: i64,
+) -> Result<HintJoin, Error> {
+    let hint_feeds: HashSet<&str> = hint_feed_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_ulid(id))
+        .collect();
+    let mut hints = Vec::new();
+    let mut statements = Vec::new();
+    let mut unjoined = Vec::new();
+    let mut unhinted = Vec::new();
+    for row in load_live_join_rows(kernel)? {
+        let hint = hint_feeds.contains(row.feed_id.as_str());
+        let Some(account_id) = row.financial_account_id else {
+            if hint {
+                unjoined.push((row.external_id, row.id));
+            }
+            continue;
+        };
+        let Some(day) = day_index(&row.occurred_date) else {
+            if hint {
+                unjoined.push((row.external_id, row.id));
+            } else {
+                unhinted.push(row.id);
+            }
+            continue;
+        };
+        let side = JoinSide {
+            id: row.id,
+            external_id: row.external_id,
+            account_id,
+            day,
+            direction: row.direction,
+            amount_minor: row.amount_minor,
+        };
+        if hint {
+            hints.push(side);
+        } else {
+            statements.push(side);
+        }
+    }
+    hints.sort_by(|a, b| {
+        a.external_id
+            .cmp(&b.external_id)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    statements.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut adjacent: Vec<Vec<Candidate>> = (0..hints.len()).map(|_| Vec::new()).collect();
+    for (hint_index, hint) in hints.iter().enumerate() {
+        for (statement_index, statement) in statements.iter().enumerate() {
+            if hint.account_id != statement.account_id
+                || hint.direction != statement.direction
+                || hint.amount_minor != statement.amount_minor
+            {
+                continue;
+            }
+            let day_difference = (hint.day - statement.day).abs();
+            if day_difference <= window_days {
+                adjacent[hint_index].push(Candidate {
+                    statement: statement_index,
+                    day_difference,
+                });
+            }
+        }
+        adjacent[hint_index].sort_by(|a, b| {
+            a.day_difference
+                .cmp(&b.day_difference)
+                .then_with(|| statements[a.statement].id.cmp(&statements[b.statement].id))
+        });
+    }
+    let reverse = reverse_candidates(&adjacent, statements.len());
+    let mut seen_hints = vec![false; hints.len()];
+    let mut seen_statements = vec![false; statements.len()];
+    let mut joined = Vec::new();
+    let mut ambiguous = Vec::new();
+    for start in 0..hints.len() {
+        if seen_hints[start] || adjacent[start].is_empty() {
+            continue;
+        }
+        let (hint_nodes, statement_nodes) = walk_component(
+            start,
+            &adjacent,
+            &reverse,
+            &mut seen_hints,
+            &mut seen_statements,
+        );
+        match assign_component(
+            &hints,
+            &statements,
+            &adjacent,
+            &hint_nodes,
+            &statement_nodes,
+        ) {
+            ComponentAssignment::Joined(pairs) => joined.extend(pairs),
+            ComponentAssignment::Ambiguous(tie) => ambiguous.push(tie),
+        }
+    }
+    for (index, hint) in hints.iter().enumerate() {
+        if !seen_hints[index] {
+            unjoined.push((hint.external_id.clone(), hint.id.clone()));
+        }
+    }
+    for (index, statement) in statements.iter().enumerate() {
+        if !seen_statements[index] {
+            unhinted.push(statement.id.clone());
+        }
+    }
+    unjoined.sort();
+    unhinted.sort();
+    joined.sort_by(|a, b| {
+        a.day_difference
+            .cmp(&b.day_difference)
+            .then_with(|| a.hint_external_id.cmp(&b.hint_external_id))
+            .then_with(|| a.statement_id.cmp(&b.statement_id))
+    });
+    ambiguous.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    Ok(HintJoin {
+        joined: joined
+            .into_iter()
+            .map(|pair| JoinedHint {
+                hint_observation_id: pair.hint_id,
+                statement_observation_id: pair.statement_id,
+                day_difference: pair.day_difference,
+            })
+            .collect(),
+        unjoined_hint_ids: unjoined.into_iter().map(|(_, id)| id).collect(),
+        unhinted_statement_ids: unhinted,
+        ambiguous: ambiguous.into_iter().map(|tie| tie.tie).collect(),
+    })
+}
+
+struct LiveJoinRow {
+    id: String,
+    feed_id: String,
+    external_id: String,
+    financial_account_id: Option<String>,
+    occurred_date: String,
+    direction: String,
+    amount_minor: i64,
+}
+
+struct JoinSide {
+    id: String,
+    external_id: String,
+    account_id: String,
+    day: i64,
+    direction: String,
+    amount_minor: i64,
+}
+
+struct Candidate {
+    statement: usize,
+    day_difference: i64,
+}
+
+struct PairDraft {
+    day_difference: i64,
+    hint_external_id: String,
+    hint_id: String,
+    statement_id: String,
+}
+
+struct TieDraft {
+    sort_key: (String, String),
+    tie: AmbiguousHintTie,
+}
+
+enum ComponentAssignment {
+    Joined(Vec<PairDraft>),
+    Ambiguous(TieDraft),
+}
+
+fn load_live_join_rows(kernel: &Kernel) -> Result<Vec<LiveJoinRow>, Error> {
+    let connection = kernel.connection();
+    let mut statement = connection
+        .prepare(
+            "SELECT c.id, c.feed_id, c.external_id, c.financial_account_id,
+                    c.occurred_date, c.direction, c.amount_minor
+             FROM observation_current c
+             JOIN observations o ON o.id = c.id
+             WHERE o.corroborates_id IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id
+               )",
+        )
+        .map_err(read_err)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(LiveJoinRow {
+                id: row.get(0)?,
+                feed_id: row.get(1)?,
+                external_id: row.get(2)?,
+                financial_account_id: row.get(3)?,
+                occurred_date: row.get(4)?,
+                direction: row.get(5)?,
+                amount_minor: row.get(6)?,
+            })
+        })
+        .map_err(read_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(read_err)
+}
+
+fn day_index(date: &str) -> Option<i64> {
+    crate::v2::chain::days_apart("1970-01-01", date)
+}
+
+fn reverse_candidates(adjacent: &[Vec<Candidate>], statement_count: usize) -> Vec<Vec<usize>> {
+    let mut reverse = vec![Vec::new(); statement_count];
+    for (hint, candidates) in adjacent.iter().enumerate() {
+        for candidate in candidates {
+            reverse[candidate.statement].push(hint);
+        }
+    }
+    reverse
+}
+
+fn walk_component(
+    start: usize,
+    adjacent: &[Vec<Candidate>],
+    reverse: &[Vec<usize>],
+    seen_hints: &mut [bool],
+    seen_statements: &mut [bool],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut hint_nodes = Vec::new();
+    let mut statement_nodes = Vec::new();
+    let mut stack = vec![ComponentNode::Hint(start)];
+    while let Some(node) = stack.pop() {
+        match node {
+            ComponentNode::Hint(hint) => {
+                if seen_hints[hint] {
+                    continue;
+                }
+                seen_hints[hint] = true;
+                hint_nodes.push(hint);
+                for candidate in &adjacent[hint] {
+                    stack.push(ComponentNode::Statement(candidate.statement));
+                }
+            }
+            ComponentNode::Statement(statement) => {
+                if seen_statements[statement] {
+                    continue;
+                }
+                seen_statements[statement] = true;
+                statement_nodes.push(statement);
+                for &hint in &reverse[statement] {
+                    stack.push(ComponentNode::Hint(hint));
+                }
+            }
+        }
+    }
+    (hint_nodes, statement_nodes)
+}
+
+enum ComponentNode {
+    Hint(usize),
+    Statement(usize),
+}
+
+fn assign_component(
+    hints: &[JoinSide],
+    statements: &[JoinSide],
+    adjacent: &[Vec<Candidate>],
+    hint_nodes: &[usize],
+    statement_nodes: &[usize],
+) -> ComponentAssignment {
+    let mut statement_local = vec![None; statements.len()];
+    for (local, &global) in statement_nodes.iter().enumerate() {
+        statement_local[global] = Some(local);
+    }
+    let local_adjacent: Vec<Vec<usize>> = hint_nodes
+        .iter()
+        .map(|&hint| {
+            adjacent[hint]
+                .iter()
+                .filter_map(|candidate| statement_local[candidate.statement])
+                .collect()
+        })
+        .collect();
+    if let Some(pairs) = unique_maximum_matching(&local_adjacent, statement_nodes.len()) {
+        let joined = pairs
+            .into_iter()
+            .map(|(local_hint, local_statement)| {
+                let hint = &hints[hint_nodes[local_hint]];
+                let statement_index = statement_nodes[local_statement];
+                let day_difference = adjacent[hint_nodes[local_hint]]
+                    .iter()
+                    .find(|candidate| candidate.statement == statement_index)
+                    .map(|candidate| candidate.day_difference)
+                    .unwrap_or(0);
+                PairDraft {
+                    day_difference,
+                    hint_external_id: hint.external_id.clone(),
+                    hint_id: hint.id.clone(),
+                    statement_id: statements[statement_index].id.clone(),
+                }
+            })
+            .collect();
+        return ComponentAssignment::Joined(joined);
+    }
+    let mut hint_keys: Vec<(String, String)> = hint_nodes
+        .iter()
+        .map(|&index| (hints[index].external_id.clone(), hints[index].id.clone()))
+        .collect();
+    hint_keys.sort();
+    let mut statement_ids: Vec<String> = statement_nodes
+        .iter()
+        .map(|&index| statements[index].id.clone())
+        .collect();
+    statement_ids.sort();
+    let sort_key = (
+        hint_keys
+            .first()
+            .map(|(external_id, _)| external_id.clone())
+            .unwrap_or_default(),
+        statement_ids.first().cloned().unwrap_or_default(),
+    );
+    ComponentAssignment::Ambiguous(TieDraft {
+        sort_key,
+        tie: AmbiguousHintTie {
+            hint_observation_ids: hint_keys.into_iter().map(|(_, id)| id).collect(),
+            statement_observation_ids: statement_ids,
+        },
+    })
+}
+
+/// The unique maximum matching, as `(left, right)` pairs, when there is exactly one.
+///
+/// A closer date does not win when it is not part of that matching. A component
+/// whose maximum matching is not unique returns `None` (a tie, never a guess).
+fn unique_maximum_matching(
+    adjacent: &[Vec<usize>],
+    right_count: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if adjacent.is_empty() || right_count == 0 {
+        return None;
+    }
+    let match_right = maximum_matching(adjacent, right_count);
+    if !maximum_matching_is_unique(adjacent, &match_right) {
+        return None;
+    }
+    let pairs: Vec<(usize, usize)> = match_right
+        .iter()
+        .enumerate()
+        .filter_map(|(right, left)| left.map(|left| (left, right)))
+        .collect();
+    if pairs.len() != adjacent.len() || pairs.len() != right_count {
+        return None;
+    }
+    Some(pairs)
+}
+
+fn maximum_matching(adjacent: &[Vec<usize>], right_count: usize) -> Vec<Option<usize>> {
+    fn search(
+        left: usize,
+        adjacent: &[Vec<usize>],
+        match_right: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for &right in &adjacent[left] {
+            if seen[right] {
+                continue;
+            }
+            seen[right] = true;
+            let free = match match_right[right] {
+                Some(partner) => search(partner, adjacent, match_right, seen),
+                None => true,
+            };
+            if free {
+                match_right[right] = Some(left);
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut match_right = vec![None; right_count];
+    for left in 0..adjacent.len() {
+        let mut seen = vec![false; right_count];
+        search(left, adjacent, &mut match_right, &mut seen);
+    }
+    match_right
+}
+
+/// Another maximum matching exists when an alternating cycle does, or an
+/// alternating path can start at an unmatched vertex and end on the same side.
+fn maximum_matching_is_unique(adjacent: &[Vec<usize>], match_right: &[Option<usize>]) -> bool {
+    let left_count = adjacent.len();
+    let right_count = match_right.len();
+    let mut match_left = vec![None; left_count];
+    for (right, left) in match_right.iter().enumerate() {
+        if let Some(left) = left {
+            match_left[*left] = Some(right);
+        }
+    }
+    let mut directed = vec![Vec::new(); left_count + right_count];
+    for (left, rights) in adjacent.iter().enumerate() {
+        for &right in rights {
+            if match_left[left] == Some(right) {
+                directed[left_count + right].push(left);
+            } else {
+                directed[left].push(left_count + right);
+            }
+        }
+    }
+    if has_directed_cycle(&directed) {
+        return false;
+    }
+    for (left, partner) in match_left.iter().enumerate() {
+        if partner.is_some() {
+            continue;
+        }
+        let seen = reachable(&directed, left);
+        if (0..left_count).any(|other| other != left && seen[other]) {
+            return false;
+        }
+    }
+    let reversed = reverse_directed(&directed);
+    for (right, partner) in match_right.iter().enumerate() {
+        if partner.is_some() {
+            continue;
+        }
+        let seen = reachable(&reversed, left_count + right);
+        if (0..right_count).any(|other| other != right && seen[left_count + other]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn reverse_directed(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut reversed = vec![Vec::new(); graph.len()];
+    for (from, tos) in graph.iter().enumerate() {
+        for &to in tos {
+            reversed[to].push(from);
+        }
+    }
+    reversed
+}
+
+fn reachable(graph: &[Vec<usize>], start: usize) -> Vec<bool> {
+    let mut seen = vec![false; graph.len()];
+    let mut stack = vec![start];
+    seen[start] = true;
+    while let Some(node) = stack.pop() {
+        for &next in &graph[node] {
+            if !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+    }
+    seen
+}
+
+fn has_directed_cycle(graph: &[Vec<usize>]) -> bool {
+    fn visit(node: usize, graph: &[Vec<usize>], color: &mut [u8]) -> bool {
+        color[node] = 1;
+        for &next in &graph[node] {
+            if color[next] == 1 || (color[next] == 0 && visit(next, graph, color)) {
+                return true;
+            }
+        }
+        color[node] = 2;
+        false
+    }
+
+    let mut color = vec![0u8; graph.len()];
+    (0..graph.len()).any(|node| color[node] == 0 && visit(node, graph, &mut color))
 }
 
 /// Register the hint-feed posting backstop when the application has a hint feed id.
@@ -2300,5 +2848,819 @@ mod tests {
         assert_eq!(finding.code, Code::ObservationMismatch);
         assert_eq!(finding.refs, ["hint_feed"]);
         assert!(finding.ids.contains(&hint_observation));
+    }
+
+    fn kernel_with_chart(name: &str) -> (Tmp, Kernel, Books) {
+        let tmp = Tmp::new(name);
+        let mut kernel = open_import(tmp.path());
+        let books = chart(&mut kernel);
+        (tmp, kernel, books)
+    }
+
+    fn checking_account(kernel: &mut Kernel) -> String {
+        let id = uid("CHK1");
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        tx.create_financial_account(NewFinancialAccount {
+            id: Some(id.clone()),
+            name: "Pebble Checking".to_string(),
+            kind: FinancialKind::Checking,
+            currency: "USD".to_string(),
+            tracking_mode: TrackingMode::Transparent,
+            institution: None,
+            last4: Some("2210".to_string()),
+        })
+        .expect("checking");
+        tx.commit().expect("commit");
+        id
+    }
+
+    fn ensure_two_feeds(tx: &mut crate::v2::Transaction<'_>) -> (String, String) {
+        let hint = tx
+            .ensure_feed(NewFeed {
+                id: Some(uid("FEH1")),
+                kind: "monarch_csv".to_string(),
+                name: "Synthetic hints".to_string(),
+            })
+            .expect("hint feed");
+        let statement = tx
+            .ensure_feed(NewFeed {
+                id: Some(uid("FES1")),
+                kind: "bankstmt_json".to_string(),
+                name: "Synthetic statements".to_string(),
+            })
+            .expect("statement feed");
+        (hint, statement)
+    }
+
+    fn movement(
+        account: &str,
+        external_id: &str,
+        occurred: &str,
+        direction: &str,
+        amount_minor: i64,
+        hash_byte: u8,
+    ) -> ObservationInput {
+        ObservationInput {
+            id: None,
+            external_id: external_id.to_string(),
+            financial_account_id: account.to_string(),
+            occurred_date: occurred.to_string(),
+            posted_date: None,
+            direction: direction.to_string(),
+            amount_minor,
+            currency: "USD".to_string(),
+            description: String::new(),
+            row_hash: hash_of(hash_byte),
+            payload_json: "{}".to_string(),
+            corroborates_id: None,
+            cross_check_account_id: None,
+        }
+    }
+
+    fn with_id(mut row: ObservationInput, suffix: &str) -> ObservationInput {
+        row.id = Some(uid(suffix));
+        row
+    }
+
+    fn joined_pair(hint: &str, statement: &str, days: i64) -> JoinedHint {
+        JoinedHint {
+            hint_observation_id: uid(hint),
+            statement_observation_id: uid(statement),
+            day_difference: days,
+        }
+    }
+
+    fn tie(hints: &[&str], statements: &[&str]) -> AmbiguousHintTie {
+        AmbiguousHintTie {
+            hint_observation_ids: hints.iter().map(|suffix| uid(suffix)).collect(),
+            statement_observation_ids: statements.iter().map(|suffix| uid(suffix)).collect(),
+        }
+    }
+
+    #[test]
+    fn hint_join_reports_joined_unjoined_and_unhinted() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-counts");
+        let checking = checking_account(&mut kernel);
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        let cross = tx.ensure_cross_check_account("payroll").expect("payroll");
+        let mut payroll = with_id(
+            movement("", "payroll", "2025-10-03", "outflow", 5100, 0x90),
+            "HX01",
+        );
+        payroll.financial_account_id.clear();
+        payroll.cross_check_account_id = Some(cross);
+        let mut posted_hint = with_id(
+            movement(&books.card_fin, "post", "2025-10-02", "outflow", 4800, 0x31),
+            "HJ02",
+        );
+        posted_hint.posted_date = Some("2025-09-01".to_string());
+        let mut posted_statement = with_id(
+            movement(
+                &books.card_fin,
+                "post-stmt",
+                "2025-10-02",
+                "outflow",
+                4800,
+                0x32,
+            ),
+            "SJ02",
+        );
+        posted_statement.posted_date = Some("2025-11-01".to_string());
+        tx.import_observations(batch(
+            &hint,
+            vec![
+                with_id(
+                    movement(&books.card_fin, "join", "2025-10-02", "outflow", 4200, 0x33),
+                    "HJ01",
+                ),
+                posted_hint,
+                with_id(
+                    movement(&books.card_fin, "edge", "2025-10-01", "outflow", 4900, 0x34),
+                    "HJ03",
+                ),
+                with_id(
+                    movement(&books.card_fin, "far", "2025-10-02", "outflow", 4300, 0x35),
+                    "HA01",
+                ),
+                with_id(
+                    movement(&books.card_fin, "dir", "2025-10-02", "outflow", 4400, 0x36),
+                    "HA02",
+                ),
+                with_id(
+                    movement(&books.card_fin, "amt", "2025-10-02", "outflow", 4500, 0x37),
+                    "HA03",
+                ),
+                with_id(
+                    movement(&books.card_fin, "acct", "2025-10-02", "outflow", 4700, 0x38),
+                    "HA04",
+                ),
+                payroll,
+            ],
+        ))
+        .expect("hints");
+        tx.import_observations(batch(
+            &statement,
+            vec![
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "join-stmt",
+                        "2025-10-03",
+                        "outflow",
+                        4200,
+                        0x41,
+                    ),
+                    "SJ01",
+                ),
+                posted_statement,
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "edge-stmt",
+                        "2025-10-04",
+                        "outflow",
+                        4900,
+                        0x42,
+                    ),
+                    "SJ03",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "far-stmt",
+                        "2025-10-06",
+                        "outflow",
+                        4300,
+                        0x43,
+                    ),
+                    "SA01",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "dir-stmt",
+                        "2025-10-02",
+                        "inflow",
+                        4400,
+                        0x44,
+                    ),
+                    "SA02",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "amt-stmt",
+                        "2025-10-02",
+                        "outflow",
+                        4600,
+                        0x45,
+                    ),
+                    "SA03",
+                ),
+                with_id(
+                    movement(&checking, "acct-stmt", "2025-10-02", "outflow", 4700, 0x46),
+                    "SA04",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "only-stmt",
+                        "2025-10-08",
+                        "inflow",
+                        5200,
+                        0x47,
+                    ),
+                    "SA05",
+                ),
+            ],
+        ))
+        .expect("statements");
+        tx.commit().expect("commit");
+
+        let rev = kernel.revision().expect("rev");
+        let stored = count(&kernel, "SELECT count(*) FROM observations");
+        let join =
+            hint_join(&kernel, std::slice::from_ref(&hint), HINT_JOIN_WINDOW_DAYS).expect("join");
+        assert_eq!(kernel.revision().expect("rev"), rev);
+        assert_eq!(count(&kernel, "SELECT count(*) FROM observations"), stored);
+        assert_eq!(
+            join.joined,
+            vec![
+                joined_pair("HJ02", "SJ02", 0),
+                joined_pair("HJ01", "SJ01", 1),
+                joined_pair("HJ03", "SJ03", 3),
+            ]
+        );
+        assert_eq!(
+            join.unjoined_hint_ids,
+            vec![
+                uid("HA04"),
+                uid("HA03"),
+                uid("HA02"),
+                uid("HA01"),
+                uid("HX01")
+            ]
+        );
+        assert_eq!(
+            join.unhinted_statement_ids,
+            vec![
+                uid("SA01"),
+                uid("SA02"),
+                uid("SA03"),
+                uid("SA04"),
+                uid("SA05")
+            ]
+        );
+        assert!(join.ambiguous.is_empty());
+        assert_eq!(
+            join.counts(),
+            HintJoinCounts {
+                joined: 3,
+                unjoined: 5,
+                unhinted: 5,
+                ambiguous: 0,
+            }
+        );
+        let again =
+            hint_join(&kernel, std::slice::from_ref(&hint), HINT_JOIN_WINDOW_DAYS).expect("again");
+        assert_eq!(again, join);
+
+        let unnamed = hint_join(&kernel, &[], HINT_JOIN_WINDOW_DAYS).expect("no hint feed");
+        assert!(unnamed.joined.is_empty());
+        assert!(unnamed.unjoined_hint_ids.is_empty());
+        assert!(unnamed.ambiguous.is_empty());
+        assert_eq!(unnamed.unhinted_statement_ids.len(), stored as usize - 1);
+        let ignored = hint_join(&kernel, &["not-a-feed".to_string()], HINT_JOIN_WINDOW_DAYS)
+            .expect("ignored");
+        assert_eq!(ignored, unnamed);
+    }
+
+    #[test]
+    fn hint_join_window_is_inclusive_and_reversible() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-window");
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        tx.import_observations(batch(
+            &hint,
+            vec![with_id(
+                movement(&books.card_fin, "gap", "2025-10-02", "outflow", 2700, 0x51),
+                "HW01",
+            )],
+        ))
+        .expect("hint");
+        tx.import_observations(batch(
+            &statement,
+            vec![with_id(
+                movement(
+                    &books.card_fin,
+                    "gap-stmt",
+                    "2025-10-04",
+                    "outflow",
+                    2700,
+                    0x52,
+                ),
+                "SW01",
+            )],
+        ))
+        .expect("statement");
+        tx.commit().expect("commit");
+
+        let wide =
+            hint_join(&kernel, std::slice::from_ref(&hint), HINT_JOIN_WINDOW_DAYS).expect("wide");
+        assert_eq!(wide.joined, vec![joined_pair("HW01", "SW01", 2)]);
+        let edge = hint_join(&kernel, std::slice::from_ref(&hint), 2).expect("edge");
+        assert_eq!(edge.joined, vec![joined_pair("HW01", "SW01", 2)]);
+        let narrow = hint_join(&kernel, &[hint], 1).expect("narrow");
+        assert!(narrow.joined.is_empty());
+        assert_eq!(narrow.unjoined_hint_ids, vec![uid("HW01")]);
+        assert_eq!(narrow.unhinted_statement_ids, vec![uid("SW01")]);
+        assert!(narrow.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn hint_join_flags_ties_and_does_not_guess() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-ties");
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        tx.import_observations(batch(
+            &hint,
+            vec![
+                with_id(
+                    movement(&books.card_fin, "h-b", "2025-10-08", "outflow", 1800, 0x61),
+                    "HN02",
+                ),
+                with_id(
+                    movement(&books.card_fin, "h-a", "2025-10-08", "outflow", 1800, 0x62),
+                    "HN01",
+                ),
+                with_id(
+                    movement(&books.card_fin, "solo", "2025-10-09", "outflow", 1900, 0x63),
+                    "HN11",
+                ),
+                with_id(
+                    movement(&books.card_fin, "a-row", "2025-10-11", "inflow", 2100, 0x64),
+                    "HN21",
+                ),
+                with_id(
+                    movement(&books.card_fin, "b-row", "2025-10-11", "inflow", 2100, 0x65),
+                    "HN22",
+                ),
+                with_id(
+                    movement(&books.card_fin, "z-b", "2025-10-02", "outflow", 1700, 0x66),
+                    "HN41",
+                ),
+                with_id(
+                    movement(&books.card_fin, "z-a", "2025-10-02", "outflow", 1700, 0x67),
+                    "HN42",
+                ),
+            ],
+        ))
+        .expect("hints");
+        tx.import_observations(batch(
+            &statement,
+            vec![
+                with_id(
+                    movement(&books.card_fin, "s-b", "2025-10-08", "outflow", 1800, 0x71),
+                    "ST02",
+                ),
+                with_id(
+                    movement(&books.card_fin, "s-a", "2025-10-08", "outflow", 1800, 0x72),
+                    "ST01",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-one",
+                        "2025-10-09",
+                        "outflow",
+                        1900,
+                        0x73,
+                    ),
+                    "ST11",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-two",
+                        "2025-10-10",
+                        "outflow",
+                        1900,
+                        0x74,
+                    ),
+                    "ST12",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-only",
+                        "2025-10-11",
+                        "inflow",
+                        2100,
+                        0x75,
+                    ),
+                    "ST21",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-near",
+                        "2025-10-02",
+                        "outflow",
+                        1700,
+                        0x76,
+                    ),
+                    "ST41",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-farther",
+                        "2025-10-04",
+                        "outflow",
+                        1700,
+                        0x77,
+                    ),
+                    "ST42",
+                ),
+            ],
+        ))
+        .expect("statements");
+        tx.commit().expect("commit");
+
+        let join = hint_join(&kernel, &[hint], HINT_JOIN_WINDOW_DAYS).expect("join");
+        assert!(join.joined.is_empty());
+        assert!(join.unjoined_hint_ids.is_empty());
+        assert!(join.unhinted_statement_ids.is_empty());
+        assert_eq!(
+            join.ambiguous,
+            vec![
+                tie(&["HN21", "HN22"], &["ST21"]),
+                tie(&["HN01", "HN02"], &["ST01", "ST02"]),
+                tie(&["HN11"], &["ST11", "ST12"]),
+                tie(&["HN42", "HN41"], &["ST41", "ST42"]),
+            ]
+        );
+        assert_eq!(join.counts().ambiguous, 4);
+    }
+
+    #[test]
+    fn hint_join_assigns_the_only_maximum_matching() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-forced");
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        // The closer pair is not the only way to match both hints. H1 is three
+        // days from S1 and zero days from S2; H2 can reach only S2.
+        tx.import_observations(batch(
+            &hint,
+            vec![
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "hint-close",
+                        "2025-10-04",
+                        "outflow",
+                        2500,
+                        0x81,
+                    ),
+                    "HN31",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "hint-late",
+                        "2025-10-06",
+                        "outflow",
+                        2500,
+                        0x82,
+                    ),
+                    "HN32",
+                ),
+            ],
+        ))
+        .expect("hints");
+        tx.import_observations(batch(
+            &statement,
+            vec![
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-early",
+                        "2025-10-01",
+                        "outflow",
+                        2500,
+                        0x83,
+                    ),
+                    "ST31",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "s-mid",
+                        "2025-10-04",
+                        "outflow",
+                        2500,
+                        0x84,
+                    ),
+                    "ST32",
+                ),
+            ],
+        ))
+        .expect("statements");
+        tx.commit().expect("commit");
+
+        let join = hint_join(&kernel, &[hint], HINT_JOIN_WINDOW_DAYS).expect("join");
+        assert_eq!(
+            join.joined,
+            vec![
+                joined_pair("HN32", "ST32", 2),
+                joined_pair("HN31", "ST31", 3),
+            ]
+        );
+        assert!(join.unjoined_hint_ids.is_empty());
+        assert!(join.unhinted_statement_ids.is_empty());
+        assert!(join.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn hint_join_keeps_pairs_outside_the_window_separate() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-apart");
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        tx.import_observations(batch(
+            &hint,
+            vec![
+                with_id(
+                    movement(&books.card_fin, "late", "2025-10-21", "outflow", 3300, 0x91),
+                    "HD02",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "early",
+                        "2025-10-01",
+                        "outflow",
+                        3300,
+                        0x92,
+                    ),
+                    "HD01",
+                ),
+            ],
+        ))
+        .expect("hints");
+        tx.import_observations(batch(
+            &statement,
+            vec![
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "late-stmt",
+                        "2025-10-21",
+                        "outflow",
+                        3300,
+                        0x93,
+                    ),
+                    "SD02",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "early-stmt",
+                        "2025-10-01",
+                        "outflow",
+                        3300,
+                        0x94,
+                    ),
+                    "SD01",
+                ),
+            ],
+        ))
+        .expect("statements");
+        tx.commit().expect("commit");
+
+        let join = hint_join(&kernel, &[hint], HINT_JOIN_WINDOW_DAYS).expect("join");
+        assert_eq!(
+            join.joined,
+            vec![
+                joined_pair("HD01", "SD01", 0),
+                joined_pair("HD02", "SD02", 0),
+            ]
+        );
+        assert!(join.ambiguous.is_empty());
+        assert_eq!(join.counts().joined, 2);
+    }
+
+    #[test]
+    fn hint_join_orders_pairs_by_day_difference_then_external_id() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-order");
+        let checking = checking_account(&mut kernel);
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        tx.import_observations(batch(
+            &hint,
+            vec![
+                with_id(
+                    movement(&books.card_fin, "m-2", "2025-10-02", "outflow", 6100, 0xA1),
+                    "HP02",
+                ),
+                with_id(
+                    movement(&books.card_fin, "m-1", "2025-10-02", "outflow", 6200, 0xA2),
+                    "HP01",
+                ),
+                with_id(
+                    movement(&books.card_fin, "m-3", "2025-10-02", "outflow", 6300, 0xA3),
+                    "HP03",
+                ),
+                with_id(
+                    movement(&checking, "same", "2025-10-02", "inflow", 6400, 0xA4),
+                    "HN02",
+                ),
+                with_id(
+                    movement(&books.card_fin, "same", "2025-10-02", "inflow", 6400, 0xA5),
+                    "HN01",
+                ),
+            ],
+        ))
+        .expect("hints");
+        tx.import_observations(batch(
+            &statement,
+            vec![
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "m-2-stmt",
+                        "2025-10-02",
+                        "outflow",
+                        6100,
+                        0xB1,
+                    ),
+                    "SP12",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "m-1-stmt",
+                        "2025-10-04",
+                        "outflow",
+                        6200,
+                        0xB2,
+                    ),
+                    "SP11",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "m-3-stmt",
+                        "2025-10-04",
+                        "outflow",
+                        6300,
+                        0xB3,
+                    ),
+                    "SP13",
+                ),
+                with_id(
+                    movement(&checking, "same-a", "2025-10-02", "inflow", 6400, 0xB4),
+                    "ST01",
+                ),
+                with_id(
+                    movement(
+                        &books.card_fin,
+                        "same-b",
+                        "2025-10-02",
+                        "inflow",
+                        6400,
+                        0xB5,
+                    ),
+                    "ST02",
+                ),
+            ],
+        ))
+        .expect("statements");
+        tx.commit().expect("commit");
+
+        let join = hint_join(&kernel, &[hint], HINT_JOIN_WINDOW_DAYS).expect("join");
+        assert_eq!(
+            join.joined,
+            vec![
+                joined_pair("HP02", "SP12", 0),
+                joined_pair("HN02", "ST01", 0),
+                joined_pair("HN01", "ST02", 0),
+                joined_pair("HP01", "SP11", 2),
+                joined_pair("HP03", "SP13", 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn hint_join_uses_the_current_revision_and_skips_voids_and_corroboration() {
+        let (_tmp, mut kernel, books) = kernel_with_chart("join-live");
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+        let (hint, statement) = ensure_two_feeds(&mut tx);
+        tx.import_observations(batch(
+            &hint,
+            vec![with_id(
+                movement(
+                    &books.card_fin,
+                    "live-hint",
+                    "2025-10-10",
+                    "outflow",
+                    4200,
+                    0xC1,
+                ),
+                "HV01",
+            )],
+        ))
+        .expect("hint");
+        tx.import_observations(batch(
+            &statement,
+            vec![with_id(
+                movement(
+                    &books.card_fin,
+                    "live-stmt",
+                    "2025-10-01",
+                    "outflow",
+                    4200,
+                    0xC2,
+                ),
+                "SV01",
+            )],
+        ))
+        .expect("statement");
+        tx.commit().expect("commit");
+
+        let apart =
+            hint_join(&kernel, std::slice::from_ref(&hint), HINT_JOIN_WINDOW_DAYS).expect("apart");
+        assert!(apart.joined.is_empty());
+        assert_eq!(apart.unjoined_hint_ids, vec![uid("HV01")]);
+        assert_eq!(apart.unhinted_statement_ids, vec![uid("SV01")]);
+
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("revise");
+        tx.import_observations(batch(
+            &statement,
+            vec![with_id(
+                movement(
+                    &books.card_fin,
+                    "live-stmt",
+                    "2025-10-12",
+                    "outflow",
+                    4200,
+                    0xC3,
+                ),
+                "SV99",
+            )],
+        ))
+        .expect("revision");
+        tx.commit().expect("commit revision");
+
+        let rev = kernel.revision().expect("rev");
+        let stored = count(&kernel, "SELECT count(*) FROM observations");
+        let joined =
+            hint_join(&kernel, std::slice::from_ref(&hint), HINT_JOIN_WINDOW_DAYS).expect("joined");
+        assert_eq!(kernel.revision().expect("rev"), rev);
+        assert_eq!(count(&kernel, "SELECT count(*) FROM observations"), stored);
+        assert_eq!(joined.joined, vec![joined_pair("HV01", "SV01", 2)]);
+
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("corroborate");
+        let mut extra = with_id(
+            movement(
+                &books.card_fin,
+                "live-extra",
+                "2025-10-12",
+                "outflow",
+                4200,
+                0xC4,
+            ),
+            "SV02",
+        );
+        extra.corroborates_id = Some(uid("SV01"));
+        tx.import_observations(batch(&statement, vec![extra]))
+            .expect("corroboration");
+        tx.commit().expect("commit corroboration");
+        let still =
+            hint_join(&kernel, std::slice::from_ref(&hint), HINT_JOIN_WINDOW_DAYS).expect("still");
+        assert_eq!(still.joined, vec![joined_pair("HV01", "SV01", 2)]);
+        assert!(still.ambiguous.is_empty());
+
+        let rev = kernel.revision().expect("rev");
+        let mut tx = kernel.begin_transaction(Some(rev)).expect("void");
+        tx.void_observation(&uid("SV01"), "duplicate")
+            .expect("void");
+        tx.commit().expect("commit void");
+        let voided = hint_join(&kernel, &[hint], HINT_JOIN_WINDOW_DAYS).expect("voided");
+        assert!(voided.joined.is_empty());
+        assert!(voided.ambiguous.is_empty());
+        assert_eq!(voided.unjoined_hint_ids, vec![uid("HV01")]);
+        assert!(voided.unhinted_statement_ids.is_empty());
+        assert!(!voided.unjoined_hint_ids.contains(&uid("SV01")));
     }
 }

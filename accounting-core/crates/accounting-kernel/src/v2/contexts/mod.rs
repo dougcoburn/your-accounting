@@ -9,10 +9,11 @@ mod recipes;
 mod tags;
 
 pub use import::{
-    observation_links, register_hint_feed_check, worklist_counts, EvidenceRecord, EvidenceTarget,
-    HintFeedPostingCheck, ImportBatch, ImportOutcome, NewEvidence, NewFeed, ObservationImport,
-    ObservationInput, ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
-    CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED,
+    hint_join, observation_links, register_hint_feed_check, worklist_counts, AmbiguousHintTie,
+    EvidenceRecord, EvidenceTarget, HintFeedPostingCheck, HintJoin, HintJoinCounts, ImportBatch,
+    ImportOutcome, JoinedHint, NewEvidence, NewFeed, ObservationImport, ObservationInput,
+    ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
+    CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED, HINT_JOIN_WINDOW_DAYS,
 };
 
 use rusqlite::Error as SqlError;
