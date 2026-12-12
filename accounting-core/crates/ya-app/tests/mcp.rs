@@ -260,6 +260,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "list_paystubs",
             "map_paystub_label",
             "import_monarch_hints",
+            "worklist_counts",
         ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
@@ -2022,4 +2023,359 @@ Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Review
     assert!(!blob.contains("Secret Merchant"), "{blob}");
     assert!(!blob.contains("1.11"), "{blob}");
     assert!(!blob.contains("9999"), "{blob}");
+}
+
+use accounting_kernel::v2::{ImportBatch, Kernel, NewFeed, ObservationInput};
+use ya_app::accounts::{create_account, AccountForm};
+use ya_app::review;
+use ya_app::service::Books;
+use ya_app::worklist;
+
+fn kernel(dir: &Path, slug: &str) -> Kernel {
+    Books::new(dir.to_path_buf())
+        .entity_kernel(slug)
+        .expect("kernel")
+        .1
+}
+
+fn account(kernel: &mut Kernel, name: &str, kind: &str, last4: &str) -> String {
+    create_account(
+        kernel,
+        &AccountForm {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            tracking_mode: "transparent".to_string(),
+            institution: String::new(),
+            last4: last4.to_string(),
+        },
+    )
+    .expect("account")
+    .financial_account_id
+}
+
+fn row(
+    account: &str,
+    external: &str,
+    direction: &str,
+    amount: i64,
+    date: &str,
+) -> ObservationInput {
+    ObservationInput {
+        id: None,
+        external_id: external.to_string(),
+        financial_account_id: account.to_string(),
+        cross_check_account_id: None,
+        occurred_date: date.to_string(),
+        posted_date: None,
+        direction: direction.to_string(),
+        amount_minor: amount,
+        currency: "USD".to_string(),
+        description: "PEBBLE MARKET <script>alert(1)".to_string(),
+        row_hash: format!(
+            "{:0>64}",
+            external
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+        payload_json: "{}".to_string(),
+        corroborates_id: None,
+    }
+}
+
+struct Books3 {
+    slug: String,
+    checking: String,
+    savings: String,
+    card: String,
+}
+
+fn setup(dir: &Path) -> Books3 {
+    let entity = Books::new(dir.to_path_buf())
+        .registry()
+        .expect("registry")
+        .create_entity("Acme Corp")
+        .expect("entity");
+    let mut k = kernel(dir, &entity.slug);
+    let checking = account(&mut k, "Pebble Checking", "checking", "2210");
+    let savings = account(&mut k, "Pebble Savings", "savings", "3310");
+    let card = account(&mut k, "Pebble Card", "credit_card", "4410");
+    Books3 {
+        slug: entity.slug,
+        checking,
+        savings,
+        card,
+    }
+}
+
+fn import_rows(dir: &Path, slug: &str, feed: &str, rows: Vec<ObservationInput>) -> Vec<String> {
+    let mut k = kernel(dir, slug);
+    let rev = k.revision().expect("rev");
+    let mut tx = k.begin_transaction(Some(rev)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: None,
+            kind: "bankstmt_json".to_string(),
+            name: feed.to_string(),
+        })
+        .expect("feed");
+    let outcome = tx
+        .import_observations(ImportBatch {
+            feed_id: feed,
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows,
+        })
+        .expect("import");
+    tx.commit().expect("commit");
+    outcome.observation_ids
+}
+
+/// Slice 10 boundary: `ya mcp` exposes no tool that suggests, applies,
+/// commits or voids a recipe or a review group. The owner does those on the
+/// review page. Importing statements or hint rows is not a review action.
+#[test]
+fn ya_mcp_exposes_no_tool_that_suggests_applies_commits_or_voids() {
+    let tmp = Tmp::new("boundary");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let listed = mcp.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap().clone();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"worklist_counts"), "{names:?}");
+    // The names this slice adds to, exactly: nothing new that writes a review.
+    assert_eq!(
+        names,
+        [
+            "list_entities",
+            "create_entity",
+            "list_accounts",
+            "scan_statements",
+            "create_account",
+            "map_account",
+            "import_statements",
+            "move_account",
+            "resolve_account_issue",
+            "map_heading",
+            "ignore_heading",
+            "list_paystubs",
+            "map_paystub_label",
+            "import_monarch_hints",
+            "worklist_counts",
+        ]
+    );
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap();
+        for word in [
+            "suggest",
+            "apply",
+            "commit",
+            "void",
+            "correct",
+            "reconcile",
+            "group",
+        ] {
+            assert!(
+                !name
+                    .split('_')
+                    .any(|part| part == word || part.starts_with(word)),
+                "{name} names a review action ({word})"
+            );
+        }
+        // Titles and descriptions: no offer to suggest, apply, commit or void
+        // a recipe, a group or a review. Import tools describe imports.
+        let text = format!(
+            "{} {}",
+            tool["title"].as_str().unwrap_or(""),
+            tool["description"].as_str().unwrap_or("")
+        )
+        .to_lowercase();
+        for phrase in [
+            "suggest a recipe",
+            "apply a recipe",
+            "apply recipe",
+            "apply_recipe",
+            "commit a group",
+            "commit the group",
+            "commit a suggestion",
+            "void a group",
+            "void an observation",
+            "void a transaction",
+            "correct a group",
+        ] {
+            assert!(!text.contains(phrase), "{name} offers: {phrase}");
+        }
+        // worklist_counts is read-only and non-destructive.
+    }
+    let counts = tools
+        .iter()
+        .find(|tool| tool["name"] == "worklist_counts")
+        .expect("worklist_counts");
+    assert_eq!(counts["annotations"]["readOnlyHint"], true);
+    assert_ne!(counts["annotations"]["destructiveHint"], true);
+    assert_eq!(counts["inputSchema"]["required"], json!(["entity"]));
+    let (ok, _, _) = mcp.finish();
+    assert!(ok);
+}
+
+fn review_commit(dir: &Path, slug: &str, key: &str, category: Option<&str>) {
+    let mut k = kernel(dir, slug);
+    let rev = k.revision().expect("rev");
+    review::commit_group(
+        &mut k,
+        &[],
+        &ya_app::paycheck::ReviewInputs::default(),
+        key,
+        &review::CommitPicks {
+            category_id: category,
+            overrides: None,
+            remember: None,
+            rules: None,
+        },
+        rev,
+    )
+    .expect("commit");
+}
+
+fn add_expense_category(dir: &Path, slug: &str, name: &str) -> String {
+    let mut k = kernel(dir, slug);
+    {
+        let rev = k.revision().expect("rev");
+        review::add_category(&mut k, rev, name, "expense")
+    }
+    .expect("category")
+}
+
+#[test]
+fn worklist_counts_reports_counts_only_and_refuses_bad_input() {
+    let tmp = Tmp::new("counts");
+    let dir = tmp.path().join("data");
+    fs::create_dir_all(&dir).unwrap();
+    let b = setup(&dir);
+    let slug = b.slug.clone();
+    // October: a transfer pair (committed below), a card purchase (committed
+    // below), and a card purchase left unreviewed. November: one card purchase.
+    let oct = import_rows(
+        &dir,
+        &slug,
+        "October",
+        vec![
+            row(&b.checking, "oct-1", "outflow", 3_000, "2025-10-12"),
+            row(&b.savings, "oct-2", "inflow", 3_000, "2025-10-12"),
+            row(&b.card, "oct-3", "outflow", 2_200, "2025-10-14"),
+            row(&b.card, "oct-4", "outflow", 1_500, "2025-10-20"),
+        ],
+    );
+    import_rows(
+        &dir,
+        &slug,
+        "November",
+        vec![row(&b.card, "nov-1", "outflow", 1_800, "2025-11-14")],
+    );
+    let mut pair = [oct[0].clone(), oct[1].clone()];
+    pair.sort();
+    review_commit(&dir, &slug, &format!("s.transfer.{}", pair.join(".")), None);
+    let groceries = add_expense_category(&dir, &slug, "Groceries");
+    review_commit(
+        &dir,
+        &slug,
+        &format!("s.card_purchase.{}", oct[2]),
+        Some(&groceries),
+    );
+
+    let mut mcp = Mcp::spawn(&dir, &[], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let all = mcp.call("worklist_counts", json!({ "entity": slug }));
+    let october = mcp.call(
+        "worklist_counts",
+        json!({ "entity": slug, "month": "2025-10" }),
+    );
+    let november = mcp.call(
+        "worklist_counts",
+        json!({ "entity": slug, "month": "2025-11" }),
+    );
+
+    // The same counts as the shared worklist loader, for every month and each month.
+    let k = kernel(&dir, &slug);
+    for (got, month) in [
+        (&all, None),
+        (&october, Some("2025-10")),
+        (&november, Some("2025-11")),
+    ] {
+        let report = worklist::load(&k, &[], month).expect("worklist");
+        let mut want = worklist::to_json(&report);
+        want.as_object_mut().unwrap().remove("rows");
+        want["entity"] = json!({ "slug": slug, "name": "Acme Corp" });
+        assert_eq!(*got, want, "{month:?}");
+        assert!(got.get("rows").is_none(), "no rows");
+    }
+    drop(k);
+
+    assert_eq!(all["month"], Value::Null);
+    assert_eq!(all["strip"]["population"], 5);
+    assert_eq!(all["strip"]["reconciled"], 3);
+    assert_eq!(october["month"], "2025-10");
+    assert_eq!(october["strip"]["population"], 4);
+    assert_eq!(october["strip"]["reconciled"], 3);
+    assert_eq!(november["strip"]["population"], 1);
+    assert_eq!(november["strip"]["reconciled"], 0);
+    for counts in [&all, &october, &november] {
+        let strip = &counts["strip"];
+        let sum = [
+            "unassigned",
+            "suggested",
+            "interpreted",
+            "reconciled",
+            "voided",
+        ]
+        .iter()
+        .map(|key| strip[key].as_i64().unwrap())
+        .sum::<i64>();
+        assert_eq!(sum, strip["population"].as_i64().unwrap(), "strip sums");
+    }
+    assert!(
+        november["strip"]["suggested"].as_i64().unwrap()
+            + november["strip"]["unassigned"].as_i64().unwrap()
+            == 1
+    );
+
+    // Errors: unknown entity, missing entity, bad month. Nothing is echoed back.
+    assert_eq!(
+        mcp.call_err("worklist_counts", json!({ "entity": "no-such-entity" })),
+        "entity"
+    );
+    assert_eq!(mcp.call_err("worklist_counts", json!({})), "arguments");
+    for bad in ["2025-13", "October", "2025-1", "2025-10-01", "<script>"] {
+        assert_eq!(
+            mcp.call_err("worklist_counts", json!({ "entity": slug, "month": bad })),
+            "month",
+            "{bad}"
+        );
+    }
+    let (ok, transcript, stderr) = mcp.finish();
+    assert!(ok);
+    for secret in [
+        "PEBBLE MARKET",
+        "alert(1)",
+        "30.00",
+        "22.00",
+        "3000",
+        "2200",
+        "2210",
+        "3310",
+        "4410",
+    ] {
+        assert!(!transcript.contains(secret), "{secret} in JSON output");
+        assert!(!stderr.contains(secret), "{secret} on stderr");
+    }
+    assert!(
+        stderr.lines().count() <= 1,
+        "stderr is the startup line only: {stderr}"
+    );
 }
