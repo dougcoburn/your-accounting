@@ -1632,6 +1632,105 @@ fn membership_keyed_heading_ref_is_written_as_given() {
 }
 
 #[test]
+fn moving_an_account_repoints_its_monarch_hint_mapping() {
+    let tmp = Tmp::new("hint-move");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("import");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    mcp.call("create_entity", json!({ "name": "Example Rental LLC" }));
+    let created = mcp.call(
+        "create_account",
+        json!({
+            "entity": "example-household",
+            "name": "Pebble Checking",
+            "kind": "checking",
+            "last4": "2210",
+        }),
+    );
+    let account = created["account"]["financial_account_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let config = |entity: &str| {
+        format!(
+            "# local mapping\n\
+             feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFEED\"\n\
+             feed_name = \"Bank statements\"\n\
+             hint_feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFE02\"\n\
+             hint_feed_name = \"Monarch hints\"\n\
+             \n[[account]]\n\
+             bank = \"example\"\n\
+             kind = \"deposit\"\n\
+             key = \"2210\"\n\
+             financial_account_id = \"{account}\"\n\
+             entity = \"{entity}\"\n\
+             \n[[hint_account]]\n\
+             last4 = \"2210\"\n\
+             financial_account_id = \"{account}\"\n\
+             entity = \"{entity}\"\n\
+             \n[[hint_account]]\n\
+             last4 = \"3321\"\n\
+             financial_account_id = \"{account}\"\n\
+             entity = \"{entity}\"\n\
+             \n[[hint_account]]\n\
+             name = \"Acme Corp Payroll\"\n\
+             payroll = true\n\
+             entity = \"example-household\"\n"
+        )
+    };
+    fs::write(data.join("accounts.toml"), config("example-household")).unwrap();
+    let csv = "\
+# synthetic
+Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
+2025-10-04,Moth Market (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-64.18,e-household,Casey Sample,Reviewed,2025-10-04 09:00:00,Rowan Checker,false,hintmove1
+";
+    let path = root.join("hints.csv");
+    fs::write(&path, csv).unwrap();
+    let before = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": path.to_str().unwrap(), "dry_run": true }),
+    );
+    assert_eq!(before["accounts"][0]["entity"], "example-household");
+
+    let moved = mcp.call(
+        "move_account",
+        json!({ "entity": "example-household", "financial_account_id": account, "target_entity": "example-rental-llc" }),
+    );
+    assert_eq!(moved["moved"]["to"], "example-rental-llc");
+    // The statement row and both hint rows for the account; not the payroll row.
+    assert_eq!(moved["moved"]["mappings_repointed"], 3);
+
+    // Only the entity lines changed: comments, order and the payroll row stay.
+    let text = fs::read_to_string(data.join("accounts.toml")).unwrap();
+    let mut expected = config("example-rental-llc");
+    expected = expected.replace(
+        "name = \"Acme Corp Payroll\"\npayroll = true\nentity = \"example-rental-llc\"",
+        "name = \"Acme Corp Payroll\"\npayroll = true\nentity = \"example-household\"",
+    );
+    assert_eq!(text, expected);
+    assert!(text.contains(
+        "name = \"Acme Corp Payroll\"\npayroll = true\nentity = \"example-household\"\n"
+    ));
+
+    // The next Monarch import binds to the target entity and succeeds.
+    let dry = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": path.to_str().unwrap(), "dry_run": true }),
+    );
+    assert_eq!(dry["accounts"][0]["entity"], "example-rental-llc");
+    let imported = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": path.to_str().unwrap() }),
+    );
+    assert_eq!(imported["inserted"], 1);
+}
+
+#[test]
 fn import_monarch_hints_is_idempotent_and_names_no_merchant() {
     let tmp = Tmp::new("hints");
     let data = tmp.path().join("data");

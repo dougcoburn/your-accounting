@@ -459,11 +459,12 @@ fn hint_block(row: &HintAccount) -> String {
     out
 }
 
-/// `text` with every `[[account]]` row for `financial_account_id` set to
-/// `entity = "<entity>"` (an existing `entity` line is replaced, otherwise
+/// `text` with every `[[account]]` and `[[hint_account]]` row for
+/// `financial_account_id` set to `entity = "<entity>"` (an existing `entity` line is replaced, otherwise
 /// one is added after the `financial_account_id` line). Every other line,
 /// comments included, is kept byte for byte. Returns the new text and how
-/// many rows changed. `column=config` when the text does not parse before
+/// many rows changed (hint rows included; a payroll hint row has no financial
+/// account id and is never changed). `column=config` when the text does not parse before
 /// or after; `column=config_value` for an unsafe entity value.
 pub fn repoint_config_text(
     text: &str,
@@ -475,22 +476,26 @@ pub fn repoint_config_text(
     }
     parse_config(text).map_err(|_| ImportError::file("config"))?;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    // (start, end) line ranges of each [[account]] table. A [[hint_account]]
-    // table ends the account table and is not itself repointed.
+    // (start, end) line ranges of each [[account]] and [[hint_account]] table.
+    // A hint row names a financial account too, so it moves with the account.
+    // A payroll hint row has no `financial_account_id` and never matches.
     let mut blocks = Vec::new();
-    let mut account_start = None;
+    let mut table_start = None;
     for (index, raw) in lines.iter().enumerate() {
         let header = strip_comment(raw).trim();
         if header == "[[account]]" || header == "[[hint_account]]" {
-            if let Some(begin) = account_start.take() {
+            if let Some(begin) = table_start.take() {
                 blocks.push((begin, index));
             }
-            if header == "[[account]]" {
-                account_start = Some(index);
+            table_start = Some(index);
+        } else if header.starts_with('[') && header.ends_with(']') {
+            // Some other table ends the current one.
+            if let Some(begin) = table_start.take() {
+                blocks.push((begin, index));
             }
         }
     }
-    if let Some(begin) = account_start {
+    if let Some(begin) = table_start {
         blocks.push((begin, lines.len()));
     }
     let field = |raw: &str| -> Option<(String, String)> {
