@@ -2113,6 +2113,30 @@ impl Transaction<'_> {
         Ok(())
     }
 
+    /// One id from the source injected at `open`. Context commits use it for
+    /// rows this transaction does not allocate itself.
+    pub fn allocate_id(&mut self) -> Result<String, Error> {
+        self.ensure_open()?;
+        self.allocate(None)
+    }
+
+    /// Whether `(id, version)` is already in `recipes`. Does not write.
+    pub fn recipe_is_registered(&mut self, id: &str, version: &str) -> Result<bool, Error> {
+        self.ensure_open()?;
+        Ok(self.count(
+            "SELECT count(*) FROM recipes WHERE id = ?1 AND version = ?2",
+            &[id, version],
+        )? > 0)
+    }
+
+    /// Whether a participant with this id was passed to `open`.
+    pub fn participant_registered(&self, id: &str) -> bool {
+        self.kernel
+            .participants
+            .iter()
+            .any(|participant| participant.id() == id)
+    }
+
     /// Stage one current, non-reversal event and its postings (kernel spec §3.3).
     ///
     /// Lines only. Context links are staged by participants after this returns

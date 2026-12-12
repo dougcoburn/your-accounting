@@ -1,0 +1,549 @@
+//! Build a ChangeSet from confirmed legs. Nothing here reads or writes SQLite.
+
+use std::collections::BTreeMap;
+
+use accounting_kernel::v2::Side;
+
+use crate::v2::contract::{
+    self, fault, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, RECURRING_BILL, REFUND, TRANSFER,
+};
+use crate::v2::model::{
+    postings_balance, ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedPosting,
+    PlannedRefund, RecipeFault,
+};
+
+/// One confirmed observation and the ledger account that posts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leg {
+    pub observation_id: String,
+    pub financial_account_id: String,
+    pub ledger_account_id: String,
+    pub account_kind: String,
+    pub tracking_mode: String,
+    pub direction: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub occurred_date: String,
+}
+
+/// The category the user picked. The kernel still rejects a non-leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryAccount {
+    pub ledger_account_id: String,
+    pub account_type: String,
+}
+
+/// A purchase this refund may link. Amounts are minor units the caller already read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefundTarget {
+    pub purchase_posting_id: String,
+    pub purchase_amount_minor: i64,
+    pub already_linked_minor: i64,
+}
+
+/// One dated category amount. A debit is positive. A contra credit is negative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatedAmount {
+    pub effective_date: String,
+    pub signed_minor: i64,
+}
+
+/// Linked refunds cannot pass the purchase (INV-015, AT-018).
+pub fn refund_within_cap(purchase_minor: i64, already_linked_minor: i64, next_minor: i64) -> bool {
+    next_minor > 0
+        && purchase_minor > 0
+        && already_linked_minor >= 0
+        && already_linked_minor
+            .checked_add(next_minor)
+            .is_some_and(|sum| sum <= purchase_minor)
+}
+
+/// Period totals from category lines. The month is the effective date's `YYYY-MM`.
+pub fn period_nets(lines: &[DatedAmount]) -> Option<Vec<(String, i64)>> {
+    let mut nets: BTreeMap<String, i64> = BTreeMap::new();
+    for line in lines {
+        let month = line.effective_date.get(..7)?;
+        if month.len() != 7 || month.as_bytes().get(4) != Some(&b'-') {
+            return None;
+        }
+        let entry = nets.entry(month.to_string()).or_insert(0);
+        *entry = entry.checked_add(line.signed_minor)?;
+    }
+    Some(nets.into_iter().collect())
+}
+
+/// Purchase amount minus linked refunds. The cohort view of one purchase (AT-017).
+pub fn cohort_net(purchase_minor: i64, linked_refund_minor: i64) -> Option<i64> {
+    purchase_minor.checked_sub(linked_refund_minor)
+}
+
+pub fn expand_transfer(legs: &[Leg]) -> Result<ChangeSet, RecipeFault> {
+    expand_pair(TRANSFER, legs, transfer_leg)
+}
+
+pub fn expand_card_payoff(legs: &[Leg]) -> Result<ChangeSet, RecipeFault> {
+    if legs.len() != 2 {
+        return Err(fault("incomplete"));
+    }
+    expand_pair(CARD_PAYOFF, legs, payoff_leg)
+}
+
+pub fn expand_card_purchase(
+    leg: &Leg,
+    category: &CategoryAccount,
+) -> Result<ChangeSet, RecipeFault> {
+    expense_outflow(CARD_PURCHASE, leg, category, "credit_card")
+}
+
+pub fn expand_recurring_bill(
+    leg: &Leg,
+    category: &CategoryAccount,
+) -> Result<ChangeSet, RecipeFault> {
+    if !cash_like(&leg.account_kind) {
+        return Err(fault("shape"));
+    }
+    expense_outflow(RECURRING_BILL, leg, category, &leg.account_kind)
+}
+
+pub fn expand_dividend(leg: &Leg, category: &CategoryAccount) -> Result<ChangeSet, RecipeFault> {
+    if leg.direction != "inflow" || !income_account(&leg.account_kind) || !transparent(leg) {
+        return Err(fault("shape"));
+    }
+    if category.account_type != "income" {
+        return Err(fault("shape"));
+    }
+    let postings = vec![
+        posting(
+            &leg.ledger_account_id,
+            &leg.currency,
+            Side::Debit,
+            leg.amount_minor,
+        )?,
+        posting(
+            &category.ledger_account_id,
+            &leg.currency,
+            Side::Credit,
+            leg.amount_minor,
+        )?,
+    ];
+    single(DIVIDEND_INTEREST, leg, postings, 0, None)
+}
+
+pub fn expand_refund(
+    leg: &Leg,
+    category: &CategoryAccount,
+    link: Option<&RefundTarget>,
+) -> Result<ChangeSet, RecipeFault> {
+    if leg.direction != "inflow" || !transparent(leg) {
+        return Err(fault("shape"));
+    }
+    if !matches!(
+        leg.account_kind.as_str(),
+        "credit_card" | "checking" | "savings" | "cash"
+    ) {
+        return Err(fault("shape"));
+    }
+    if category.account_type != "expense" {
+        return Err(fault("shape"));
+    }
+    let refund = match link {
+        Some(target) => {
+            if !refund_within_cap(
+                target.purchase_amount_minor,
+                target.already_linked_minor,
+                leg.amount_minor,
+            ) {
+                return Err(fault("refund_cap"));
+            }
+            if target.purchase_posting_id.is_empty() {
+                return Err(fault("shape"));
+            }
+            Some(PlannedRefund {
+                line_index: 1,
+                purchase_posting_id: target.purchase_posting_id.clone(),
+                amount_minor: leg.amount_minor,
+                purchase_amount_minor: target.purchase_amount_minor,
+                already_linked_minor: target.already_linked_minor,
+            })
+        }
+        None => None,
+    };
+    let postings = vec![
+        posting(
+            &leg.ledger_account_id,
+            &leg.currency,
+            Side::Debit,
+            leg.amount_minor,
+        )?,
+        posting(
+            &category.ledger_account_id,
+            &leg.currency,
+            Side::Credit,
+            leg.amount_minor,
+        )?,
+    ];
+    single(REFUND, leg, postings, 0, refund)
+}
+
+fn expense_outflow(
+    code: &'static str,
+    leg: &Leg,
+    category: &CategoryAccount,
+    kind: &str,
+) -> Result<ChangeSet, RecipeFault> {
+    if leg.direction != "outflow" || leg.account_kind != kind || !transparent(leg) {
+        return Err(fault("shape"));
+    }
+    if category.account_type != "expense" {
+        return Err(fault("shape"));
+    }
+    let postings = vec![
+        posting(
+            &category.ledger_account_id,
+            &leg.currency,
+            Side::Debit,
+            leg.amount_minor,
+        )?,
+        posting(
+            &leg.ledger_account_id,
+            &leg.currency,
+            Side::Credit,
+            leg.amount_minor,
+        )?,
+    ];
+    single(code, leg, postings, 1, None)
+}
+
+fn expand_pair(
+    code: &'static str,
+    legs: &[Leg],
+    shape: fn(&Leg, &Leg) -> bool,
+) -> Result<ChangeSet, RecipeFault> {
+    let hints = contract::contract(code).ok_or(fault("shape"))?.hints;
+    if legs.len() < 2 || legs.len() > hints.max_participants {
+        return Err(fault("incomplete"));
+    }
+    let outflow = &legs[0];
+    if outflow.direction != "outflow" || !transparent(outflow) {
+        return Err(fault("shape"));
+    }
+    let mut inflow_total = 0i64;
+    for inflow in &legs[1..] {
+        if !shape(outflow, inflow) || !transparent(inflow) || inflow.direction != "inflow" {
+            return Err(fault("shape"));
+        }
+        if inflow.currency != outflow.currency
+            || inflow.financial_account_id == outflow.financial_account_id
+        {
+            return Err(fault("shape"));
+        }
+        if !contract::within_window(
+            &outflow.occurred_date,
+            &inflow.occurred_date,
+            hints.window_days,
+        ) {
+            return Err(fault("window"));
+        }
+        inflow_total = inflow_total
+            .checked_add(inflow.amount_minor)
+            .ok_or(fault("shape"))?;
+    }
+    if inflow_total != outflow.amount_minor {
+        return Err(fault("shape"));
+    }
+    let mut seen = vec![outflow.observation_id.as_str()];
+    for inflow in &legs[1..] {
+        if seen.contains(&inflow.observation_id.as_str()) {
+            return Err(fault("shape"));
+        }
+        seen.push(inflow.observation_id.as_str());
+    }
+    let mut postings = vec![posting(
+        &outflow.ledger_account_id,
+        &outflow.currency,
+        Side::Credit,
+        outflow.amount_minor,
+    )?];
+    let mut links = vec![PlannedLink {
+        line_index: 0,
+        observation_id: outflow.observation_id.clone(),
+    }];
+    for (index, inflow) in legs[1..].iter().enumerate() {
+        postings.push(posting(
+            &inflow.ledger_account_id,
+            &inflow.currency,
+            Side::Debit,
+            inflow.amount_minor,
+        )?);
+        links.push(PlannedLink {
+            line_index: index + 1,
+            observation_id: inflow.observation_id.clone(),
+        });
+    }
+    if !postings_balance(&postings) {
+        return Err(fault("unbalanced"));
+    }
+    Ok(one(code, earliest(legs), code, postings, links, None))
+}
+
+fn transfer_leg(outflow: &Leg, inflow: &Leg) -> bool {
+    transfer_asset(&outflow.account_kind) && transfer_asset(&inflow.account_kind)
+}
+
+fn payoff_leg(outflow: &Leg, inflow: &Leg) -> bool {
+    cash_like(&outflow.account_kind) && inflow.account_kind == "credit_card"
+}
+
+fn single(
+    code: &'static str,
+    leg: &Leg,
+    postings: Vec<PlannedPosting>,
+    link_at: usize,
+    refund: Option<PlannedRefund>,
+) -> Result<ChangeSet, RecipeFault> {
+    if leg.amount_minor <= 0 {
+        return Err(fault("shape"));
+    }
+    if !postings_balance(&postings) {
+        return Err(fault("unbalanced"));
+    }
+    Ok(one(
+        code,
+        leg.occurred_date.clone(),
+        code,
+        postings,
+        vec![PlannedLink {
+            line_index: link_at,
+            observation_id: leg.observation_id.clone(),
+        }],
+        refund,
+    ))
+}
+
+fn one(
+    code: &'static str,
+    date: String,
+    description: &'static str,
+    postings: Vec<PlannedPosting>,
+    links: Vec<PlannedLink>,
+    refund: Option<PlannedRefund>,
+) -> ChangeSet {
+    ChangeSet {
+        recipe_id: code,
+        recipe_version: contract::VERSION,
+        settlement_instance_id: None,
+        groups: vec![PlannedGroup {
+            role: code.to_string(),
+            state: PlanState::Reconcile,
+            effective_date: date,
+            description: description.to_string(),
+            postings,
+            links,
+            refund,
+            members: Vec::new(),
+        }],
+    }
+}
+
+fn posting(
+    ledger_account_id: &str,
+    currency: &str,
+    side: Side,
+    amount_minor: i64,
+) -> Result<PlannedPosting, RecipeFault> {
+    if ledger_account_id.is_empty() || amount_minor <= 0 || currency.len() != 3 {
+        return Err(fault("shape"));
+    }
+    Ok(PlannedPosting {
+        ledger_account_id: ledger_account_id.to_string(),
+        currency: currency.to_string(),
+        side,
+        amount_minor,
+    })
+}
+
+fn earliest(legs: &[Leg]) -> String {
+    legs.iter()
+        .map(|leg| leg.occurred_date.as_str())
+        .min()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn transparent(leg: &Leg) -> bool {
+    leg.tracking_mode == "transparent"
+}
+
+fn cash_like(kind: &str) -> bool {
+    matches!(kind, "checking" | "savings" | "cash")
+}
+
+fn transfer_asset(kind: &str) -> bool {
+    cash_like(kind) || matches!(kind, "brokerage" | "retirement" | "hsa")
+}
+
+fn income_account(kind: &str) -> bool {
+    cash_like(kind) || kind == "brokerage"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leg(id: &str, account: &str, kind: &str, direction: &str, amount: i64, date: &str) -> Leg {
+        Leg {
+            observation_id: id.to_string(),
+            financial_account_id: account.to_string(),
+            ledger_account_id: format!("ledger-{account}"),
+            account_kind: kind.to_string(),
+            tracking_mode: "transparent".to_string(),
+            direction: direction.to_string(),
+            amount_minor: amount,
+            currency: "USD".to_string(),
+            occurred_date: date.to_string(),
+        }
+    }
+
+    fn expense() -> CategoryAccount {
+        CategoryAccount {
+            ledger_account_id: "groceries".to_string(),
+            account_type: "expense".to_string(),
+        }
+    }
+
+    #[test]
+    fn transfer_of_five_hundred_has_no_category_posting() {
+        let set = expand_transfer(&[
+            leg(
+                "out",
+                "checking",
+                "checking",
+                "outflow",
+                50_000,
+                "2025-10-15",
+            ),
+            leg("inn", "card", "credit_card", "inflow", 50_000, "2025-10-16"),
+        ]);
+        assert!(set.is_err());
+        let set = expand_card_payoff(&[
+            leg(
+                "out",
+                "checking",
+                "checking",
+                "outflow",
+                50_000,
+                "2025-10-15",
+            ),
+            leg("inn", "card", "credit_card", "inflow", 50_000, "2025-10-16"),
+        ])
+        .expect("payoff");
+        assert!(set.settlement_instance_id.is_none());
+        let group = &set.groups[0];
+        assert!(group
+            .postings
+            .iter()
+            .all(|posting| posting.ledger_account_id.starts_with("ledger-")));
+        assert!(postings_balance(&group.postings));
+    }
+
+    #[test]
+    fn n_sum_transfer_balances_and_a_fifth_part_does_not() {
+        let set = expand_transfer(&[
+            leg("out", "checking", "checking", "outflow", 60, "2025-10-01"),
+            leg("a", "broker", "brokerage", "inflow", 10, "2025-10-01"),
+            leg("b", "broker", "brokerage", "inflow", 20, "2025-10-02"),
+            leg("c", "savings", "savings", "inflow", 30, "2025-10-03"),
+        ])
+        .expect("transfer");
+        assert_eq!(set.groups[0].links.len(), 4);
+        assert!(expand_transfer(&[
+            leg("out", "checking", "checking", "outflow", 100, "2025-10-01"),
+            leg("a", "broker", "brokerage", "inflow", 20, "2025-10-01"),
+            leg("b", "broker", "brokerage", "inflow", 20, "2025-10-01"),
+            leg("c", "broker", "brokerage", "inflow", 20, "2025-10-01"),
+            leg("d", "broker", "brokerage", "inflow", 20, "2025-10-01"),
+            leg("e", "broker", "brokerage", "inflow", 20, "2025-10-01"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn refund_cap_rejects_the_excess_and_a_linked_hundred_fits() {
+        let purchase = RefundTarget {
+            purchase_posting_id: "post-1".to_string(),
+            purchase_amount_minor: 10_000,
+            already_linked_minor: 0,
+        };
+        let card = leg(
+            "back",
+            "card",
+            "credit_card",
+            "inflow",
+            11_000,
+            "2025-10-02",
+        );
+        assert_eq!(
+            expand_refund(&card, &expense(), Some(&purchase))
+                .unwrap_err()
+                .code,
+            "refund_cap"
+        );
+        let card = leg(
+            "back",
+            "card",
+            "credit_card",
+            "inflow",
+            10_000,
+            "2025-10-02",
+        );
+        let set = expand_refund(&card, &expense(), Some(&purchase)).expect("refund");
+        assert_eq!(set.groups[0].refund.as_ref().unwrap().line_index, 1);
+        assert_eq!(set.groups[0].postings[1].side, Side::Credit);
+        let alone = expand_refund(&card, &expense(), None).expect("standalone");
+        assert!(alone.groups[0].refund.is_none());
+    }
+
+    #[test]
+    fn period_and_cohort_split_september_from_october() {
+        let periods = period_nets(&[
+            DatedAmount {
+                effective_date: "2025-09-12".to_string(),
+                signed_minor: 10_000,
+            },
+            DatedAmount {
+                effective_date: "2025-10-03".to_string(),
+                signed_minor: -10_000,
+            },
+        ])
+        .expect("periods");
+        assert_eq!(
+            periods,
+            vec![
+                ("2025-09".to_string(), 10_000),
+                ("2025-10".to_string(), -10_000)
+            ]
+        );
+        assert_eq!(cohort_net(10_000, 10_000), Some(0));
+    }
+
+    #[test]
+    fn purchase_debits_the_category_and_credits_the_card() {
+        let set = expand_card_purchase(
+            &leg(
+                "buy",
+                "card",
+                "credit_card",
+                "outflow",
+                10_000,
+                "2025-09-12",
+            ),
+            &expense(),
+        )
+        .expect("purchase");
+        let postings = &set.groups[0].postings;
+        assert_eq!(postings[0].side, Side::Debit);
+        assert_eq!(postings[0].ledger_account_id, "groceries");
+        assert_eq!(postings[1].side, Side::Credit);
+        assert_eq!(set.groups[0].links[0].line_index, 1);
+    }
+}

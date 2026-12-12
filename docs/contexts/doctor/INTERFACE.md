@@ -6,7 +6,7 @@
 
 The kernel owns one read-only runner and one finding shape. Each context contributes its own checks. The runner imports no context logic.
 
-**Code today:** `accounting-kernel`, module `v2/doctor/` (`mod.rs` runner, `ledger.rs` the six ledger-core checks). Observation import registers its checks through `ObservationImport::register_doctor_checks`.
+**Code today:** `accounting-kernel`, module `v2/doctor/` (`mod.rs` runner, `ledger.rs` the six ledger-core checks). Observation import registers its checks through `ObservationImport::register_doctor_checks`. Recipes registers `recipes.refund_cap` and `recipes.unsealed_rows` through `register_recipe_checks`.
 
 ## Owned terms (1)
 
@@ -35,8 +35,12 @@ The kernel owns one read-only runner and one finding shape. Each context contrib
 | `import.evidence_hash` | observation-import | bugcheck |
 | `import.orphan_evidence` | observation-import | import |
 | `import.hint_feed_posted` | observation-import | import |
+| `recipes.refund_cap` | recipes | bugcheck |
+| `recipes.unsealed_rows` | recipes | bugcheck |
 
-**Planned, not built:** recipe check (U29, U31; `registry` scope), `doctor_fx_clearing_shape` and rate plausibility (FX unit), registry entry check (U36), refund-link and tag seal checks (U27, U34/U36).
+`recipes.refund_cap` lists purchase posting ids whose current, non-superseded refund links exceed the purchase (INV-015). `recipes.unsealed_rows` reads `doctor_unsealed_rows` for `refund_links`. The application registers both on every entity open. A legal refund leaves them quiet.
+
+**Planned, not built:** recipe check (U29, U31; `registry` scope), `doctor_fx_clearing_shape` and rate plausibility (FX unit), registry entry check (U36), tag seal checks (U34/U36).
 
 **Source evidence and chain review: no doctor check exists.** Balance mismatches are account issues (ADR 0014), shown by `ya serve` and `ya mcp` and resolved by the owner. Coverage gaps are information computed on read. Whether either should also be a doctor finding is open (see ADR 0016, open items). Nothing in the doctor reads paystub evidence.
 

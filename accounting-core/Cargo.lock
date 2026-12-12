@@ -27,6 +27,7 @@ name = "accounting-recipes"
 version = "0.1.0"
 dependencies = [
  "accounting-kernel",
+ "paystub-adapter",
  "rusqlite",
 ]
 
@@ -423,6 +424,7 @@ name = "ya-app"
 version = "0.1.0"
 dependencies = [
  "accounting-kernel",
+ "accounting-recipes",
  "monarch-adapter",
  "paystub-adapter",
  "rusqlite",

@@ -109,8 +109,8 @@ impl Transaction<'_> {
     ///
     /// Does not create events or clearing postings. A draft that still has an
     /// expected slot, or an observation member not linked to one of
-    /// `posting_ids`, is `RecipeIncomplete` (INV-008). Until the recipe
-    /// contract (U25) names required roles, the draft's members are those roles.
+    /// `posting_ids`, is `RecipeIncomplete` (INV-008). The recipe contract
+    /// names the roles; the draft's members are those slots.
     pub fn reconcile_group(&mut self, request: ReconcileGroup) -> Result<String, Error> {
         self.ensure_open()?;
         if request.posting_ids.is_empty() {

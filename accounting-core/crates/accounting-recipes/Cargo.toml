@@ -7,6 +7,7 @@ description = "Recipe Compilers and execution extension tables (Application Ring
 
 [dependencies]
 accounting-kernel = { workspace = true }
+paystub-adapter = { path = "../paystub-adapter" }
 rusqlite = { workspace = true }
 
 [lints]

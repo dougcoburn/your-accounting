@@ -12,6 +12,7 @@ serde_json = "=1.0.138"
 monarch-adapter = { path = "../monarch-adapter" }
 paystub-adapter = { path = "../paystub-adapter" }
 statement-adapter = { path = "../statement-adapter" }
+accounting-recipes = { path = "../accounting-recipes" }
 
 [lints]
 workspace = true

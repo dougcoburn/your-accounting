@@ -28,12 +28,12 @@ pub use chain::{
     DerivedOpening, IssueSync, NextStatement, StatementMovement, ADJACENT_DAYS,
 };
 pub use contexts::{
-    hint_join, observation_links, register_hint_feed_check, worklist_counts, AmbiguousHintTie,
-    EvidenceRecord, EvidenceTarget, HintFeedPostingCheck, HintJoin, HintJoinCounts, ImportBatch,
-    ImportOutcome, JoinedHint, NewEvidence, NewFeed, ObservationImport, ObservationInput,
-    ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
-    CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED as CHECK_IMPORT_UNSEALED,
-    HINT_JOIN_WINDOW_DAYS,
+    hint_join, match_observations, observation_links, register_hint_feed_check, worklist_counts,
+    AmbiguousHintTie, EvidenceRecord, EvidenceTarget, HintFeedPostingCheck, HintJoin,
+    HintJoinCounts, ImportBatch, ImportOutcome, JoinedHint, MatchObservation, NewEvidence, NewFeed,
+    ObservationImport, ObservationInput, ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED,
+    CHECK_EVIDENCE_HASH, CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE,
+    CHECK_UNSEALED as CHECK_IMPORT_UNSEALED, HINT_JOIN_WINDOW_DAYS, OBSERVATION_IMPORT_ID,
 };
 pub use doctor::{
     exit_status, DoctorCheck, DoctorRunner, Finding, Scope, Severity, CHECK_FOREIGN_KEYS,

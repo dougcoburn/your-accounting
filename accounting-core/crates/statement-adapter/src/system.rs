@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use accounting_kernel::v2::{Clock, IdSource, Kernel, ObservationImport};
+use accounting_kernel::v2::{Clock, ContextParticipant, IdSource, Kernel, ObservationImport};
 
 use crate::error::ImportError;
 
@@ -47,6 +47,17 @@ impl IdSource for RandomIds {
 /// `<data>/evidence/<slug>/` (ADR 0004: evidence is per entity database).
 /// The caller checks that `slug` is a registry slug.
 pub fn open_entity(data_dir: &Path, slug: &str) -> Result<Kernel, ImportError> {
+    open_entity_with(data_dir, slug, Vec::new())
+}
+
+/// [`open_entity`] plus participants registered after observation import.
+/// Statement import does not depend on a recipe crate; the application passes
+/// the recipes participant here.
+pub fn open_entity_with(
+    data_dir: &Path,
+    slug: &str,
+    extra: Vec<Box<dyn ContextParticipant>>,
+) -> Result<Kernel, ImportError> {
     if slug.is_empty()
         || !slug
             .bytes()
@@ -58,12 +69,14 @@ pub fn open_entity(data_dir: &Path, slug: &str) -> Result<Kernel, ImportError> {
     std::fs::create_dir_all(&evidence).map_err(|_| ImportError::file("database"))?;
     std::fs::create_dir_all(data_dir.join("db")).map_err(|_| ImportError::file("database"))?;
     let import = ObservationImport::new(evidence);
+    let mut participants = vec![import.participant()];
+    participants.extend(extra);
     let mut kernel = Kernel::open_with(
         data_dir.join("db").join(format!("{slug}.sqlite")),
         Box::new(UtcClock),
         Box::new(RandomIds),
         "ya",
-        vec![import.participant()],
+        participants,
     )
     .map_err(ImportError::kernel)?;
     import.register_doctor_checks(&mut kernel);

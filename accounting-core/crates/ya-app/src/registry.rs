@@ -10,8 +10,9 @@
 use std::path::{Path, PathBuf};
 
 use accounting_kernel::v2::{register_hint_feed_check, Kernel, NewEntity};
+use accounting_recipes::v2::{recipes_participant, register_recipe_checks};
 use rusqlite::{params, Connection, OptionalExtension};
-use statement_adapter::{load_config, open_entity};
+use statement_adapter::{load_config, open_entity_with};
 
 use crate::error::AppError;
 
@@ -243,7 +244,7 @@ version used. Pick another name, for example {slug} books"
                 ),
             ));
         }
-        let mut kernel = open_entity(&self.data_dir, &slug)?;
+        let mut kernel = open_kernel(&self.data_dir, &slug)?;
         let revision = kernel.revision()?;
         let mut tx = kernel.begin_transaction(Some(revision))?;
         tx.create_entity(NewEntity {
@@ -282,7 +283,7 @@ version used. Pick another name, for example {slug} books"
                 "the entity database file is missing",
             ));
         }
-        let mut kernel = open_entity(&self.data_dir, &entity.slug)?;
+        let mut kernel = open_kernel(&self.data_dir, &entity.slug)?;
         match kernel.entity()? {
             Some(row) if row.id == entity.entity_id && row.party_id == entity.party_id => {
                 register_hint_role(&self.data_dir, &mut kernel);
@@ -294,6 +295,13 @@ version used. Pick another name, for example {slug} books"
             )),
         }
     }
+}
+
+/// Observation import stays first. Recipe checks are registered on every open.
+fn open_kernel(data_dir: &Path, slug: &str) -> Result<Kernel, AppError> {
+    let mut kernel = open_entity_with(data_dir, slug, vec![recipes_participant()])?;
+    register_recipe_checks(&mut kernel);
+    Ok(kernel)
 }
 
 /// The hint role lives in `accounts.toml`, not in the entity database.

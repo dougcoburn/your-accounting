@@ -62,7 +62,7 @@ pub use crate::local::{
     repoint_config_text, statement_accounts, write_config_text, ConfigAccount, ExtractedFile,
     FileResult, FileStatus, HintAccount, ImportConfig, LocalOutcome, UnmappedAccount,
 };
-pub use crate::system::{new_id, open_entity, RandomIds, UtcClock};
+pub use crate::system::{new_id, open_entity, open_entity_with, RandomIds, UtcClock};
 pub use crate::unsupported::UnsupportedDetail;
 
 const IMPORTER: &str = "statement_json";
