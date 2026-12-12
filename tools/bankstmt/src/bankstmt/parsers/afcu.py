@@ -18,7 +18,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 
-from bankstmt.accounts import AccountSettings, load_accounts, lookup_heading, normalize_heading
+from bankstmt.accounts import (
+    AccountSettings,
+    load_accounts,
+    lookup_heading_entry,
+    normalize_heading,
+)
 from bankstmt.model import (
     Account,
     AccountKind,
@@ -900,7 +905,7 @@ def parse_lines(
     for bi, b in enumerate(raw.blocks):
         assert b.columns is not None
         # unmapped -> UnmappedHeadingError (exit 3)
-        st = lookup_heading(settings, BANK, b.title, member)
+        st, by_member = lookup_heading_entry(settings, BANK, b.title, member)
         assert st.key is not None
         txns = _transactions(b, extract_rows(b))
         out.append(
@@ -909,7 +914,9 @@ def parse_lines(
                     product=b.title,
                     kind=b.columns.kind,
                     account_key=st.key,
-                    number_last4=st.last4,
+                    # A membership entry's last4 is shared by the membership's
+                    # other accounts; the distinct key identifies this section.
+                    number_last4=None if by_member else st.last4,
                 ),
                 period=Period(start, end),
                 summary=_summary_model(b, pairs[bi], txns),

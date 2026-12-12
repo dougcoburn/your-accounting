@@ -141,7 +141,10 @@ last4 = "0002"
 
 The membership is the masked membership number on page 1 ("Account Number:
 XXXXXX0002", last 4). When it cannot be read, or that membership has no entry,
-the plain heading is used.
+the plain heading is used. A section matched by a membership entry does not
+emit that entry's `last4` as `number_last4`: ya maps a section by
+`number_last4` when present, and the membership's last 4 is shared with its
+other accounts (its checking), so the section is mapped by its own `key`.
 
 - An AFCU heading missing from the map exits 3 with "add this account to
   local/accounts.toml". If the bank renames an account, add the new heading
