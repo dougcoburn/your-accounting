@@ -143,3 +143,7 @@ Exit 2 from the extractor (`column=reconciliation`) and exit 3 (`column=unsuppor
 - The stored `balance_minor` uses the kernel's sign: positive means an asset held or a liability owed, and a card credit balance is negative. Card and loan closings are stored owed-positive. The chain never blocks an import (ADR 0014). Openings are derived (current closing minus the statement's net movement), and the account's opening balance is the derived opening of its earliest statement. Statements at most 7 days apart are checked: a different opening is a balance mismatch, an open issue on the Accounts page until you resolve it. Statements further apart leave a coverage gap, shown for information only; it disappears once statements fill it. Every import rechecks both neighbours, so files can be imported in any order.
 
 Errors name the file index and the account key. They do not include a description or an amount. An account that is not mapped to exactly one USD financial account fails the whole file and writes nothing.
+
+## Review page (slice 7)
+
+Open http://127.0.0.1:PORT/e/ENTITY/review?month=2025-10 (or /review?entity=ENTITY&month=2025-10). The page is links and forms only, with no JavaScript. Suggestions show a tier and a Why line. Nothing is written until you click Commit, Commit N in a Commit run, Clear recipe, Add category or Void. Back up local-data before the first real commit.

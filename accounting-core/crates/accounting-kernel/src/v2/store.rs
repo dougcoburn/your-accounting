@@ -759,6 +759,43 @@ impl Kernel {
             .map_err(|e| map_sql(e, SqlSite::Read))
     }
 
+    /// Leaf category accounts (no child account), current names, ordered by
+    /// name then id. The review page's category picker (slice 7).
+    pub fn ledger_categories(&self) -> Result<Vec<LedgerAccountRow>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.id, a.financial_account_id, a.account_type, a.kind, a.parent_id,
+                        coalesce(
+                          (SELECT n.name FROM reference_current_names n
+                           WHERE n.target_kind = 'ledger_account' AND n.target_id = a.id),
+                          a.name
+                        ) AS current_name
+                 FROM ledger_accounts a
+                 WHERE a.kind = 'category'
+                   AND NOT EXISTS (SELECT 1 FROM ledger_accounts c WHERE c.parent_id = a.id)
+                 ORDER BY current_name, a.id",
+            )
+            .map_err(|e| map_sql(e, SqlSite::Read))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(LedgerAccountRow {
+                    id: row.get(0)?,
+                    financial_account_id: row.get(1)?,
+                    account_type: row.get(2)?,
+                    kind: row.get(3)?,
+                    parent_id: row.get(4)?,
+                    name: row.get(5)?,
+                })
+            })
+            .map_err(|e| map_sql(e, SqlSite::Read))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| map_sql(e, SqlSite::Read))?);
+        }
+        Ok(out)
+    }
+
     /// Category accounts whose current name is `name` (latest rename, else the original).
     pub fn ledger_categories_named(&self, name: &str) -> Result<Vec<LedgerAccountRow>, Error> {
         self.collect_rows(

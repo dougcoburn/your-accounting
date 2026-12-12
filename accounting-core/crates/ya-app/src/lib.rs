@@ -39,6 +39,8 @@ pub mod paystub_json;
 pub mod paystubs;
 pub mod registry;
 pub mod relocate;
+pub mod review;
+pub mod review_page;
 pub mod routing;
 pub mod scan_detail;
 pub mod service;

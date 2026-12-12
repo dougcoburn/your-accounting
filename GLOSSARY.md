@@ -56,6 +56,12 @@ A movement a recipe says must exist in another account (e.g. HSA receipt for a p
 **Review state** (per live observation):
 Unreviewed (no recipe chosen), Interpreted (draft: recipe chosen, group not yet complete), Reconciled (settlement group complete and committed). Unreviewed splits on the strip into **Suggested** (the observation is in a computed suggestion) and **Unassigned** (it is in none). A voided observation is not a review state. It stays on the strip so the counts add up, and it is not a to-do. Agreement with a statement is a separate term: Statement-matched. A transaction's overall state is derived from its lines.
 
+**Tier** (T1-T4):
+The deterministic evidence level of a suggestion, never a probability (recipe-review-ux H3). T1: a saved rule and every Match hint the recipe declares; T2: every declared hint; T3: some; T4: no suggestion (the Unassigned lane). A recipe with a Category slot declares a category hint that only a saved rule or a mapped category supplies, so it is at most T3 until saved rules exist. Monarch hints add evidence to the Why line and never set a tier alone. _Avoid_: "confidence". _Synthetic_: a same-day checking outflow and savings inflow of equal amount is a T2 transfer.
+
+**Commit run**:
+The two-step bulk Commit on the review page: select T1 or T2 groups of a simple recipe type (every slot an observation) with no flag, read a summary (count by recipe type and Division, totals, excluded groups with reasons), then click Commit N. Each group is its own commit. Nothing commits without that click. _Synthetic_: three T2 transfers selected, summary shown, Commit 3.
+
 **Interpreted sub-state** (of one Interpreted observation, and of its settlement group):
 Draft, Needs answer, Blocked, or Ready. Exactly one is shown. Precedence is Blocked, then Needs answer, then Draft, then Ready, and the four sum to Interpreted. **Blocked** is only the group that is missing its counterpart observation (a required observation or expected-movement slot, or a stored expected slot). **Needs answer** is a typed question on the group that nobody has answered. **Draft** is a recipe chosen with a category still unfilled or a residual that is not zero. **Ready** is complete, zero residual, and not yet committed. An observation that sits in more than one draft shows the stricter sub-state. These are not new Review states, and Open is not an end state. _Avoid_: treating Case verdict labels (Open, Specified, Corrected, Accepted) as extra states. They map onto Unreviewed, these sub-states, or Reconciled.
 
