@@ -49,11 +49,13 @@ pub fn statement_sections(json: &str) -> Result<Vec<StatementSection>, ImportErr
 /// What importing the selected sections would do. Counts only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportPreview {
-    /// Rows with no current observation for this feed and transaction id.
+    /// Rows with no observation for this feed, transaction id and destination
+    /// account (the same lookup the import runs).
     pub new: u32,
     /// Rows whose current observation has a different row hash.
     pub revised: u32,
-    /// Rows already stored with the same row hash.
+    /// Rows already stored with the same row hash, or whose observation is
+    /// voided (an import leaves a voided observation as it is).
     pub unchanged: u32,
     /// Sections whose closing for this period is already stored, same value.
     pub closings_recorded: u32,
@@ -100,12 +102,20 @@ pub fn preview_statement_sections(
     };
     for account in &ready {
         for row in &account.rows {
+            // The importer's own lookup: scoped to the destination account, and
+            // a voided observation is left alone (so it is not new or revised).
+            let account_id = row
+                .cross_check_account_id
+                .as_deref()
+                .unwrap_or(row.financial_account_id.as_str());
             match kernel
-                .observation_by_external_id(request.feed_id, &row.external_id)
+                .stored_observation(request.feed_id, &row.external_id, account_id)
                 .map_err(ImportError::kernel)?
             {
                 None => preview.new += 1,
-                Some(stored) if stored.row_hash == row.row_hash => preview.unchanged += 1,
+                Some(stored) if stored.voided || stored.row_hash == row.row_hash => {
+                    preview.unchanged += 1
+                }
                 Some(_) => preview.revised += 1,
             }
         }
