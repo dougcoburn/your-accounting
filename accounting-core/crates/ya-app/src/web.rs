@@ -30,6 +30,7 @@ use crate::scan_detail::{account_owed, coverage_gap_json, issue_json, money};
 use crate::service::{Books, STATEMENT_KINDS};
 use crate::transactions::{self, TransactionFilter};
 use crate::worklist;
+use crate::{correct, review, review_page};
 
 pub struct App {
     pub data_dir: PathBuf,
@@ -151,6 +152,16 @@ impl App {
             (false, ["e", slug, "transactions"]) => self.transactions_page(slug, &request.query),
             (false, ["e", slug, "worklist"]) => self.worklist_page(slug, &request.query),
             (false, ["e", slug, "worklist.json"]) => self.worklist_json(slug, &request.query),
+            (false, ["review"]) => self.review_redirect(&request.query),
+            (false, ["e", slug, "review"]) => self.review_page(slug, &request.query),
+            (false, ["e", slug, "review", "group"]) => self.review_group(slug, &request.query),
+            (false, ["e", slug, "review", "run"]) => self.review_run(slug, &request.query, None),
+            (true, ["e", slug, "review", "commit"]) => self.review_commit(slug, request),
+            (true, ["e", slug, "review", "clear"]) => self.review_clear(slug, request),
+            (true, ["e", slug, "review", "void"]) => self.review_void(slug, request),
+            (true, ["e", slug, "review", "categories"]) => self.review_add_category(slug, request),
+            (true, ["e", slug, "review", "run"]) => self.review_run_summary(slug, request),
+            (true, ["e", slug, "review", "run", "commit"]) => self.review_run_commit(slug, request),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
             (true, ["e", slug, "hint-mappings"]) => self.map_hint(slug, request),
@@ -234,6 +245,11 @@ impl App {
                 } else {
                     ""
                 }
+            ));
+            out.push_str(&format!(
+                "<a href=\"/e/{}/review\"{}>Review</a>",
+                esc(slug),
+                if tab == "review" { " class=\"on\"" } else { "" }
             ));
         }
         if !entities.is_empty() {
@@ -477,6 +493,293 @@ business. Each entity gets its own database. You can add more entities later.</p
             .map(|(_, value)| value);
         let report = worklist::load(&kernel, &self.hint_feed_ids(), month.as_deref())?;
         Ok((entity, report))
+    }
+
+    // ----- review page (slice 7) ----------------------------------------
+    // Thin handlers: review:: does the work, review_page:: renders. Every
+    // write is a POST that answers 303 (Post/Redirect/Get).
+
+    fn review_redirect(&self, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let slug = field(&q, "entity");
+        if !valid_slug(slug) {
+            return Err(AppError::new(
+                "entity",
+                "no registered entity has that short name",
+            ));
+        }
+        Ok(Response::redirect(&format!(
+            "/e/{slug}/review{}",
+            review_page::back_query(Some(field(&q, "month")), &[])
+        )))
+    }
+
+    fn review_board(
+        &self,
+        slug: &str,
+        month: &str,
+    ) -> Result<(RegisteredEntity, Kernel, review::ReviewBoard), AppError> {
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        let board = review::load(&kernel, &self.hint_feed_ids(), Some(month))?;
+        Ok((entity, kernel, board))
+    }
+
+    fn review_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, kernel, board) = self.review_board(slug, field(&q, "month"))?;
+        drop(kernel);
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Review",
+                &self.nav(Some(&entity.slug), "review"),
+                &review_page::render_board(&entity.slug, &entity.name, &board, done.as_deref()),
+            ),
+        ))
+    }
+
+    fn review_group(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, kernel, board) = self.review_board(slug, field(&q, "month"))?;
+        let Some(group) = review::find(&board, field(&q, "key")) else {
+            return Ok(Response::html(
+                404,
+                page(
+                    "Not found",
+                    &self.nav(Some(&entity.slug), "review"),
+                    "<h1>Not found</h1><p>That group is no longer on the board.</p>",
+                ),
+            ));
+        };
+        let category = review_page::clean_token(field(&q, "category"));
+        let preview = review::preview(&kernel, &self.hint_feed_ids(), group, category.as_deref())?;
+        let categories = match review::category_type(&group.recipe_id) {
+            Some(wanted) => review::categories(&kernel, wanted)?,
+            None => Vec::new(),
+        };
+        drop(kernel);
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Review group",
+                &self.nav(Some(&entity.slug), "review"),
+                &review_page::render_group(
+                    &entity.slug,
+                    &entity.name,
+                    &board,
+                    group,
+                    &preview,
+                    &categories,
+                    category.as_deref(),
+                    done.as_deref(),
+                ),
+            ),
+        ))
+    }
+
+    fn review_back(slug: &str, month: Option<&str>, pairs: &[(&str, &str)]) -> Response {
+        Response::redirect(&format!(
+            "/e/{slug}/review{}",
+            review_page::back_query(month, pairs)
+        ))
+    }
+
+    fn review_back_group(slug: &str, month: Option<&str>, pairs: &[(&str, &str)]) -> Response {
+        Response::redirect(&format!(
+            "/e/{slug}/review/group{}",
+            review_page::back_query(month, pairs)
+        ))
+    }
+
+    fn review_commit(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, mut kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_group_form(&form) {
+            Ok(parsed) => parsed,
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let month = parsed.month.as_deref();
+        let category = parsed.category.clone().unwrap_or_default();
+        match review::commit_group(
+            &mut kernel,
+            &self.hint_feed_ids(),
+            &parsed.key,
+            parsed.category.as_deref(),
+            parsed.rev,
+        ) {
+            Ok(()) => Ok(Self::review_back(
+                &entity.slug,
+                month,
+                &[("done", "committed")],
+            )),
+            Err(err) if err.code == "gone" => {
+                Ok(Self::review_back(&entity.slug, month, &[("done", "gone")]))
+            }
+            Err(err) => Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[
+                    ("key", &parsed.key),
+                    ("category", &category),
+                    ("done", err.code),
+                ],
+            )),
+        }
+    }
+
+    fn review_clear(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, mut kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_group_form(&form) {
+            Ok(parsed) => parsed,
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let month = parsed.month.as_deref();
+        match review::clear_recipe(&mut kernel, &self.hint_feed_ids(), &parsed.key, parsed.rev) {
+            Ok(()) => Ok(Self::review_back(
+                &entity.slug,
+                month,
+                &[("done", "cleared")],
+            )),
+            Err(err) => Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[("key", &parsed.key), ("done", err.code)],
+            )),
+        }
+    }
+
+    fn review_void(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, mut kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_void_form(&form) {
+            Ok(parsed) => parsed,
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let month = parsed.month.as_deref();
+        let done = match correct::void(
+            &mut kernel,
+            parsed.rev,
+            &parsed.observation_id,
+            &parsed.reason,
+        ) {
+            Ok(_) => "voided",
+            Err(err) => err.code,
+        };
+        Ok(Self::review_back(&entity.slug, month, &[("done", done)]))
+    }
+
+    fn review_add_category(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, mut kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_category_form(&form) {
+            Ok(parsed) => parsed,
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let month = parsed.month.as_deref();
+        match review::add_category(&mut kernel, parsed.rev, &parsed.name, &parsed.account_type) {
+            Ok(id) => Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[
+                    ("key", &parsed.key),
+                    ("category", &id),
+                    ("done", "category_added"),
+                ],
+            )),
+            Err(err) => Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[("key", &parsed.key), ("done", err.code)],
+            )),
+        }
+    }
+
+    fn review_run(
+        &self,
+        slug: &str,
+        query: &str,
+        notice: Option<&str>,
+    ) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, kernel, board) = self.review_board(slug, field(&q, "month"))?;
+        drop(kernel);
+        Ok(Response::html(
+            200,
+            page(
+                "Commit run",
+                &self.nav(Some(&entity.slug), "review"),
+                &review_page::render_run(&entity.slug, &entity.name, &board, notice),
+            ),
+        ))
+    }
+
+    /// Step 2 of the Commit run. A POST that writes nothing: it renders the summary.
+    fn review_run_summary(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let month = field(&form, "month").to_string();
+        let parsed = match review_page::parse_run_form(&form) {
+            Ok(parsed) if !parsed.keys.is_empty() => parsed,
+            Ok(_) => {
+                return self.review_run(slug, &format!("month={month}"), Some("nothing_selected"))
+            }
+            Err(code) => return self.review_run(slug, &format!("month={month}"), Some(code)),
+        };
+        let (entity, kernel, board) = self.review_board(slug, &month)?;
+        drop(kernel);
+        if board.revision != parsed.rev {
+            return self.review_run(slug, &format!("month={month}"), Some("stale_revision"));
+        }
+        let (eligible, excluded) = review::run_plan(&board);
+        let selected: Vec<&review::ReviewGroup> = eligible
+            .iter()
+            .copied()
+            .filter(|group| parsed.keys.contains(&group.key))
+            .collect();
+        Ok(Response::html(
+            200,
+            page(
+                "Commit run summary",
+                &self.nav(Some(&entity.slug), "review"),
+                &review_page::render_summary(
+                    &entity.slug,
+                    &entity.name,
+                    &board,
+                    &selected,
+                    &excluded,
+                    board.revision,
+                ),
+            ),
+        ))
+    }
+
+    fn review_run_commit(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, mut kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_run_form(&form) {
+            Ok(parsed) if !parsed.keys.is_empty() => parsed,
+            Ok(_) => {
+                return Ok(Self::review_back(
+                    &entity.slug,
+                    None,
+                    &[("done", "nothing_selected")],
+                ))
+            }
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let outcome =
+            review::commit_run(&mut kernel, &self.hint_feed_ids(), &parsed.keys, parsed.rev)?;
+        let count = outcome.committed.to_string();
+        Ok(Self::review_back(
+            &entity.slug,
+            parsed.month.as_deref(),
+            &[
+                ("done", outcome.refused.unwrap_or("run_done")),
+                ("n", &count),
+            ],
+        ))
     }
 
     fn hint_feed_ids(&self) -> Vec<String> {

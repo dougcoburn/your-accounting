@@ -1,0 +1,805 @@
+//! Review page view models, formatting and form validation (slice 7).
+//!
+//! Pure functions over plain values: no kernel, no I/O. Every dynamic value
+//! goes through esc. No JavaScript: links, GET filters and POST forms only.
+
+use crate::html::{esc, hidden, option};
+use crate::review::{
+    category_type, next_step, run_plan, GroupKind, NextStep, Preview, ReviewBoard, ReviewGroup,
+    ReviewMember,
+};
+use crate::scan_detail::money;
+use crate::worklist::is_month;
+
+pub type Form = Vec<(String, String)>;
+
+fn field<'a>(form: &'a Form, name: &str) -> &'a str {
+    form.iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("")
+}
+
+/// A YYYY-MM month, or None.
+pub fn clean_month(value: &str) -> Option<String> {
+    let value = value.trim();
+    is_month(value).then(|| value.to_string())
+}
+
+/// A group key, observation id or category id: ASCII letters, digits, '.' and '_' only,
+/// so it is safe in a Location header and a query string without encoding.
+pub fn clean_token(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()
+        && value.len() <= 400
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_'))
+    .then(|| value.to_string())
+}
+
+fn revision(form: &Form) -> Result<i64, &'static str> {
+    field(form, "rev")
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|rev| *rev >= 0)
+        .ok_or("bad_form")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupForm {
+    pub key: String,
+    pub rev: i64,
+    pub category: Option<String>,
+    pub month: Option<String>,
+}
+
+/// Commit and Clear recipe forms: key, rev, optional category and month.
+pub fn parse_group_form(form: &Form) -> Result<GroupForm, &'static str> {
+    Ok(GroupForm {
+        key: clean_token(field(form, "key")).ok_or("bad_form")?,
+        rev: revision(form)?,
+        category: clean_token(field(form, "category")),
+        month: clean_month(field(form, "month")),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoidForm {
+    pub key: Option<String>,
+    pub observation_id: String,
+    pub reason: String,
+    pub rev: i64,
+    pub month: Option<String>,
+}
+
+pub fn parse_void_form(form: &Form) -> Result<VoidForm, &'static str> {
+    let reason = field(form, "reason");
+    if !matches!(reason, "duplicate" | "extraction_error" | "other") {
+        return Err("void_reason");
+    }
+    Ok(VoidForm {
+        key: clean_token(field(form, "key")),
+        observation_id: clean_token(field(form, "observation")).ok_or("bad_form")?,
+        reason: reason.to_string(),
+        rev: revision(form)?,
+        month: clean_month(field(form, "month")),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryForm {
+    pub key: String,
+    pub name: String,
+    pub account_type: String,
+    pub rev: i64,
+    pub month: Option<String>,
+}
+
+pub fn parse_category_form(form: &Form) -> Result<CategoryForm, &'static str> {
+    let account_type = field(form, "type");
+    if !matches!(account_type, "expense" | "income") {
+        return Err("category_type");
+    }
+    Ok(CategoryForm {
+        key: clean_token(field(form, "key")).ok_or("bad_form")?,
+        name: field(form, "name").to_string(),
+        account_type: account_type.to_string(),
+        rev: revision(form)?,
+        month: clean_month(field(form, "month")),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunForm {
+    pub keys: Vec<String>,
+    pub rev: i64,
+    pub month: Option<String>,
+}
+
+pub fn parse_run_form(form: &Form) -> Result<RunForm, &'static str> {
+    let mut keys = Vec::new();
+    for (name, value) in form {
+        if name == "key" {
+            let key = clean_token(value).ok_or("bad_form")?;
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    Ok(RunForm {
+        keys,
+        rev: revision(form)?,
+        month: clean_month(field(form, "month")),
+    })
+}
+
+/// Query string for a redirect. Every part is a clean token or a number.
+pub fn back_query(month: Option<&str>, pairs: &[(&str, &str)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(month) = month.and_then(clean_month) {
+        parts.push(format!("month={month}"));
+    }
+    for (name, value) in pairs {
+        if let Some(value) = clean_token(value) {
+            parts.push(format!("{name}={value}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
+}
+
+/// Fixed text for a result code. Unknown codes get a generic line.
+pub fn notice_text(code: &str) -> &'static str {
+    match code {
+        "committed" => "Committed.",
+        "cleared" => "Recipe cleared. Its observations are back in the queue.",
+        "voided" => "Voided. The tombstone keeps the reason.",
+        "category_added" => "Category added and selected.",
+        "run_done" => "Commit run finished.",
+        "stale_revision" => "The books changed since this page loaded. Review again.",
+        "needs_category" => "Pick a category first.",
+        "category" => "That category cannot be used for this recipe.",
+        "category_exists" => "A category with that name exists. Pick it from the list.",
+        "category_name" => "Enter a category name of 1 to 80 characters.",
+        "category_type" => "Pick expense or income.",
+        "blocked" => "This group is Blocked: a slot is an Expected movement.",
+        "draft" => "This draft is not Ready yet.",
+        "needs_answer" => "This group needs an answer first.",
+        "gone" => "That group is no longer on the board.",
+        "not_on_page" => "This recipe does not commit from the review page yet.",
+        "black_box" => "A member account has no ledger account (black box).",
+        "not_draft" => "Only an Interpreted draft can be cleared.",
+        "reconciled" | "void_reconciled" => "Already committed. Correct is the fix path.",
+        "not_t1_t2" => "Only T1 or T2 groups run in a Commit run.",
+        "not_simple" => "Only simple recipe types run in a Commit run.",
+        "hint_tie" => "Monarch hints tie on this group; open it to check.",
+        "void_reason" => "Pick a Void reason.",
+        "nothing_selected" => "Select at least one group.",
+        _ => "That did not go through. Nothing was written.",
+    }
+}
+
+pub fn amount_text(minor: Option<i64>, currency: Option<&str>) -> String {
+    match (minor, currency) {
+        (Some(minor), Some(currency)) => format!("{} {currency}", money(minor)),
+        _ => String::new(),
+    }
+}
+
+pub fn account_label(board: &ReviewBoard, member: &ReviewMember) -> String {
+    let Some(id) = &member.financial_account_id else {
+        return String::new();
+    };
+    match board.accounts.get(id) {
+        Some((name, Some(last4))) => format!("{name} \u{b7}\u{b7}{last4}"),
+        Some((name, None)) => name.clone(),
+        None => String::new(),
+    }
+}
+
+pub fn state_text(group: &ReviewGroup) -> String {
+    match group.substate {
+        Some(sub) => format!("Interpreted \u{b7} {}", sub.replace('_', " ")),
+        None => match group.kind {
+            GroupKind::Suggested => "Suggested".to_string(),
+            GroupKind::Interpreted => "Interpreted".to_string(),
+            GroupKind::Reconciled => "Reconciled".to_string(),
+        },
+    }
+}
+
+pub fn why_text(group: &ReviewGroup) -> String {
+    if group.why.is_empty() {
+        "Why: no suggestion hints (an interpretation or a commit).".to_string()
+    } else {
+        format!("Why: {}", group.why.join(", "))
+    }
+}
+
+fn group_href(slug: &str, key: &str, month: Option<&str>) -> String {
+    format!(
+        "/e/{}/review/group{}",
+        esc(slug),
+        back_query(month, &[("key", key)])
+    )
+}
+
+fn notice_html(code: Option<&str>) -> String {
+    match code {
+        Some(code) => {
+            let ok = matches!(
+                code,
+                "committed" | "cleared" | "voided" | "category_added" | "run_done"
+            );
+            format!(
+                "<div class=\"notice{}\">{}</div>",
+                if ok { "" } else { " err" },
+                esc(notice_text(code))
+            )
+        }
+        None => String::new(),
+    }
+}
+
+fn void_form(slug: &str, board: &ReviewBoard, key: Option<&str>, id: &str) -> String {
+    let mut out = format!(
+        "<form method=\"post\" action=\"/e/{}/review/void\" class=\"inline\">{}{}{}{}\
+<select name=\"reason\" aria-label=\"Void reason\">{}{}{}</select><button class=\"alt\">Void</button></form>",
+        esc(slug),
+        hidden("observation", id),
+        hidden("rev", &board.revision.to_string()),
+        hidden("month", board.month.as_deref().unwrap_or("")),
+        key.map(|key| hidden("key", key)).unwrap_or_default(),
+        option("duplicate", "duplicate", true),
+        option("extraction_error", "extraction error", false),
+        option("other", "other", false),
+    );
+    out.shrink_to_fit();
+    out
+}
+
+fn groups_table(
+    slug: &str,
+    division: &str,
+    board: &ReviewBoard,
+    groups: &[&ReviewGroup],
+) -> String {
+    if groups.is_empty() {
+        return "<p class=\"muted\">None.</p>".to_string();
+    }
+    let mut out = String::from(
+        "<table><thead><tr><th>Occurred</th><th>Group (recipe type \u{b7} Division)</th><th class=\"num\">Obs</th>\
+<th class=\"num\">Amount</th><th>Tier</th><th>State</th><th>Flags</th></tr></thead><tbody>",
+    );
+    for group in groups {
+        let (amount, currency) = match group.amount() {
+            Some((amount, currency)) => (Some(amount), Some(currency)),
+            None => (None, None),
+        };
+        out.push_str(&format!(
+            "<tr><td>{}</td><td><a href=\"{}\">{} \u{b7} {}</a></td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+<td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&group.occurred_date),
+            group_href(slug, &group.key, board.month.as_deref()),
+            esc(&group.recipe_id),
+            esc(division),
+            group.members.len() + group.expected_roles.len(),
+            esc(&amount_text(amount, currency.as_deref())),
+            esc(group.tier.map(|t| t.code()).unwrap_or("\u{2014}")),
+            esc(&state_text(group)),
+            esc(&group.flags.join(", "))
+        ));
+    }
+    out.push_str("</tbody></table>");
+    out
+}
+
+/// The review page: strip, Next step, Register (queue and reconciled), Unassigned and Voided lanes.
+pub fn render_board(
+    slug: &str,
+    division: &str,
+    board: &ReviewBoard,
+    notice: Option<&str>,
+) -> String {
+    let strip = &board.report.strip;
+    let groups = &board.report.groups;
+    let month = board.month.as_deref();
+    let mut body = format!("<h1>{} \u{b7} Review</h1>", esc(division));
+    body.push_str(&notice_html(notice));
+    body.push_str(
+        "<p class=\"muted\">Suggestions are not commits. Nothing is written until you click Commit. \
+Hint-feed rows are not listed.</p>",
+    );
+    body.push_str(&format!(
+        "<form method=\"get\" action=\"/e/{}/review\" class=\"filters\">\
+<label><span>Month</span><input type=\"month\" name=\"month\" value=\"{}\"></label><button>Show</button></form>",
+        esc(slug),
+        esc(month.unwrap_or(""))
+    ));
+    body.push_str(&format!(
+        "<section><p>Observations {} = Unassigned {} \u{b7} Suggested {} \u{b7} Interpreted {} \u{b7} Reconciled {} \u{b7} Voided {}</p>\
+<p>Interpreted {} = Draft {} \u{b7} Needs answer {} \u{b7} Blocked {} \u{b7} Ready {}</p>\
+<p>Open partial groups {} \u{b7} Expected slots {}</p>",
+        strip.observation_total(),
+        strip.unassigned,
+        strip.suggested,
+        strip.interpreted,
+        strip.reconciled,
+        strip.voided,
+        strip.interpreted,
+        strip.draft,
+        strip.needs_answer,
+        strip.blocked,
+        strip.ready,
+        groups.open_partial_groups,
+        groups.expected_slots
+    ));
+    let run_href = format!("/e/{}/review/run{}", esc(slug), back_query(month, &[]));
+    let next = match next_step(board) {
+        NextStep::Run(n) => {
+            format!("<a href=\"{run_href}\">Commit run: {n} T1/T2 simple groups</a>")
+        }
+        NextStep::Group(key) => format!(
+            "<a href=\"{}\">Open the next group</a>",
+            group_href(slug, &key, month)
+        ),
+        NextStep::Unassigned => {
+            "<a href=\"#unassigned\">Look at the Unassigned lane</a>".to_string()
+        }
+        NextStep::Done => "Nothing left to review in this month.".to_string(),
+    };
+    body.push_str(&format!(
+        "<p><strong>Next step:</strong> {next}</p></section>"
+    ));
+    let queue: Vec<&ReviewGroup> = board
+        .groups
+        .iter()
+        .filter(|g| g.kind != GroupKind::Reconciled)
+        .collect();
+    let done: Vec<&ReviewGroup> = board
+        .groups
+        .iter()
+        .filter(|g| g.kind == GroupKind::Reconciled)
+        .collect();
+    body.push_str(&format!(
+        "<section><h2>Queue ({})</h2><p><a href=\"{run_href}\">Commit run\u{2026}</a></p>{}</section>",
+        queue.len(),
+        groups_table(slug, division, board, &queue)
+    ));
+    body.push_str(&format!(
+        "<section><h2>Reconciled ({})</h2>{}</section>",
+        done.len(),
+        groups_table(slug, division, board, &done)
+    ));
+    body.push_str(&format!(
+        "<section id=\"unassigned\"><h2>Unassigned ({})</h2>",
+        board.unassigned.len()
+    ));
+    if board.unassigned.is_empty() {
+        body.push_str("<p class=\"muted\">None.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Occurred</th><th>Account</th><th>Direction</th><th class=\"num\">Amount</th><th>Void</th></tr></thead><tbody>");
+        for member in &board.unassigned {
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+                esc(&member.occurred_date),
+                esc(&account_label(board, member)),
+                esc(member.direction.as_deref().unwrap_or("")),
+                esc(&amount_text(
+                    member.amount_minor,
+                    member.currency.as_deref()
+                )),
+                void_form(slug, board, None, &member.observation_id)
+            ));
+        }
+        body.push_str("</tbody></table>");
+    }
+    body.push_str("</section>");
+    body.push_str(&format!(
+        "<section><h2>Voided ({})</h2><p class=\"muted\">Restore is disabled until U42.</p>",
+        board.voided.len()
+    ));
+    if !board.voided.is_empty() {
+        body.push_str(
+            "<table><thead><tr><th>Occurred</th><th>Observation</th></tr></thead><tbody>",
+        );
+        for member in &board.voided {
+            body.push_str(&format!(
+                "<tr><td>{}</td><td><code>{}</code></td></tr>",
+                esc(&member.occurred_date),
+                esc(&member.observation_id)
+            ));
+        }
+        body.push_str("</tbody></table>");
+    }
+    body.push_str("</section>");
+    body
+}
+
+/// Group detail: Why line, slots, journal preview, then Commit and the other actions.
+#[allow(clippy::too_many_arguments)]
+pub fn render_group(
+    slug: &str,
+    division: &str,
+    board: &ReviewBoard,
+    group: &ReviewGroup,
+    preview: &Preview,
+    categories: &[(String, String)],
+    category: Option<&str>,
+    notice: Option<&str>,
+) -> String {
+    let month = board.month.as_deref();
+    let mut body = format!(
+        "<h1>{} \u{b7} {}</h1>",
+        esc(&group.recipe_id),
+        esc(division)
+    );
+    body.push_str(&notice_html(notice));
+    body.push_str(&format!(
+        "<p>{} \u{b7} Tier {} \u{b7} Flags: {}</p><p>{}</p>",
+        esc(&state_text(group)),
+        esc(group.tier.map(|t| t.code()).unwrap_or("\u{2014}")),
+        esc(if group.flags.is_empty() {
+            "none".to_string()
+        } else {
+            group.flags.join(", ")
+        }
+        .as_str()),
+        esc(&why_text(group))
+    ));
+    body.push_str("<section><h2>Slots</h2><table><thead><tr><th>Slot</th><th>Occurred</th><th>Account</th><th>Direction</th><th class=\"num\">Amount</th><th>Void</th></tr></thead><tbody>");
+    let slot = if group.kind == GroupKind::Suggested {
+        "Suggested"
+    } else {
+        "Matched"
+    };
+    for member in &group.members {
+        let void = if group.kind == GroupKind::Reconciled {
+            String::new()
+        } else {
+            void_form(slug, board, Some(&group.key), &member.observation_id)
+        };
+        body.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            slot,
+            esc(&member.occurred_date),
+            esc(&account_label(board, member)),
+            esc(member.direction.as_deref().unwrap_or("")),
+            esc(&amount_text(member.amount_minor, member.currency.as_deref())),
+            void
+        ));
+    }
+    for role in &group.expected_roles {
+        body.push_str(&format!(
+            "<tr><td>Missing: {} (Expected movement)</td><td colspan=\"5\"></td></tr>",
+            esc(role)
+        ));
+    }
+    body.push_str("</tbody></table></section>");
+
+    if let (Some(wanted), true) = (
+        category_type(&group.recipe_id),
+        group.kind != GroupKind::Reconciled,
+    ) {
+        let mut options = option("", "(pick one)", category.is_none());
+        for (id, name) in categories {
+            options.push_str(&option(id, name, category == Some(id.as_str())));
+        }
+        body.push_str(&format!(
+            "<section><h2>Category ({})</h2><form method=\"get\" action=\"/e/{}/review/group\" class=\"filters\">{}{}\
+<label><span>Category</span><select name=\"category\">{}</select></label><button>Use category</button></form>",
+            esc(wanted),
+            esc(slug),
+            hidden("key", &group.key),
+            hidden("month", month.unwrap_or("")),
+            options
+        ));
+        if category.is_some() {
+            body.push_str(&format!(
+                "<p><a href=\"{}\">Clear category</a></p>",
+                group_href(slug, &group.key, month)
+            ));
+        }
+        body.push_str(&format!(
+            "<form method=\"post\" action=\"/e/{}/review/categories\" class=\"filters\">{}{}{}{}\
+<label><span>New category</span><input name=\"name\" maxlength=\"80\" required></label><button class=\"alt\">Add category</button></form></section>",
+            esc(slug),
+            hidden("key", &group.key),
+            hidden("type", wanted),
+            hidden("rev", &board.revision.to_string()),
+            hidden("month", month.unwrap_or(""))
+        ));
+    }
+
+    body.push_str("<section><h2>Journal preview</h2>");
+    match preview {
+        Preview::Lines(lines) if !lines.is_empty() => {
+            body.push_str("<table><thead><tr><th>Ledger account</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th></tr></thead><tbody>");
+            for line in lines {
+                let amount = amount_text(Some(line.amount_minor), Some(&line.currency));
+                let (debit, credit) = if line.side == "debit" {
+                    (amount, String::new())
+                } else {
+                    (String::new(), amount)
+                };
+                body.push_str(&format!(
+                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    esc(&line.account_name),
+                    esc(&debit),
+                    esc(&credit)
+                ));
+            }
+            body.push_str("</tbody></table>");
+        }
+        Preview::Lines(_) => body.push_str("<p class=\"muted\">No journal lines.</p>"),
+        Preview::Missing(code) => body.push_str(&format!(
+            "<p class=\"warn\">No preview yet: {}</p>",
+            esc(notice_text(code))
+        )),
+    }
+    body.push_str("</section>");
+
+    if group.kind != GroupKind::Reconciled {
+        body.push_str("<section><h2>Actions</h2><div class=\"row\">");
+        if matches!(preview, Preview::Lines(lines) if !lines.is_empty()) {
+            body.push_str(&format!(
+                "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}<button>Commit</button></form>",
+                esc(slug),
+                hidden("key", &group.key),
+                hidden("rev", &board.revision.to_string()),
+                hidden("month", month.unwrap_or("")),
+                hidden("category", category.unwrap_or(""))
+            ));
+        }
+        if group.kind == GroupKind::Interpreted {
+            body.push_str(&format!(
+                "<form method=\"post\" action=\"/e/{}/review/clear\">{}{}{}<button class=\"alt\">Clear recipe</button></form>",
+                esc(slug),
+                hidden("key", &group.key),
+                hidden("rev", &board.revision.to_string()),
+                hidden("month", month.unwrap_or(""))
+            ));
+        }
+        body.push_str("</div></section>");
+    }
+    body.push_str(&format!(
+        "<p><a href=\"/e/{}/review{}\">Back to the review page</a></p>",
+        esc(slug),
+        back_query(month, &[])
+    ));
+    body
+}
+
+fn excluded_table(excluded: &[(&ReviewGroup, &'static str)], division: &str) -> String {
+    if excluded.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<h2>Excluded</h2><table><thead><tr><th>Occurred</th><th>Group</th><th>Reason</th></tr></thead><tbody>");
+    for (group, reason) in excluded {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{} \u{b7} {}</td><td>{}</td></tr>",
+            esc(&group.occurred_date),
+            esc(&group.recipe_id),
+            esc(division),
+            esc(notice_text(reason))
+        ));
+    }
+    out.push_str("</tbody></table>");
+    out
+}
+
+/// Commit run step 1: select eligible groups (all checked), see what is excluded.
+pub fn render_run(slug: &str, division: &str, board: &ReviewBoard, notice: Option<&str>) -> String {
+    let (eligible, excluded) = run_plan(board);
+    let mut body = format!("<h1>{} \u{b7} Commit run</h1>", esc(division));
+    body.push_str(&notice_html(notice));
+    body.push_str("<p class=\"muted\">T1 or T2, simple recipe type, no flag. Step 1 selects; step 2 shows a summary; nothing commits until Commit N.</p>");
+    body.push_str(&format!(
+        "<section><form method=\"post\" action=\"/e/{}/review/run\">{}{}",
+        esc(slug),
+        hidden("rev", &board.revision.to_string()),
+        hidden("month", board.month.as_deref().unwrap_or(""))
+    ));
+    if eligible.is_empty() {
+        body.push_str("<p>No group is eligible.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Select</th><th>Occurred</th><th>Group</th><th class=\"num\">Amount</th><th>Tier</th></tr></thead><tbody>");
+        for group in &eligible {
+            let (amount, currency) = group
+                .amount()
+                .map_or((None, None), |(a, c)| (Some(a), Some(c)));
+            body.push_str(&format!(
+                "<tr><td><input type=\"checkbox\" name=\"key\" value=\"{}\" checked aria-label=\"select\"></td><td>{}</td><td>{} \u{b7} {}</td>\
+<td class=\"num\">{}</td><td>{}</td></tr>",
+                esc(&group.key),
+                esc(&group.occurred_date),
+                esc(&group.recipe_id),
+                esc(division),
+                esc(&amount_text(amount, currency.as_deref())),
+                esc(group.tier.map(|t| t.code()).unwrap_or("\u{2014}"))
+            ));
+        }
+        body.push_str("</tbody></table><p><button>Review summary</button></p>");
+    }
+    body.push_str("</form>");
+    body.push_str(&excluded_table(&excluded, division));
+    body.push_str(&format!(
+        "</section><p><a href=\"/e/{}/review{}\">Back to the review page</a></p>",
+        esc(slug),
+        back_query(board.month.as_deref(), &[])
+    ));
+    body
+}
+
+/// Commit run step 2: counts by recipe type and Division, totals, excluded rows, then Commit N.
+pub fn render_summary(
+    slug: &str,
+    division: &str,
+    board: &ReviewBoard,
+    selected: &[&ReviewGroup],
+    excluded: &[(&ReviewGroup, &'static str)],
+    rev: i64,
+) -> String {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut totals: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for group in selected {
+        *counts.entry(group.recipe_id.as_str()).or_default() += 1;
+        if let Some((amount, currency)) = group.amount() {
+            *totals.entry(currency).or_default() += amount;
+        }
+    }
+    let mut body = format!("<h1>{} \u{b7} Commit run summary</h1>", esc(division));
+    body.push_str("<section><table><thead><tr><th>Recipe type \u{b7} Division</th><th class=\"num\">Groups</th></tr></thead><tbody>");
+    for (recipe, count) in &counts {
+        body.push_str(&format!(
+            "<tr><td>{} \u{b7} {}</td><td class=\"num\">{}</td></tr>",
+            esc(recipe),
+            esc(division),
+            count
+        ));
+    }
+    body.push_str("</tbody></table>");
+    for (currency, total) in &totals {
+        body.push_str(&format!(
+            "<p>Total {}</p>",
+            esc(&amount_text(Some(*total), Some(currency)))
+        ));
+    }
+    body.push_str(&excluded_table(excluded, division));
+    body.push_str(&format!(
+        "<form method=\"post\" action=\"/e/{}/review/run/commit\">{}{}",
+        esc(slug),
+        hidden("rev", &rev.to_string()),
+        hidden("month", board.month.as_deref().unwrap_or(""))
+    ));
+    for group in selected {
+        body.push_str(&hidden("key", &group.key));
+    }
+    if selected.is_empty() {
+        body.push_str("<p>Nothing selected.</p>");
+    } else {
+        body.push_str(&format!(
+            "<p><button>Commit {}</button></p>",
+            selected.len()
+        ));
+    }
+    body.push_str(&format!(
+        "</form></section><p><a href=\"/e/{}/review/run{}\">Back to selection</a></p>",
+        esc(slug),
+        back_query(board.month.as_deref(), &[])
+    ));
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(pairs: &[(&str, &str)]) -> Form {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn group_form_validates_key_and_revision() {
+        let ok = parse_group_form(&form(&[
+            ("key", "d.01HZX"),
+            ("rev", "4"),
+            ("month", "2025-10"),
+        ]))
+        .expect("ok");
+        assert_eq!(ok.rev, 4);
+        assert_eq!(ok.month.as_deref(), Some("2025-10"));
+        assert_eq!(ok.category, None);
+        assert_eq!(
+            parse_group_form(&form(&[("key", "d.x"), ("rev", "-1")])),
+            Err("bad_form")
+        );
+        assert_eq!(
+            parse_group_form(&form(&[("key", "<x>"), ("rev", "1")])),
+            Err("bad_form")
+        );
+        assert_eq!(parse_group_form(&form(&[("rev", "1")])), Err("bad_form"));
+        let junk_month =
+            parse_group_form(&form(&[("key", "d.x"), ("rev", "1"), ("month", "2025-13")]))
+                .expect("ok");
+        assert_eq!(junk_month.month, None);
+    }
+
+    #[test]
+    fn void_and_category_forms_check_their_choices() {
+        assert_eq!(
+            parse_void_form(&form(&[
+                ("observation", "A1"),
+                ("reason", "nope"),
+                ("rev", "1")
+            ])),
+            Err("void_reason")
+        );
+        let void = parse_void_form(&form(&[
+            ("observation", "A1"),
+            ("reason", "duplicate"),
+            ("rev", "2"),
+        ]))
+        .expect("void");
+        assert_eq!(void.key, None);
+        assert_eq!(
+            parse_category_form(&form(&[("key", "s.x"), ("type", "asset"), ("rev", "1")])),
+            Err("category_type")
+        );
+        let cat = parse_category_form(&form(&[
+            ("key", "s.x"),
+            ("type", "expense"),
+            ("rev", "1"),
+            ("name", "Dining <b>"),
+        ]))
+        .expect("cat");
+        assert_eq!(cat.name, "Dining <b>");
+    }
+
+    #[test]
+    fn run_form_keeps_order_and_drops_duplicates() {
+        let run = parse_run_form(&form(&[
+            ("key", "s.a"),
+            ("key", "s.b"),
+            ("key", "s.a"),
+            ("rev", "3"),
+        ]))
+        .expect("run");
+        assert_eq!(run.keys, vec!["s.a".to_string(), "s.b".to_string()]);
+        assert_eq!(
+            parse_run_form(&form(&[("key", "a b"), ("rev", "3")])),
+            Err("bad_form")
+        );
+    }
+
+    #[test]
+    fn back_query_only_carries_clean_values() {
+        assert_eq!(
+            back_query(Some("2025-10"), &[("done", "committed")]),
+            "?month=2025-10&done=committed"
+        );
+        assert_eq!(back_query(Some("bad"), &[("key", "x\"y")]), "");
+        assert_eq!(back_query(None, &[]), "");
+    }
+
+    #[test]
+    fn formatting_is_plain_and_notices_are_fixed() {
+        assert_eq!(amount_text(Some(123_456), Some("USD")), "1234.56 USD");
+        assert_eq!(amount_text(None, Some("USD")), "");
+        assert_eq!(
+            notice_text("<script>"),
+            "That did not go through. Nothing was written."
+        );
+        assert_eq!(notice_text("committed"), "Committed.");
+        assert!(notice_html(Some("<script>")).contains("did not go through"));
+        assert!(!notice_html(Some("<script>")).contains("<script>"));
+    }
+}

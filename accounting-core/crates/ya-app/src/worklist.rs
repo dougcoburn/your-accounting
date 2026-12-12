@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use accounting_kernel::v2::{
     group_strip, match_observations, parse_review_state, place, stricter, substate, tally,
     worklist_facts, DraftParticipant, GroupFacts, GroupStrip, InterpretedSubState, Kernel,
-    ObservationFacts, ReviewState, StripCounts, StripPlace, WindowedGroup, WorklistFacts,
+    MatchObservation, ObservationFacts, ReviewState, StripCounts, StripPlace, WindowedGroup,
+    WorklistFacts,
 };
-use accounting_recipes::v2::{draft_flags, suggest, MemberAmount, VERSION};
+use accounting_recipes::v2::{draft_flags, suggest, MemberAmount, Suggestion, VERSION};
 use serde_json::{json, Value};
 
 use crate::error::AppError;
@@ -60,13 +61,56 @@ pub fn load(
     hint_feed_ids: &[String],
     month: Option<&str>,
 ) -> Result<WorklistReport, AppError> {
+    load_parts(kernel, hint_feed_ids, month).map(|parts| parts.report)
+}
+
+/// The report plus the rows it was built from, for the review page (slice 7).
+/// One computation, so the page and the strip always agree.
+pub(crate) struct WorklistParts {
+    pub report: WorklistReport,
+    pub facts: WorklistFacts,
+    pub matched: Vec<MatchObservation>,
+    pub suggestions: Vec<Suggestion>,
+    pub drafts: Vec<BuiltDraft>,
+}
+
+pub(crate) fn load_parts(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    month: Option<&str>,
+) -> Result<WorklistParts, AppError> {
     let month = month.map(str::trim).filter(|value| is_month(value));
     let facts = worklist_facts(kernel, hint_feed_ids)?;
-    let report = assemble(&facts, kernel, hint_feed_ids, month)?;
+    let matched = match_observations(kernel, hint_feed_ids)?;
+    let suggestions = free_suggestions(&facts, &matched);
+    let drafts = build_drafts(&facts.draft_participants);
+    let report = assemble(&facts, &suggestions, &drafts, month)?;
     if !report.strip.holds(report.rows.len()) || !report.groups.holds() {
         return Err(AppError::new("worklist", "strip sums do not add up"));
     }
-    Ok(report)
+    Ok(WorklistParts {
+        report,
+        facts,
+        matched,
+        suggestions,
+        drafts,
+    })
+}
+
+/// Suggestions over the unreviewed, non-voided rows only.
+fn free_suggestions(facts: &WorklistFacts, matched: &[MatchObservation]) -> Vec<Suggestion> {
+    let unreviewed: BTreeSet<&str> = facts
+        .observations
+        .iter()
+        .filter(|row| !row.voided && row.review_state.as_deref() == Some("unreviewed"))
+        .map(|row| row.id.as_str())
+        .collect();
+    let free: Vec<_> = matched
+        .iter()
+        .filter(|row| unreviewed.contains(row.id.as_str()))
+        .cloned()
+        .collect();
+    suggest(&free, &[])
 }
 
 pub fn to_json(report: &WorklistReport) -> Value {
@@ -151,8 +195,8 @@ Nothing is committed or voided here.</p>",
 
 fn assemble(
     facts: &WorklistFacts,
-    kernel: &Kernel,
-    hint_feed_ids: &[String],
+    suggestions: &[Suggestion],
+    drafts: &[BuiltDraft],
     month: Option<&str>,
 ) -> Result<WorklistReport, AppError> {
     let dates: BTreeMap<&str, &str> = facts
@@ -160,22 +204,9 @@ fn assemble(
         .iter()
         .map(|row| (row.id.as_str(), row.occurred_date.as_str()))
         .collect();
-    let unreviewed: BTreeSet<&str> = facts
-        .observations
-        .iter()
-        .filter(|row| !row.voided && row.review_state.as_deref() == Some("unreviewed"))
-        .map(|row| row.id.as_str())
-        .collect();
-    let matched = match_observations(kernel, hint_feed_ids)?;
-    let free: Vec<_> = matched
-        .iter()
-        .filter(|row| unreviewed.contains(row.id.as_str()))
-        .cloned()
-        .collect();
-    let suggestions = suggest(&free, &[]);
     let mut suggested: BTreeMap<&str, &str> = BTreeMap::new();
     let mut suggested_groups = 0i64;
-    for suggestion in &suggestions {
+    for suggestion in suggestions {
         let in_window = match month {
             None => true,
             Some(month) => suggestion.observation_ids.iter().any(|id| {
@@ -192,7 +223,6 @@ fn assemble(
         }
     }
 
-    let drafts = build_drafts(&facts.draft_participants);
     let draft_windows: Vec<WindowedGroup> = drafts
         .iter()
         .map(|draft| WindowedGroup {
@@ -292,12 +322,13 @@ fn assemble(
     })
 }
 
-struct BuiltDraft {
-    id: String,
-    recipe_id: String,
-    facts: GroupFacts,
-    member_ids: Vec<String>,
-    dates: Vec<String>,
+pub(crate) struct BuiltDraft {
+    pub id: String,
+    pub recipe_id: String,
+    pub facts: GroupFacts,
+    pub member_ids: Vec<String>,
+    pub expected_roles: Vec<String>,
+    pub dates: Vec<String>,
 }
 
 fn build_drafts(participants: &[DraftParticipant]) -> Vec<BuiltDraft> {
@@ -351,6 +382,7 @@ fn build_drafts(participants: &[DraftParticipant]) -> Vec<BuiltDraft> {
             BuiltDraft {
                 id: id.to_string(),
                 recipe_id,
+                expected_roles: expected.clone(),
                 facts: GroupFacts {
                     expected_slots: flags.expected_slots,
                     slot_unfilled: flags.slot_unfilled,
@@ -413,11 +445,11 @@ fn any_in_month<'a>(dates: impl IntoIterator<Item = &'a str>, month: Option<&str
     }
 }
 
-fn in_month(date: &str, month: &str) -> bool {
+pub(crate) fn in_month(date: &str, month: &str) -> bool {
     date.len() == 10 && date.starts_with(month) && date.as_bytes().get(7) == Some(&b'-')
 }
 
-fn is_month(value: &str) -> bool {
+pub(crate) fn is_month(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 7 || bytes[4] != b'-' {
         return false;

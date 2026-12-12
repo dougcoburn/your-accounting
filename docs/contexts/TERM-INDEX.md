@@ -20,7 +20,7 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 | cross-entity recipes | 5 | no |
 | FX | 9 | no |
 | application shell | 3 | no |
-| read models | 3 | no |
+| read models | 5 | no |
 | UI | 1 | no |
 
 Observed before this PR: observation-import listed 8 terms yet carried the statement, opening, coverage, heading, paystub and surface concepts too, so the term count understated its load (ADR 0016). Ledger-core grew by four chain terms and now carries the highest count.
@@ -123,6 +123,8 @@ Retired entries are kept so old references resolve.
 | Valuation snapshot | ledger-core |  |
 | Visibility | shell | Viewer-relative presentation (ADR 0003). |
 | Void | observation-import | Tombstone with reason. The review command voids Unreviewed or Interpreted and drops a draft member. Restore writes nothing until U42. |
+| Tier (T1-T4) | read-models | New (slice 7). Evidence level of a suggestion from declared Match hints and saved rules; the review page shows it. |
+| Commit run | read-models | New (slice 7). Select T1/T2 simple groups, read a summary, then Commit N; each group is its own commit. |
 | Worklist | read-models | Hint-feed and corroborating observations are not rows. Voided rows stay so the strip sums. |
 | Write-off | settlement | Booking by direction is a cross-entity recipe shape. |
 
