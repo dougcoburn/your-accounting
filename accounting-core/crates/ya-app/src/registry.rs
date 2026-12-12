@@ -118,6 +118,14 @@ impl Registry {
             CREATE TABLE IF NOT EXISTS ignored_headings (
                 heading_ref TEXT PRIMARY KEY,
                 ignored_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+            CREATE TABLE IF NOT EXISTS recipe_defaults (
+                entity_id  TEXT NOT NULL CHECK (length(entity_id) > 0),
+                recipe_id  TEXT NOT NULL CHECK (length(recipe_id) > 0),
+                slot       TEXT NOT NULL CHECK (length(slot) > 0),
+                target_id  TEXT NOT NULL CHECK (length(target_id) > 0),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                PRIMARY KEY (entity_id, recipe_id, slot)
             );",
         )
         .map_err(|_| AppError::new("registry", "cannot initialise registry.sqlite"))?;
@@ -125,6 +133,54 @@ impl Registry {
             conn,
             data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    /// Saved recipe defaults of one entity: slot to target id (a financial
+    /// account or ledger category id of that entity). App preferences, not
+    /// books facts, so they live here and the entity schema stays unchanged.
+    pub fn recipe_defaults(
+        &self,
+        entity_id: &str,
+        recipe_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+        let fail = |_| AppError::new("registry", "cannot read recipe defaults");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT slot, target_id FROM recipe_defaults
+                 WHERE entity_id = ?1 AND recipe_id = ?2",
+            )
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map(params![entity_id, recipe_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(fail)?;
+        rows.collect::<Result<_, _>>().map_err(fail)
+    }
+
+    /// Save or update recipe defaults in one transaction. Returns how many.
+    pub fn save_recipe_defaults(
+        &self,
+        entity_id: &str,
+        recipe_id: &str,
+        choices: &std::collections::BTreeMap<String, String>,
+    ) -> Result<usize, AppError> {
+        let fail = |_| AppError::new("registry", "cannot save recipe defaults");
+        let tx = self.conn.unchecked_transaction().map_err(fail)?;
+        for (slot, target) in choices {
+            tx.execute(
+                "INSERT INTO recipe_defaults (entity_id, recipe_id, slot, target_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (entity_id, recipe_id, slot) DO UPDATE SET
+                   target_id = excluded.target_id,
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+                params![entity_id, recipe_id, slot, target],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)?;
+        Ok(choices.len())
     }
 
     /// Extractor headings (`<bank>:<normalized heading>`) the owner chose not

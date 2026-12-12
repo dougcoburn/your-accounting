@@ -62,6 +62,12 @@ The deterministic evidence level of a suggestion, never a probability (recipe-re
 **Commit run**:
 The two-step bulk Commit on the review page: select T1 or T2 groups of a simple recipe type (every slot an observation) with no flag, read a summary (count by recipe type and Division, totals, excluded groups with reasons), then click Commit N. Each group is its own commit. Nothing commits without that click. _Synthetic_: three T2 transfers selected, summary shown, Commit 3.
 
+**Recipe default**:
+A saved choice for one resolution field of a recipe in one entity, such as the account that takes a paycheck's 401k pre-tax line. It is used for every later occurrence until it is updated. A default that no longer names a valid account or category is shown as stale and ignored. Defaults are app preferences kept beside the books, not books facts. _Synthetic_: 401k pre-tax goes to Demo 401k for Acme Corp paychecks.
+
+**Resolution override**:
+A reviewer's pick for one ambiguous resolution field (deferral account, shared-last-4 deposit account, or category) on the review page, applied to the preview and to that Commit only, with an option to also save it as the Recipe default. Order: override, then Recipe default, then the anticipated value (the only account or category that fits), else unresolved. _Synthetic_: two retirement accounts exist, so the reviewer picks Demo 401k Roth for the Roth line.
+
 **Interpreted sub-state** (of one Interpreted observation, and of its settlement group):
 Draft, Needs answer, Blocked, or Ready. Exactly one is shown. Precedence is Blocked, then Needs answer, then Draft, then Ready, and the four sum to Interpreted. **Blocked** is only the group that is missing its counterpart observation (a required observation or expected-movement slot, or a stored expected slot). **Needs answer** is a typed question on the group that nobody has answered. **Draft** is a recipe chosen with a category still unfilled or a residual that is not zero. **Ready** is complete, zero residual, and not yet committed. An observation that sits in more than one draft shows the stricter sub-state. These are not new Review states, and Open is not an end state. _Avoid_: treating Case verdict labels (Open, Specified, Corrected, Accepted) as extra states. They map onto Unreviewed, these sub-states, or Reconciled.
 

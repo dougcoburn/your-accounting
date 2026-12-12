@@ -285,3 +285,271 @@ fn an_unmapped_label_blocks_the_paycheck_visibly() {
     assert!(detail.contains("A paystub label has no recipe role yet."));
     assert!(!detail.contains("/review/commit"));
 }
+
+struct Plan {
+    slug: String,
+    key: String,
+    entity_id: String,
+    checking: String,
+    k1: String,
+    k2: String,
+    hsa: String,
+}
+
+/// The October stub plus Demo 401k (pre-tax), Demo 401k Roth and one HSA, with
+/// the matching plan inflows on the pay date: 800.00, 200.00, 100.00, 350.00.
+fn setup_plan(dir: &Path) -> Plan {
+    let (slug, key) = setup(dir, "mapped.txt");
+    let entity_id = Books::new(dir.to_path_buf())
+        .registry()
+        .expect("registry")
+        .get(&slug)
+        .expect("get")
+        .expect("entity")
+        .entity_id;
+    let mut k = kernel(dir, &slug);
+    let checking = k
+        .list_financial_accounts()
+        .expect("accounts")
+        .into_iter()
+        .find(|row| row.kind == "checking")
+        .expect("checking")
+        .id;
+    let k1 = account(&mut k, "Demo 401k", "retirement", "4444");
+    let k2 = account(&mut k, "Demo 401k Roth", "retirement", "5555");
+    let hsa = account(&mut k, "Demo <HSA> & Co", "hsa", "6666");
+    let rev = k.revision().expect("rev");
+    let mut tx = k.begin_transaction(Some(rev)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: None,
+            kind: "bankstmt_json".to_string(),
+            name: "Plan statements".to_string(),
+        })
+        .expect("feed");
+    tx.import_observations(ImportBatch {
+        feed_id: feed,
+        importer_id: "synthetic".to_string(),
+        importer_version: "1".to_string(),
+        document_id: None,
+        rows: vec![
+            deposit(&k1, "plan-1", 80_000, 4),
+            deposit(&k2, "plan-2", 20_000, 5),
+            deposit(&hsa, "plan-3", 10_000, 6),
+            deposit(&hsa, "plan-4", 35_000, 7),
+        ],
+    })
+    .expect("import");
+    tx.commit().expect("commit");
+    Plan {
+        slug,
+        key,
+        entity_id,
+        checking,
+        k1,
+        k2,
+        hsa,
+    }
+}
+
+fn saved_defaults(dir: &Path, entity_id: &str) -> std::collections::BTreeMap<String, String> {
+    Books::new(dir.to_path_buf())
+        .registry()
+        .expect("registry")
+        .recipe_defaults(entity_id, "paycheck")
+        .expect("defaults")
+}
+
+fn post_from(app: &App, target: &str, body: &str, origin: Option<&str>) -> Response {
+    let mut req = request("POST", target, body);
+    req.headers.retain(|(name, _)| name != "Origin");
+    if let Some(origin) = origin {
+        req.headers.push(("Origin".into(), origin.to_string()));
+    }
+    app.handle(&req)
+}
+
+#[test]
+fn overrides_and_saved_defaults_complete_401k_and_hsa_before_commit() {
+    let tmp = Tmp::new("defaults");
+    let dir = tmp.0.as_path();
+    let plan = setup_plan(dir);
+    let (slug, key) = (plan.slug.clone(), plan.key.clone());
+    let app = App::new(dir, PORT);
+    let now = rev(dir, &slug);
+    let ready = post(
+        &app,
+        &format!("/e/{slug}/review/paycheck-setup"),
+        &[("key", &key), ("rev", &now), ("month", "2025-10")],
+    );
+    assert!(location(&ready).contains("done=paycheck_ready"));
+
+    // Anticipated: the only HSA. Unresolved: two retirement accounts.
+    let detail_url = format!("/e/{slug}/review/group?key={key}&month=2025-10");
+    let detail = get(&app, &detail_url);
+    assert!(detail.contains("<h2>Paycheck accounts</h2>"));
+    assert!(detail.contains("<td>HSA (employee and employer)</td><td>Demo &lt;HSA&gt; &amp; Co</td><td>anticipated</td>"));
+    assert!(detail.contains("<td>401k pre-tax</td><td>\u{2014}</td><td>unresolved</td>"));
+    assert!(detail.contains("account_unresolved"));
+    assert!(detail.contains("Missing: pre_tax_401k (Expected movement)"));
+    assert!(
+        !detail.contains("Missing: hsa_employee"),
+        "the HSA leg matched"
+    );
+    assert!(!detail.contains("<HSA>"), "names are escaped");
+    assert!(!detail.contains("<script"), "no JavaScript");
+    assert!(detail.contains("formaction=\"/e/"));
+
+    // Override both 401k lines: the preview and the slots update, nothing stays Expected.
+    let picked_url = format!(
+        "{detail_url}&o.pre_tax_401k={}&o.roth_401k={}",
+        plan.k1, plan.k2
+    );
+    let picked = get(&app, &picked_url);
+    assert!(picked.contains("<td>401k pre-tax</td><td>Demo 401k</td><td>override</td>"));
+    assert!(!picked.contains("Missing:"), "no Expected movement left");
+    assert!(!picked.contains("account_unresolved"));
+    assert!(
+        picked.contains("<td>pre_tax_401k</td><td>Demo 401k</td><td class=\"num\">800.00 USD</td>")
+    );
+    assert!(picked.contains(
+        "<td>hsa_employer</td><td>Demo &lt;HSA&gt; &amp; Co</td><td class=\"num\">350.00 USD</td>"
+    ));
+    assert!(picked.contains(&format!(
+        "<input type=\"hidden\" name=\"o.pre_tax_401k\" value=\"{}\">",
+        plan.k1
+    )));
+    assert!(picked.contains("name=\"save_default\""));
+
+    // Save as defaults: first the wrong account, then update it when it changes.
+    let saved = post_from(
+        &app,
+        &format!("/e/{slug}/review/defaults"),
+        &format!(
+            "key={key}&month=2025-10&o.pre_tax_401k={}&o.roth_401k={}",
+            plan.k2, plan.k2
+        ),
+        Some(&format!("http://127.0.0.1:{PORT}")),
+    );
+    assert!(location(&saved).contains("done=defaults_saved"));
+    let first = saved_defaults(dir, &plan.entity_id);
+    assert_eq!(first.get("pre_tax_401k"), Some(&plan.k2));
+    assert_eq!(
+        first.get("hsa"),
+        Some(&plan.hsa),
+        "the anticipated HSA is remembered"
+    );
+    let updated = post_from(
+        &app,
+        &format!("/e/{slug}/review/defaults"),
+        &format!(
+            "key={key}&month=2025-10&o.pre_tax_401k={}&o.roth_401k={}",
+            plan.k1, plan.k2
+        ),
+        Some(&format!("http://127.0.0.1:{PORT}")),
+    );
+    assert!(location(&updated).contains("done=defaults_saved"));
+    assert_eq!(
+        saved_defaults(dir, &plan.entity_id).get("pre_tax_401k"),
+        Some(&plan.k1)
+    );
+    let with_defaults = get(&app, &detail_url);
+    assert!(with_defaults.contains("<td>401k pre-tax</td><td>Demo 401k</td><td>default</td>"));
+    assert!(!with_defaults.contains("Missing:"));
+    let board = get(&app, &format!("/e/{slug}/review?month=2025-10"));
+    assert!(
+        !board.contains("account_unresolved"),
+        "the board uses saved defaults"
+    );
+
+    // A checking account cannot take a 401k line; a junk id is refused too.
+    for body in [
+        format!("key={key}&o.pre_tax_401k={}", plan.checking),
+        format!("key={key}&o.hsa=%3Cscript%3E"),
+    ] {
+        let refused = post_from(
+            &app,
+            &format!("/e/{slug}/review/defaults"),
+            &body,
+            Some(&format!("http://127.0.0.1:{PORT}")),
+        );
+        assert!(location(&refused).contains("done=bad_override"), "{body}");
+    }
+    assert_eq!(
+        saved_defaults(dir, &plan.entity_id).get("pre_tax_401k"),
+        Some(&plan.k1)
+    );
+    let refused_commit = post(
+        &app,
+        &format!("/e/{slug}/review/commit"),
+        &[
+            ("key", &key),
+            ("rev", &rev(dir, &slug)),
+            ("o.pre_tax_401k", &plan.checking),
+        ],
+    );
+    assert!(location(&refused_commit).contains("done=bad_override"));
+
+    // Host/Origin guards on the new route; nothing is written.
+    let before = saved_defaults(dir, &plan.entity_id);
+    let response = post_from(
+        &app,
+        &format!("/e/{slug}/review/defaults"),
+        &format!("key={key}&o.pre_tax_401k={}", plan.k2),
+        Some("http://evil.example"),
+    );
+    assert_eq!(response.status, 403, "cross-site Origin");
+    let mut bad_host = request(
+        "POST",
+        &format!("/e/{slug}/review/defaults"),
+        &format!("key={key}&o.pre_tax_401k={}", plan.k2),
+    );
+    bad_host.headers[0].1 = "evil.example:80".to_string();
+    assert_eq!(app.handle(&bad_host).status, 403, "foreign Host");
+    assert_eq!(saved_defaults(dir, &plan.entity_id), before);
+
+    // Commit with the chosen accounts and save them as defaults.
+    let now = rev(dir, &slug);
+    let committed = post(
+        &app,
+        &format!("/e/{slug}/review/commit"),
+        &[
+            ("key", &key),
+            ("rev", &now),
+            ("month", "2025-10"),
+            ("o.pre_tax_401k", &plan.k1),
+            ("o.roth_401k", &plan.k2),
+            ("o.hsa", &plan.hsa),
+            ("save_default", "1"),
+        ],
+    );
+    assert_eq!(
+        location(&committed),
+        format!("/e/{slug}/review?month=2025-10&done=committed")
+    );
+    let k = kernel(dir, &slug);
+    assert_eq!(
+        recipe_instance_ids(&k, "paycheck").expect("instances"),
+        vec![key[2..].to_string()]
+    );
+    let after = ya_app::review::load(&k, &[], &ya_app::paycheck::Paychecks::default(), None)
+        .expect("board");
+    assert!(
+        !after
+            .groups
+            .iter()
+            .any(|g| g.recipe_id == "paycheck" && g.kind != ya_app::review::GroupKind::Reconciled),
+        "no paycheck draft stays open"
+    );
+    assert!(
+        !after
+            .groups
+            .iter()
+            .any(|g| g.kind == ya_app::review::GroupKind::Suggested),
+        "every plan inflow is reconciled by the paycheck"
+    );
+    assert_eq!(
+        saved_defaults(dir, &plan.entity_id).get("roth_401k"),
+        Some(&plan.k2)
+    );
+}

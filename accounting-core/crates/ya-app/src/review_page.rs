@@ -3,7 +3,10 @@
 //! Pure functions over plain values: no kernel, no I/O. Every dynamic value
 //! goes through esc. No JavaScript: links, GET filters and POST forms only.
 
+use accounting_kernel::v2::is_ulid;
+
 use crate::html::{esc, hidden, option};
+use crate::paycheck::{valid_slot, Choices, SlotChoice};
 use crate::review::{
     category_type, next_step, run_plan, GroupKind, NextStep, Preview, ReviewBoard, ReviewGroup,
     ReviewMember,
@@ -63,6 +66,96 @@ pub fn parse_group_form(form: &Form) -> Result<GroupForm, &'static str> {
         category: clean_token(field(form, "category")),
         month: clean_month(field(form, "month")),
     })
+}
+
+/// Overrides from a form or query: o.<slot>=<id>. Empty values are skipped;
+/// an unknown slot or an id that is not a ULID refuses the whole set.
+pub fn parse_overrides(form: &Form) -> Result<Choices, &'static str> {
+    let mut out = Choices::new();
+    for (key, value) in form {
+        let Some(slot) = key.strip_prefix("o.") else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if !valid_slot(slot) || !is_ulid(value) {
+            return Err("bad_override");
+        }
+        out.insert(slot.to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
+/// The Commit form's "also save as defaults" box.
+pub fn wants_save_default(form: &Form) -> bool {
+    field(form, "save_default") == "1"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultsForm {
+    pub key: String,
+    pub month: Option<String>,
+    pub overrides: Choices,
+}
+
+/// Save as defaults: the paycheck key, month, and the o.<slot> picks.
+pub fn parse_defaults_form(form: &Form) -> Result<DefaultsForm, &'static str> {
+    Ok(DefaultsForm {
+        key: clean_token(field(form, "key")).ok_or("bad_form")?,
+        month: clean_month(field(form, "month")),
+        overrides: parse_overrides(form)?,
+    })
+}
+
+/// The Paycheck accounts section: one select per resolution field, a GET
+/// preview button and a POST Save as defaults button (formaction, no JS).
+fn slots_form(
+    slug: &str,
+    board: &ReviewBoard,
+    group: &ReviewGroup,
+    slots: &[SlotChoice],
+) -> String {
+    let month = board.month.as_deref().unwrap_or("");
+    let mut body = format!(
+        "<section><h2>Paycheck accounts</h2><p class=\"muted\">Each line uses your pick, else the saved default, else the only account that fits. Preview to check the journal; Save as defaults to remember the picks for later paychecks.</p>\
+<form method=\"get\" action=\"/e/{}/review/group\">{}{}<table><thead><tr><th>Line</th><th>Resolved</th><th>Source</th><th>Choose</th></tr></thead><tbody>",
+        esc(slug),
+        hidden("key", &group.key),
+        hidden("month", month)
+    );
+    for slot in slots {
+        let mut options = option("", "(none)", slot.value.is_none());
+        for (id, name) in &slot.candidates {
+            options.push_str(&option(
+                id,
+                name,
+                slot.value.as_deref() == Some(id.as_str()),
+            ));
+        }
+        let mut source = slot.source.code().to_string();
+        if slot.stale_default {
+            source.push_str(", saved default no longer fits");
+        }
+        if slot.rejected_override {
+            source.push_str(", pick refused");
+        }
+        body.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><select name=\"o.{}\">{}</select></td></tr>",
+            esc(&slot.label),
+            esc(slot.value_name().unwrap_or("\u{2014}")),
+            esc(&source),
+            esc(&slot.slot),
+            options
+        ));
+    }
+    body.push_str(&format!(
+        "</tbody></table><div class=\"row\"><button>Preview with these accounts</button>\
+<button class=\"alt\" formmethod=\"post\" formaction=\"/e/{}/review/defaults\">Save as defaults</button></div></form></section>",
+        esc(slug)
+    ));
+    body
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +281,9 @@ pub fn notice_text(code: &str) -> &'static str {
             "The paystub's Current Period figures do not add up."
         }
         "too_many_deposits" => "This paystub has more deposit legs than a paycheck can match.",
+        "defaults_saved" => "Paycheck defaults saved. Later paychecks use them.",
+        "bad_override" => "Pick an account or category from the list.",
+        "account_unresolved" => "A paycheck line has no account yet. Pick one under Paycheck accounts.",
         "expected_slot" => "Some lines wait for an Expected movement; they stay open after Commit.",
         _ => "That did not go through. Nothing was written.",
     }
@@ -249,6 +345,7 @@ fn notice_html(code: Option<&str>) -> String {
                     | "category_added"
                     | "run_done"
                     | "paycheck_ready"
+                    | "defaults_saved"
             );
             format!(
                 "<div class=\"notice{}\">{}</div>",
@@ -445,6 +542,7 @@ pub fn render_group(
     preview: &Preview,
     categories: &[(String, String)],
     category: Option<&str>,
+    slots: &[SlotChoice],
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -495,6 +593,10 @@ pub fn render_group(
         ));
     }
     body.push_str("</tbody></table></section>");
+
+    if !slots.is_empty() && group.kind != GroupKind::Reconciled {
+        body.push_str(&slots_form(slug, board, group, slots));
+    }
 
     if let (Some(wanted), true) = (
         category_type(&group.recipe_id),
@@ -581,13 +683,23 @@ pub fn render_group(
     if group.kind != GroupKind::Reconciled {
         body.push_str("<section><h2>Actions</h2><div class=\"row\">");
         if matches!(preview, Preview::Lines(lines) if !lines.is_empty()) {
+            let mut picks = String::new();
+            for slot in slots {
+                if let Some(value) = &slot.value {
+                    picks.push_str(&hidden(&format!("o.{}", slot.slot), value));
+                }
+            }
+            if !slots.is_empty() {
+                picks.push_str("<label><input type=\"checkbox\" name=\"save_default\" value=\"1\"> Also save these accounts as defaults</label>");
+            }
             body.push_str(&format!(
-                "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}<button>Commit</button></form>",
+                "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}{}<button>Commit</button></form>",
                 esc(slug),
                 hidden("key", &group.key),
                 hidden("rev", &board.revision.to_string()),
                 hidden("month", month.unwrap_or("")),
-                hidden("category", category.unwrap_or(""))
+                hidden("category", category.unwrap_or("")),
+                picks
             ));
         }
         if group.kind == GroupKind::Interpreted {
@@ -733,6 +845,43 @@ pub fn render_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overrides_parse_known_slots_and_ulids_only() {
+        let form = |pairs: &[(&str, &str)]| -> Form {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let id = "01HZY6Q9XG8S3T2V1W0A5B4C3D";
+        let got = parse_overrides(&form(&[("key", "p.x"), ("o.hsa", id), ("o.roth_401k", "")]))
+            .expect("parse");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got.get("hsa").map(String::as_str), Some(id));
+        assert_eq!(
+            parse_overrides(&form(&[("o.net_pay", id)])),
+            Err("bad_override")
+        );
+        assert_eq!(
+            parse_overrides(&form(&[("o.hsa", "<b>")])),
+            Err("bad_override")
+        );
+        assert!(parse_overrides(&form(&[("o.deposit.1111", id)])).is_ok());
+        assert!(wants_save_default(&form(&[("save_default", "1")])));
+        assert!(!wants_save_default(&form(&[])));
+        let parsed = parse_defaults_form(&form(&[
+            ("key", "p.ABC"),
+            ("month", "2025-10"),
+            ("o.hsa", id),
+        ]))
+        .expect("defaults form");
+        assert_eq!(parsed.month.as_deref(), Some("2025-10"));
+        assert_eq!(
+            parse_defaults_form(&form(&[("o.hsa", id)])),
+            Err("bad_form")
+        );
+    }
 
     fn form(pairs: &[(&str, &str)]) -> Form {
         pairs
