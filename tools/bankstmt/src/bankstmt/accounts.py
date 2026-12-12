@@ -119,14 +119,27 @@ def lookup_heading(
     is tried first, so two memberships that print the same heading (both have
     "Share Savings") can map to separate accounts; ``<bank>:<heading>`` is the
     fallback. The unmapped message names the plain ref."""
-    found = None
+    return lookup_heading_entry(settings, bank, heading, member)[0]
+
+
+def lookup_heading_entry(
+    settings: dict[str, AccountSettings], bank: str, heading: str, member: str | None = None
+) -> tuple[AccountSettings, bool]:
+    """``lookup_heading`` plus whether the membership-specific entry was used.
+
+    A membership entry's ``last4`` is the membership's, shared by every account
+    in it (its checking too), so the parser does not emit it as the section's
+    ``number_last4``: ya maps a section by ``number_last4`` when present, else
+    by ``account_key``, and emitting it would route the section to whichever
+    account is mapped under that last 4."""
     if member is not None:
         found = settings.get(heading_ref(bank, f"{member}:{heading}"))
-    if found is None or found.key is None:
-        found = settings.get(heading_ref(bank, heading))
+        if found is not None and found.key is not None:
+            return found, True
+    found = settings.get(heading_ref(bank, heading))
     if found is None or found.key is None:
         raise UnmappedHeadingError(bank, normalize_heading(heading))
-    return found
+    return found, False
 
 
 def bank_ids(settings: dict[str, AccountSettings]) -> dict[str, str]:

@@ -163,7 +163,35 @@ def test_afcu_membership_separates_share_savings() -> None:
         )
         savings = next(a for a in stmt.accounts if a.account.product == "Share Savings")
         got[member] = (savings.account.account_key, savings.account.number_last4)
-    assert got == {"1111": ("share-savings-1111", "1111"), "2222": ("share-savings", None)}
+    # The membership entry's last4 is not emitted: ya maps by number_last4
+    # first, and the membership's last 4 is shared with its checking.
+    assert got == {"1111": ("share-savings-1111", None), "2222": ("share-savings", None)}
+
+
+def test_afcu_membership_entry_last4_never_becomes_number_last4() -> None:
+    """Both memberships' Share Savings keep their own key as the map key even
+    when map_heading stored last4, while plain entries still emit last4."""
+    from tests.qa import afcu_synth
+
+    accounts = afcu_synth.settings(*afcu_synth.DEFAULT_KEYS)
+    accounts = {
+        **accounts,
+        "afcu:1111:share savings": AccountSettings(key="share-savings-1111", last4="1111"),
+        "afcu:2222:share savings": AccountSettings(key="share-savings-2222", last4="2222"),
+    }
+    for member, key in (("1111", "share-savings-1111"), ("2222", "share-savings-2222")):
+        stmt = afcu.parse_lines(
+            afcu_synth.build(afcu_synth.default_blocks(), member=member), accounts
+        )
+        savings = next(a for a in stmt.accounts if a.account.product == "Share Savings")
+        assert savings.account.account_key == key
+        assert savings.account.number_last4 is None
+        others = [a for a in stmt.accounts if a.account.product != "Share Savings"]
+        assert others, "fixture has the membership's other accounts"
+        for other in others:
+            plain = accounts.get(f"afcu:{other.account.product.lower()}".casefold())
+            if plain is not None:
+                assert other.account.number_last4 == plain.last4
 
 
 def test_afcu_membership_read_from_page_one() -> None:
