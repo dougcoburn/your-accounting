@@ -180,6 +180,15 @@ pub fn notice_text(code: &str) -> &'static str {
         "hint_tie" => "Monarch hints tie on this group; open it to check.",
         "void_reason" => "Pick a Void reason.",
         "nothing_selected" => "Select at least one group.",
+        "paycheck_setup" => "Create the paycheck categories first (Wages, Payroll taxes, Benefit deductions, Employer-paid benefits).",
+        "paycheck_ready" => "Paycheck categories are ready.",
+        "unmapped_label" => "A paystub label has no recipe role yet. Map it once (map_paystub_label), then reload.",
+        "not_ready" => "This paystub does not add up yet, so it cannot post.",
+        "earnings_do_not_sum_to_gross" | "net_pay_mismatch" | "deposits_do_not_sum_to_net" => {
+            "The paystub's Current Period figures do not add up."
+        }
+        "too_many_deposits" => "This paystub has more deposit legs than a paycheck can match.",
+        "expected_slot" => "Some lines wait for an Expected movement; they stay open after Commit.",
         _ => "That did not go through. Nothing was written.",
     }
 }
@@ -234,7 +243,12 @@ fn notice_html(code: Option<&str>) -> String {
         Some(code) => {
             let ok = matches!(
                 code,
-                "committed" | "cleared" | "voided" | "category_added" | "run_done"
+                "committed"
+                    | "cleared"
+                    | "voided"
+                    | "category_added"
+                    | "run_done"
+                    | "paycheck_ready"
             );
             format!(
                 "<div class=\"notice{}\">{}</div>",
@@ -519,7 +533,11 @@ pub fn render_group(
     body.push_str("<section><h2>Journal preview</h2>");
     match preview {
         Preview::Lines(lines) if !lines.is_empty() => {
-            body.push_str("<table><thead><tr><th>Ledger account</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th></tr></thead><tbody>");
+            let grouped = lines.iter().any(|line| !line.group.is_empty());
+            body.push_str(&format!(
+                "<table><thead><tr>{}<th>Ledger account</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th></tr></thead><tbody>",
+                if grouped { "<th>Settlement group</th>" } else { "" }
+            ));
             for line in lines {
                 let amount = amount_text(Some(line.amount_minor), Some(&line.currency));
                 let (debit, credit) = if line.side == "debit" {
@@ -528,7 +546,12 @@ pub fn render_group(
                     (String::new(), amount)
                 };
                 body.push_str(&format!(
-                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    "<tr>{}<td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    if grouped {
+                        format!("<td>{}</td>", esc(&line.group))
+                    } else {
+                        String::new()
+                    },
                     esc(&line.account_name),
                     esc(&debit),
                     esc(&credit)
@@ -537,10 +560,21 @@ pub fn render_group(
             body.push_str("</tbody></table>");
         }
         Preview::Lines(_) => body.push_str("<p class=\"muted\">No journal lines.</p>"),
-        Preview::Missing(code) => body.push_str(&format!(
-            "<p class=\"warn\">No preview yet: {}</p>",
-            esc(notice_text(code))
-        )),
+        Preview::Missing(code) => {
+            body.push_str(&format!(
+                "<p class=\"warn\">No preview yet: {}</p>",
+                esc(notice_text(code))
+            ));
+            if *code == "paycheck_setup" {
+                body.push_str(&format!(
+                    "<form method=\"post\" action=\"/e/{}/review/paycheck-setup\">{}{}{}<button>Create paycheck categories</button></form>",
+                    esc(slug),
+                    hidden("key", &group.key),
+                    hidden("rev", &board.revision.to_string()),
+                    hidden("month", month.unwrap_or(""))
+                ));
+            }
+        }
     }
     body.push_str("</section>");
 

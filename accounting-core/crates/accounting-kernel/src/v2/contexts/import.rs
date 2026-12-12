@@ -878,6 +878,18 @@ fn query_strings(kernel: &Kernel, sql: &str, id: &str) -> Result<Vec<String>, Er
     Ok(out)
 }
 
+/// Distinct recipe instance ids on settlement groups of one recipe, in any
+/// state. The review page uses it so a paycheck instance commits once.
+pub fn recipe_instance_ids(kernel: &Kernel, recipe_id: &str) -> Result<Vec<String>, Error> {
+    query_strings(
+        kernel,
+        "SELECT DISTINCT recipe_instance_id FROM settlement_groups
+         WHERE recipe_id = ?1 AND recipe_instance_id IS NOT NULL
+         ORDER BY recipe_instance_id",
+        recipe_id,
+    )
+}
+
 /// One live observation a recipe may match. No description and no payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchObservation {
