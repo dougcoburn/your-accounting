@@ -126,6 +126,20 @@ impl Registry {
                 target_id  TEXT NOT NULL CHECK (length(target_id) > 0),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 PRIMARY KEY (entity_id, recipe_id, slot)
+            );
+            CREATE TABLE IF NOT EXISTS saved_rules (
+                id                 TEXT PRIMARY KEY CHECK (length(id) = 26),
+                entity_id          TEXT NOT NULL CHECK (length(entity_id) > 0),
+                recipe_id          TEXT NOT NULL CHECK (length(recipe_id) > 0),
+                scope_kind         TEXT NOT NULL CHECK (scope_kind IN ('account', 'account_pair')),
+                account_id         TEXT NOT NULL CHECK (length(account_id) > 0),
+                counter_account_id TEXT,
+                category_id        TEXT,
+                source_group_id    TEXT NOT NULL CHECK (length(source_group_id) > 0),
+                created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                hits               INTEGER NOT NULL DEFAULT 0 CHECK (hits >= 0),
+                last_used_at       TEXT,
+                CHECK ((scope_kind = 'account') = (counter_account_id IS NULL))
             );",
         )
         .map_err(|_| AppError::new("registry", "cannot initialise registry.sqlite"))?;
@@ -181,6 +195,101 @@ impl Registry {
         }
         tx.commit().map_err(fail)?;
         Ok(choices.len())
+    }
+
+    /// Saved rules of one entity, oldest first (slice 8).
+    pub fn saved_rules(&self, entity_id: &str) -> Result<Vec<crate::rules::SavedRule>, AppError> {
+        use crate::rules::{SavedRule, Scope};
+        let fail = |_| AppError::new("registry", "cannot read saved rules");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, recipe_id, scope_kind, account_id, counter_account_id, category_id,
+                        source_group_id, created_at, hits, last_used_at
+                 FROM saved_rules WHERE entity_id = ?1 ORDER BY created_at, id",
+            )
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map(params![entity_id], |row| {
+                let account: String = row.get(3)?;
+                let counter: Option<String> = row.get(4)?;
+                let scope = match counter {
+                    Some(to) if row.get::<_, String>(2)? == "account_pair" => {
+                        Scope::AccountPair { from: account, to }
+                    }
+                    _ => Scope::Account {
+                        account_id: account,
+                    },
+                };
+                Ok(SavedRule {
+                    id: row.get(0)?,
+                    recipe_id: row.get(1)?,
+                    scope,
+                    category_id: row.get(5)?,
+                    source_group_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    hits: row.get(8)?,
+                    last_used_at: row.get(9)?,
+                })
+            })
+            .map_err(fail)?;
+        rows.collect::<Result<_, _>>().map_err(fail)
+    }
+
+    /// Save a rule. False when the same rule (same id) is already saved.
+    pub fn insert_saved_rule(
+        &self,
+        entity_id: &str,
+        rule: &crate::rules::SavedRule,
+    ) -> Result<bool, AppError> {
+        use crate::rules::Scope;
+        let (account, counter) = match &rule.scope {
+            Scope::Account { account_id } => (account_id.as_str(), None),
+            Scope::AccountPair { from, to } => (from.as_str(), Some(to.as_str())),
+        };
+        let added = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO saved_rules
+                   (id, entity_id, recipe_id, scope_kind, account_id, counter_account_id,
+                    category_id, source_group_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rule.id,
+                    entity_id,
+                    rule.recipe_id,
+                    rule.scope.kind(),
+                    account,
+                    counter,
+                    rule.category_id,
+                    rule.source_group_id
+                ],
+            )
+            .map_err(|_| AppError::new("registry", "cannot save the rule"))?;
+        Ok(added == 1)
+    }
+
+    /// Count one hit for each rule (a group it proposed was committed).
+    pub fn record_rule_hits(
+        &self,
+        entity_id: &str,
+        rule_ids: &[String],
+    ) -> Result<usize, AppError> {
+        let fail = |_| AppError::new("registry", "cannot count rule hits");
+        let tx = self.conn.unchecked_transaction().map_err(fail)?;
+        let mut n = 0;
+        for id in rule_ids {
+            n += tx
+                .execute(
+                    "UPDATE saved_rules SET hits = hits + 1,
+                       last_used_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE entity_id = ?1 AND id = ?2",
+                    params![entity_id, id],
+                )
+                .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)?;
+        Ok(n)
     }
 
     /// Extractor headings (`<bank>:<normalized heading>`) the owner chose not

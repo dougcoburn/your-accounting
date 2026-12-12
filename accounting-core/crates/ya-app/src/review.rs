@@ -14,12 +14,12 @@
 //! exist (plan section 5). Monarch hints are evidence on the Why line and never
 //! set the tier alone.
 //!
-//! Paychecks (slice 7b): each stored paystub whose deposit legs land in the
+//! ReviewInputs (slice 7b): each stored paystub whose deposit legs land in the
 //! entity is one Suggested paycheck group (crate::paycheck). It is T2 when
 //! every net-pay leg matched a deposit by last 4, amount and window, else T3.
 //! Its deposit observations are not offered to other recipes. Commit writes the
 //! whole gross-to-net change set through commit_recipe with a stable settlement
-//! instance id, so one paystub commits once. Paychecks are not simple, so they
+//! instance id, so one paystub commits once. ReviewInputs are not simple, so they
 //! never join a Commit run.
 //!
 //! Recipe defaults and overrides (slice 7c): the board resolves paycheck
@@ -42,8 +42,9 @@ use accounting_recipes::v2::{
 };
 
 use crate::error::AppError;
-use crate::paycheck::{self, Choices, Paychecks, SlotChoice, StubInput};
+use crate::paycheck::{self, Choices, ReviewInputs, SlotChoice, StubInput};
 use crate::registry::Registry;
+use crate::rules::{self, RuleHit, RuleMember, SavedRule};
 use crate::worklist::{in_month, is_month, load_parts, WorklistReport};
 
 /// Deterministic evidence level of a suggestion. T4 is the Unassigned lane, not a group.
@@ -164,6 +165,10 @@ pub struct ReviewGroup {
     pub members: Vec<ReviewMember>,
     pub expected_roles: Vec<String>,
     pub occurred_date: String,
+    /// Saved rules that propose this group (slice 8); with rule_conflict when they disagree.
+    pub rule_ids: Vec<String>,
+    /// The category a saved rule pre-fills.
+    pub category_id: Option<String>,
 }
 
 impl ReviewGroup {
@@ -225,7 +230,7 @@ pub fn declared_hints(recipe_id: &str) -> Vec<&'static str> {
     hints
 }
 
-/// Tier from the hints that matched. saved_rule is false until saved rules ship.
+/// Tier from the hints that matched and whether a saved rule proposes the group.
 pub fn tier(recipe_id: &str, why: &[&str], saved_rule: bool) -> Tier {
     let all = declared_hints(recipe_id)
         .iter()
@@ -346,7 +351,7 @@ fn bare(id: &str, date: &str) -> ReviewMember {
 pub fn load(
     kernel: &Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     month: Option<&str>,
 ) -> Result<ReviewBoard, AppError> {
     let month = month.map(str::trim).filter(|value| is_month(value));
@@ -427,6 +432,32 @@ pub fn load(
             why.push("monarch_hint");
         }
         let members = members(&suggestion.observation_ids);
+        let mut flags = evidence_flags(&suggestion.observation_ids, suggestion.recipe_id);
+        let (mut rule_ids, mut category_id, mut saved_rule) = (Vec::new(), None, false);
+        match rules::evaluate(
+            &paychecks.rules,
+            suggestion.recipe_id,
+            &rule_members(&members),
+        ) {
+            RuleHit::None => {}
+            RuleHit::One {
+                rule_ids: ids,
+                category_id: category,
+            } => {
+                why.push("saved_rule");
+                if category.is_some() && category_type(suggestion.recipe_id).is_some() {
+                    why.push("category");
+                    flags.retain(|flag| *flag != "needs_category");
+                }
+                rule_ids = ids;
+                category_id = category;
+                saved_rule = true;
+            }
+            RuleHit::Conflict { rule_ids: ids } => {
+                flags.push("rule_conflict");
+                rule_ids = ids;
+            }
+        }
         groups.push(ReviewGroup {
             key: GroupKey::Suggested {
                 recipe_id: suggestion.recipe_id.to_string(),
@@ -435,13 +466,15 @@ pub fn load(
             .format(),
             kind: GroupKind::Suggested,
             recipe_id: suggestion.recipe_id.to_string(),
-            tier: Some(tier(suggestion.recipe_id, &why, false)),
+            tier: Some(tier(suggestion.recipe_id, &why, saved_rule)),
             why,
             substate: None,
-            flags: evidence_flags(&suggestion.observation_ids, suggestion.recipe_id),
+            flags,
             occurred_date: earliest(&members),
             members,
             expected_roles: Vec::new(),
+            rule_ids,
+            category_id,
         });
     }
     for draft in &parts.drafts {
@@ -468,6 +501,8 @@ pub fn load(
             occurred_date: earliest(&members),
             members,
             expected_roles: draft.expected_roles.clone(),
+            rule_ids: Vec::new(),
+            category_id: None,
         });
     }
     let mut links: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -493,6 +528,8 @@ pub fn load(
             occurred_date: earliest(&members),
             members,
             expected_roles: Vec::new(),
+            rule_ids: Vec::new(),
+            category_id: None,
         });
     }
     groups.extend(paycheck_list);
@@ -685,11 +722,14 @@ fn side_code(side: Side) -> &'static str {
 pub fn preview(
     kernel: &Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     group: &ReviewGroup,
     category_id: Option<&str>,
     overrides: &Choices,
 ) -> Result<Preview, AppError> {
+    let category_id = category_id
+        .filter(|id| !id.is_empty())
+        .or(group.category_id.as_deref());
     let name = |id: &str| -> Result<String, AppError> {
         Ok(kernel
             .ledger_account(id)?
@@ -793,7 +833,7 @@ fn free_observations(parts: &crate::worklist::WorklistParts) -> Vec<MatchObserva
 /// defaults apply; overrides apply only on the detail page and at Commit.
 fn paycheck_groups(
     kernel: &Kernel,
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     free: &[MatchObservation],
 ) -> Result<Vec<ReviewGroup>, AppError> {
     if paychecks.stubs.is_empty() {
@@ -835,6 +875,8 @@ fn paycheck_group(
         flags: Vec::new(),
         members: Vec::new(),
         expected_roles: Vec::new(),
+        rule_ids: Vec::new(),
+        category_id: None,
         occurred_date: stub.pay_date.clone(),
     };
     if stub.blocker.is_none() && paycheck::account_unresolved(choices) {
@@ -875,7 +917,7 @@ fn paycheck_group(
 
 fn paycheck_stub<'a>(
     kernel: &Kernel,
-    paychecks: &'a Paychecks,
+    paychecks: &'a ReviewInputs,
     instance: &str,
 ) -> Result<&'a StubInput, AppError> {
     if recipe_instance_ids(kernel, PAYCHECK)?
@@ -897,7 +939,7 @@ fn paycheck_stub<'a>(
 fn paycheck_set(
     kernel: &Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     instance: &str,
     overrides: &Choices,
 ) -> Result<(ChangeSet, Vec<SlotChoice>), AppError> {
@@ -915,7 +957,7 @@ fn paycheck_set(
 pub fn paycheck_detail(
     kernel: &Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     group: &ReviewGroup,
     overrides: &Choices,
 ) -> Result<Option<(ReviewGroup, Vec<SlotChoice>)>, AppError> {
@@ -941,7 +983,7 @@ pub fn save_paycheck_defaults(
     kernel: &Kernel,
     registry: &Registry,
     entity_id: &str,
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     key: &str,
     submitted: &Choices,
 ) -> Result<usize, AppError> {
@@ -985,12 +1027,14 @@ pub struct CommitPicks<'a> {
     pub category_id: Option<&'a str>,
     pub overrides: Option<&'a Choices>,
     pub remember: Option<(&'a Registry, &'a str)>,
+    /// Where to count saved-rule hits (registry, entity id).
+    pub rules: Option<(&'a Registry, &'a str)>,
 }
 
 fn commit_found(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     group: &ReviewGroup,
     picks: &CommitPicks,
     expected_revision: i64,
@@ -1018,7 +1062,11 @@ fn commit_found(
         }
         return Ok(());
     }
-    let category = category_account(kernel, &group.recipe_id, picks.category_id)?;
+    let category_id = picks
+        .category_id
+        .filter(|id| !id.is_empty())
+        .or(group.category_id.as_deref());
+    let category = category_account(kernel, &group.recipe_id, category_id)?;
     let legs = legs(kernel, hint_feed_ids, group)?;
     let set = change_set(&group.recipe_id, &legs, category.as_ref())?;
     if let Some(GroupKey::Draft(draft_id)) = GroupKey::parse(&group.key) {
@@ -1031,6 +1079,17 @@ fn commit_found(
     } else {
         commit_recipe(kernel, expected_revision, &set).map_err(kernel_err)?;
     }
+    if let Some((registry, entity_id)) = picks.rules {
+        let used = category.as_ref().map(|c| c.ledger_account_id.as_str());
+        if group.kind == GroupKind::Suggested
+            && !group.rule_ids.is_empty()
+            && !group.flags.contains(&"rule_conflict")
+            && rules::counts_as_hit(group.category_id.as_deref(), used)
+        {
+            // The Commit stands even if the count cannot be written.
+            let _ = registry.record_rule_hits(entity_id, &group.rule_ids);
+        }
+    }
     Ok(())
 }
 
@@ -1038,7 +1097,7 @@ fn commit_found(
 pub fn commit_group(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     key: &str,
     picks: &CommitPicks,
     expected_revision: i64,
@@ -1067,7 +1126,7 @@ pub fn commit_group(
 pub fn clear_recipe(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     key: &str,
     expected_revision: i64,
 ) -> Result<(), AppError> {
@@ -1151,8 +1210,9 @@ pub struct RunOutcome {
 pub fn commit_run(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    paychecks: &Paychecks,
+    paychecks: &ReviewInputs,
     keys: &[String],
+    rule_hits: Option<(&Registry, &str)>,
     expected_revision: i64,
 ) -> Result<RunOutcome, AppError> {
     if kernel.revision()? != expected_revision {
@@ -1174,7 +1234,10 @@ pub fn commit_run(
                     hint_feed_ids,
                     paychecks,
                     &group.clone(),
-                    &CommitPicks::default(),
+                    &CommitPicks {
+                        rules: rule_hits,
+                        ..CommitPicks::default()
+                    },
                     revision,
                 )
                 .err()
@@ -1197,6 +1260,46 @@ pub fn commit_run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_saved_rule_promotes_only_a_full_hint_set_to_t1() {
+        let card = ["direction", "account_kind", "saved_rule", "category"];
+        assert_eq!(tier(CARD_PURCHASE, &card, true), Tier::T1);
+        assert_eq!(
+            tier(CARD_PURCHASE, &card[..3], true),
+            Tier::T3,
+            "no category, no T1"
+        );
+        assert_eq!(tier(CARD_PURCHASE, &card, false), Tier::T2);
+        let transfer = [
+            "amount",
+            "direction",
+            "window",
+            "account_kind",
+            "saved_rule",
+        ];
+        assert_eq!(tier(TRANSFER, &transfer, true), Tier::T1);
+        assert_eq!(tier(TRANSFER, &transfer[1..], true), Tier::T3);
+    }
+
+    #[test]
+    fn rule_members_carry_account_and_direction_only() {
+        let member = ReviewMember {
+            observation_id: "O".into(),
+            occurred_date: "2025-11-14".into(),
+            financial_account_id: Some("CARD".into()),
+            direction: Some("outflow".into()),
+            amount_minor: Some(1),
+            currency: Some("USD".into()),
+        };
+        assert_eq!(
+            rule_members(&[member]),
+            vec![RuleMember {
+                account_id: "CARD".into(),
+                direction: "outflow".into()
+            }]
+        );
+    }
+
     const A: &str = "01HZX0000000000000000000AA";
     const B: &str = "01HZX0000000000000000000BB";
 
@@ -1211,6 +1314,8 @@ mod tests {
             flags: Vec::new(),
             members: Vec::new(),
             expected_roles: Vec::new(),
+            rule_ids: Vec::new(),
+            category_id: None,
             occurred_date: "2025-10-01".into(),
         }
     }
@@ -1329,4 +1434,144 @@ mod tests {
         assert!(category_name("a\nb").is_err());
         assert!(category_name(&"x".repeat(81)).is_err());
     }
+}
+
+/// A board member as a saved rule sees it.
+pub fn rule_members(members: &[ReviewMember]) -> Vec<RuleMember> {
+    members
+        .iter()
+        .map(|m| RuleMember {
+            account_id: m.financial_account_id.clone().unwrap_or_default(),
+            direction: m.direction.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The category ledger account a reconciled group posted to, if any.
+fn posted_category(
+    kernel: &Kernel,
+    group: &ReviewGroup,
+    group_id: &str,
+) -> Result<Option<String>, AppError> {
+    let ids: Vec<String> = group
+        .members
+        .iter()
+        .map(|m| m.observation_id.clone())
+        .collect();
+    let facts = review_command_facts(kernel, &ids, &[])?;
+    for event in facts
+        .events
+        .iter()
+        .filter(|e| !e.superseded && !e.is_reversal && e.group_ids.iter().any(|g| g == group_id))
+    {
+        for line in &event.lines {
+            if let Some(row) = kernel.ledger_account(&line.ledger_account_id)? {
+                if row.kind == LedgerKind::Category.as_str() {
+                    return Ok(Some(row.id));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Make a rule from one committed group: its recipe type, the narrowest scope
+/// that explains it, and the category it posted to. Returns the rule id. The
+/// same rule twice is refused (rule_exists); a rule never commits anything.
+pub fn make_rule(
+    kernel: &Kernel,
+    registry: &Registry,
+    entity_id: &str,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    key: &str,
+) -> Result<String, AppError> {
+    let Some(GroupKey::Reconciled(group_id)) = GroupKey::parse(key) else {
+        return Err(AppError::new(
+            "rule_not_committed",
+            "a rule comes from a committed group",
+        ));
+    };
+    let board = load(kernel, hint_feed_ids, inputs, None)?;
+    let group = find(&board, key)
+        .ok_or_else(|| AppError::new("gone", "that group is no longer on the board"))?;
+    let category = posted_category(kernel, group, &group_id)?;
+    let rule = rules::rule_from_group(
+        entity_id,
+        &group.recipe_id,
+        &rule_members(&group.members),
+        category.as_deref(),
+        category_type(&group.recipe_id).is_some(),
+        &group_id,
+    )
+    .map_err(|code| AppError::new(code, format!("code={code}")))?;
+    if !registry.insert_saved_rule(entity_id, &rule)? {
+        return Err(AppError::new("rule_exists", "that rule is already saved"));
+    }
+    Ok(rule.id)
+}
+
+/// One saved rule for the Rules list, with display names and how many groups
+/// it proposes right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRow {
+    pub rule: SavedRule,
+    /// Account names in scope order (from, to for a pair).
+    pub accounts: Vec<String>,
+    pub category_name: Option<String>,
+    pub proposing: usize,
+    pub conflicting: usize,
+}
+
+pub fn rule_rows(
+    kernel: &Kernel,
+    board: &ReviewBoard,
+    rules: &[SavedRule],
+) -> Result<Vec<RuleRow>, AppError> {
+    let mut out = Vec::new();
+    for rule in rules {
+        let accounts = rule
+            .scope
+            .accounts()
+            .iter()
+            .map(|id| {
+                board
+                    .accounts
+                    .get(*id)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| "(account gone)".to_string())
+            })
+            .collect();
+        let category_name = match &rule.category_id {
+            Some(id) => Some(
+                kernel
+                    .ledger_account(id)?
+                    .map(|row| row.name)
+                    .unwrap_or_else(|| "(category gone)".to_string()),
+            ),
+            None => None,
+        };
+        let with_rule =
+            |g: &&ReviewGroup| g.kind == GroupKind::Suggested && g.rule_ids.contains(&rule.id);
+        let proposing = board
+            .groups
+            .iter()
+            .filter(with_rule)
+            .filter(|g| !g.flags.contains(&"rule_conflict"))
+            .count();
+        let conflicting = board
+            .groups
+            .iter()
+            .filter(with_rule)
+            .filter(|g| g.flags.contains(&"rule_conflict"))
+            .count();
+        out.push(RuleRow {
+            rule: rule.clone(),
+            accounts,
+            category_name,
+            proposing,
+            conflicting,
+        });
+    }
+    Ok(out)
 }

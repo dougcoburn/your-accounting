@@ -2643,7 +2643,7 @@ Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Review
 # synthetic
 Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
 2025-10-04,Moth Market (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-64.18,e-household,Casey Sample,Reviewed,2025-10-04 09:00:00,Rowan Checker,false,hintgrocer
-2025-10-15,Acme Corp Payroll,Paychecks,Payroll Tracking,ACH MEMO,,1000.00,e-household,Casey Sample,Reviewed,2025-10-15 09:00:00,Rowan Checker,false,hintpayroll
+2025-10-15,Acme Corp Payroll,ReviewInputs,Payroll Tracking,ACH MEMO,,1000.00,e-household,Casey Sample,Reviewed,2025-10-15 09:00:00,Rowan Checker,false,hintpayroll
 ";
     let imported = upload_csv(&app, "hints.csv", csv);
     assert_eq!(imported.status, 200, "{}", imported.body_text());

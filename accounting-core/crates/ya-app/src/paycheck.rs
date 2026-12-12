@@ -134,11 +134,13 @@ pub fn belongs(stub: &StubInput, accounts: &[AccountRow]) -> bool {
 /// The same shape holds saved recipe defaults and per-commit overrides.
 pub type Choices = BTreeMap<String, String>;
 
-/// Stored paystubs plus this entity's saved paycheck recipe defaults.
+/// The app-context inputs of the review board: stored paystubs, this entity's
+/// saved paycheck recipe defaults, and its saved rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Paychecks {
+pub struct ReviewInputs {
     pub stubs: Vec<StubInput>,
     pub defaults: Choices,
+    pub rules: Vec<crate::rules::SavedRule>,
 }
 
 /// Deferral account slots: (slot, label, financial kinds that may take it).

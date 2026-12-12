@@ -43,6 +43,7 @@ pub mod relocate;
 pub mod review;
 pub mod review_page;
 pub mod routing;
+pub mod rules; // slice 8: minimal saved rules
 pub mod scan_detail;
 pub mod service;
 pub mod transactions;
