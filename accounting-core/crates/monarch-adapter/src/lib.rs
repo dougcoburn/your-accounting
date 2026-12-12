@@ -51,6 +51,7 @@ pub struct ImportRequest<'a> {
 }
 
 /// A financial-movement observation already bound to one account.
+#[derive(Clone)]
 pub struct FinancialObservation {
     pub external_id: String,
     pub occurred_date: String,
@@ -90,7 +91,6 @@ pub struct ImportReport {
 
 struct ResolvedAccount {
     id: String,
-    currency: String,
 }
 
 struct AccountScope {
@@ -99,42 +99,126 @@ struct AccountScope {
     cross_check: bool,
 }
 
-/// Import `request.csv`. A parse fault or an account that is not exactly one
-/// usable account writes nothing.
-pub fn import_monarch_csv(
+/// One parsed Monarch data row, not yet bound to an account.
+#[derive(Clone)]
+pub struct ParsedMonarchRow {
+    pub line: u32,
+    pub external_id: String,
+    pub last4: Option<String>,
+    pub account_name: String,
+    pub observation: FinancialObservation,
+}
+
+/// A row the application has bound to one financial account, or to payroll.
+#[derive(Clone)]
+pub struct ResolvedRow {
+    pub payroll: bool,
+    /// Financial account id when `payroll` is false. Ignored for a payroll row.
+    pub financial_account_id: String,
+    pub observation: FinancialObservation,
+}
+
+/// Import rows that are already bound. An empty slice writes nothing.
+pub struct ResolvedImport<'a> {
+    pub feed_id: &'a str,
+    pub feed_name: &'a str,
+    pub expected_revision: i64,
+    pub rows: &'a [ResolvedRow],
+}
+
+/// Parse a Monarch CSV into unbound rows. A fault names a row and a column.
+pub fn parse_monarch_csv(csv: &str) -> Result<Vec<ParsedMonarchRow>, ImportError> {
+    Ok(read_sources(csv)?
+        .into_iter()
+        .map(|source| {
+            let line = source.line;
+            let external_id = source.external_id.clone();
+            let last4 = source.last4.clone();
+            let account_name = source.account_name.clone();
+            let observation = financial_observation(&source, false);
+            ParsedMonarchRow {
+                line,
+                external_id,
+                last4,
+                account_name,
+                observation,
+            }
+        })
+        .collect())
+}
+
+/// Store rows the caller already bound. Payroll rows are marked in the payload
+/// inside the commit. A financial account must exist and be USD. Nothing is
+/// written when `rows` is empty or when a check fails before the commit.
+pub fn import_resolved_rows(
     kernel: &mut Kernel,
-    request: &ImportRequest<'_>,
+    request: &ResolvedImport<'_>,
 ) -> Result<ImportReport, ImportError> {
-    let sources = read_sources(request.csv)?;
-    let data_rows = u32::try_from(sources.len()).unwrap_or(u32::MAX);
-    if sources.is_empty() {
+    let data_rows = u32::try_from(request.rows.len()).unwrap_or(u32::MAX);
+    if request.rows.is_empty() {
         return Ok(empty_report(
             request.feed_id,
             data_rows,
             request.expected_revision,
         ));
     }
-    let resolved = resolve_accounts(kernel, request, &sources)?;
+    let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in request.rows {
+        let key = if row.payroll {
+            "payroll".to_string()
+        } else if row.financial_account_id.is_empty() {
+            return Err(ImportError::kernel(KernelError::new(
+                Code::UnknownTarget,
+                &[],
+                vec![],
+            )));
+        } else {
+            let account = kernel
+                .financial_account(&row.financial_account_id)
+                .map_err(ImportError::kernel)?
+                .ok_or_else(|| {
+                    ImportError::kernel(KernelError::new(Code::UnknownTarget, &[], vec![]))
+                })?;
+            if account.currency != "USD" {
+                return Err(ImportError::kernel(KernelError::new(
+                    Code::CurrencyMismatch,
+                    &[],
+                    vec![],
+                )));
+            }
+            row.financial_account_id.clone()
+        };
+        if !seen
+            .entry(key)
+            .or_default()
+            .insert(row.observation.external_id.clone())
+        {
+            return Err(ImportError::rows(vec![RowFault {
+                row: 0,
+                column: "Id",
+            }]));
+        }
+    }
+
     let strategy = FeedIdStrategy;
-    let mut rows = Vec::with_capacity(sources.len());
+    let mut rows = Vec::with_capacity(request.rows.len());
     let mut scopes: BTreeMap<String, AccountScope> = BTreeMap::new();
     let mut payroll_rows = Vec::new();
-    for source in &sources {
-        let Some(last4) = &source.last4 else {
-            payroll_rows.push(source);
+    for row in request.rows {
+        if row.payroll {
+            payroll_rows.push(row);
             continue;
-        };
-        let account = &resolved[last4];
+        }
         let identity = strategy
-            .identify(&source.external_id, &account.id)
+            .identify(&row.observation.external_id, &row.financial_account_id)
             .map_err(ImportError::Identity)?;
-        push_scope(&mut scopes, &identity, &source.occurred_date, false);
-        rows.push(observation_input(
-            identity,
-            &account.currency,
-            &financial_observation(source, false),
-            None,
-        ));
+        push_scope(
+            &mut scopes,
+            &identity,
+            &row.observation.occurred_date,
+            false,
+        );
+        rows.push(observation_input(identity, "USD", &row.observation, None));
     }
     let existing_payroll = if payroll_rows.is_empty() {
         None
@@ -144,11 +228,11 @@ pub fn import_monarch_csv(
             .map_err(ImportError::kernel)?
     };
     if let Some(account_id) = &existing_payroll {
-        for source in &payroll_rows {
+        for row in &payroll_rows {
             let identity = strategy
-                .identify(&source.external_id, account_id)
+                .identify(&row.observation.external_id, account_id)
                 .map_err(ImportError::Identity)?;
-            push_scope(&mut scopes, &identity, &source.occurred_date, true);
+            push_scope(&mut scopes, &identity, &row.observation.occurred_date, true);
         }
     }
     let voids = absent_ids(kernel, request.feed_id, &scopes)?;
@@ -159,14 +243,16 @@ pub fn import_monarch_csv(
         let account_id = tx
             .ensure_cross_check_account("payroll")
             .map_err(ImportError::kernel)?;
-        for source in payroll_rows {
+        for row in payroll_rows {
             let identity = strategy
-                .identify(&source.external_id, &account_id)
+                .identify(&row.observation.external_id, &account_id)
                 .map_err(ImportError::Identity)?;
+            let mut observation = row.observation.clone();
+            observation.payload_json = row::mark_payroll(&observation.payload_json);
             rows.push(observation_input(
                 identity,
                 "USD",
-                &financial_observation(source, true),
+                &observation,
                 Some(account_id.clone()),
             ));
         }
@@ -198,6 +284,55 @@ pub fn import_monarch_csv(
         &imported,
         voids.len(),
     ))
+}
+
+/// Import `request.csv`. A parse fault or an account that is not exactly one
+/// usable account writes nothing.
+pub fn import_monarch_csv(
+    kernel: &mut Kernel,
+    request: &ImportRequest<'_>,
+) -> Result<ImportReport, ImportError> {
+    let sources = read_sources(request.csv)?;
+    let data_rows = u32::try_from(sources.len()).unwrap_or(u32::MAX);
+    if sources.is_empty() {
+        return Ok(empty_report(
+            request.feed_id,
+            data_rows,
+            request.expected_revision,
+        ));
+    }
+    let resolved = resolve_accounts(kernel, request, &sources)?;
+    let mut financial = Vec::new();
+    let mut payroll = Vec::new();
+    for source in &sources {
+        let observation = financial_observation(source, false);
+        let Some(last4) = &source.last4 else {
+            payroll.push(ResolvedRow {
+                payroll: true,
+                financial_account_id: String::new(),
+                observation,
+            });
+            continue;
+        };
+        let Some(account) = resolved.get(last4) else {
+            return Err(ImportError::unmapped(vec![source.line]));
+        };
+        financial.push(ResolvedRow {
+            payroll: false,
+            financial_account_id: account.id.clone(),
+            observation,
+        });
+    }
+    financial.append(&mut payroll);
+    import_resolved_rows(
+        kernel,
+        &ResolvedImport {
+            feed_id: request.feed_id,
+            feed_name: request.feed_name,
+            expected_revision: request.expected_revision,
+            rows: &financial,
+        },
+    )
 }
 
 /// Store observations that are already bound to one financial account.
@@ -528,7 +663,6 @@ fn resolve_accounts(
             last4,
             ResolvedAccount {
                 id: found[0].id.clone(),
-                currency: found[0].currency.clone(),
             },
         );
     }

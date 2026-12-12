@@ -24,9 +24,10 @@ pub use chain::{
     DerivedOpening, IssueSync, NextStatement, StatementMovement, ADJACENT_DAYS,
 };
 pub use contexts::{
-    observation_links, EvidenceRecord, EvidenceTarget, ImportBatch, ImportOutcome, NewEvidence,
-    NewFeed, ObservationImport, ObservationInput, ObservationLink, CHECK_DOUBLE_CONSUMED,
-    CHECK_EVIDENCE_HASH, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED as CHECK_IMPORT_UNSEALED,
+    observation_links, register_hint_feed_check, worklist_counts, EvidenceRecord, EvidenceTarget,
+    HintFeedPostingCheck, ImportBatch, ImportOutcome, NewEvidence, NewFeed, ObservationImport,
+    ObservationInput, ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
+    CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED as CHECK_IMPORT_UNSEALED,
 };
 pub use doctor::{
     exit_status, DoctorCheck, DoctorRunner, Finding, Scope, Severity, CHECK_FOREIGN_KEYS,
@@ -45,8 +46,8 @@ pub use store::{
     StatementClosing, Subject, Transaction, SCHEMA_VERSION,
 };
 pub use types::{
-    AccountType, Clock, FinancialKind, FixedClock, IdSource, LedgerKind, PartyLabel, ReferenceKind,
-    SequenceIds, Side, TrackingMode,
+    is_ulid, AccountType, Clock, FinancialKind, FixedClock, IdSource, LedgerKind, PartyLabel,
+    ReferenceKind, SequenceIds, Side, TrackingMode,
 };
 
 #[cfg(test)]

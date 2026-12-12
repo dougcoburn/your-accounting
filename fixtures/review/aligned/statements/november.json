@@ -1,0 +1,93 @@
+{
+  "_synthetic": true,
+  "accounts": [
+    {
+      "account": {
+        "account_key": "2210",
+        "kind": "deposit",
+        "number_last4": "2210",
+        "product": "Pebble Checking"
+      },
+      "period": {
+        "end": "2025-11-30",
+        "start": "2025-11-01"
+      },
+      "summary": {
+        "beginning_balance": "424.00",
+        "ending_balance": "419.00"
+      },
+      "transactions": [
+        {
+          "amount": "5.00",
+          "date": "2025-11-03",
+          "description": "Moss Depot (fictional)",
+          "description_lines": [
+            "Moss Depot (fictional)"
+          ],
+          "direction": "debit",
+          "index": 0,
+          "section": "purchases",
+          "transaction_date": "2025-11-03",
+          "transaction_id": "0a0b0c0d0e0f4g0he1f2a3b4c5d6e7f8"
+        }
+      ]
+    },
+    {
+      "account": {
+        "account_key": "5582",
+        "kind": "card",
+        "number_last4": "5582",
+        "product": "Cinder Visa"
+      },
+      "period": {
+        "end": "2025-11-30",
+        "start": "2025-11-01"
+      },
+      "summary": {
+        "beginning_balance": "169.68",
+        "ending_balance": "169.68"
+      },
+      "transactions": []
+    },
+    {
+      "account": {
+        "account_key": "3340",
+        "kind": "deposit",
+        "number_last4": "3340",
+        "product": "Harbor Savings"
+      },
+      "period": {
+        "end": "2025-11-30",
+        "start": "2025-11-01"
+      },
+      "summary": {
+        "beginning_balance": "200.00",
+        "ending_balance": "300.00"
+      },
+      "transactions": [
+        {
+          "amount": "100.00",
+          "date": "2025-11-02",
+          "description": "Savings Transfer (fictional)",
+          "description_lines": [
+            "Savings Transfer (fictional)"
+          ],
+          "direction": "credit",
+          "index": 0,
+          "section": "deposits",
+          "transaction_date": "2025-11-02",
+          "transaction_id": "0a0b0c0d0e0f4g1he1f2a3b4c5d6e7f8"
+        }
+      ]
+    }
+  ],
+  "bank": "example",
+  "ignored_sections": [],
+  "layout": "example.combined",
+  "parser_version": "0.2.0",
+  "schema_version": "1.1.0",
+  "statement_period": {
+    "end": "2025-11-30",
+    "start": "2025-11-01"
+  }
+}

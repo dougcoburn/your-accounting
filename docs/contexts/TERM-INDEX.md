@@ -12,7 +12,7 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 |---|---:|---|
 | shared kernel | 6 | no |
 | ledger-core | 20 | no |
-| observation-import | 7 | no |
+| observation-import | 8 | no |
 | source-evidence | 8 | no |
 | doctor | 1 | no |
 | settlement and reconciliation | 6 | no |
@@ -61,6 +61,7 @@ Retired entries are kept so old references resolve.
 | Expected movement | settlement |  |
 | Extracted statement | source-evidence | New. The statement JSON contract. |
 | Feed | observation-import | The `feeds` row. A feed adapter or document reader is not this term. |
+| Hint feed | observation-import | New. Role is `hint_feed_id` in `accounts.toml`, not a kernel column. |
 | Fixed asset | ledger-core | Ledger kind. |
 | FX Clearing account | fx |  |
 | FX group | fx |  |
@@ -117,7 +118,7 @@ Retired entries are kept so old references resolve.
 | Valuation snapshot | ledger-core |  |
 | Visibility | shell | Viewer-relative presentation (ADR 0003). |
 | Void | observation-import | Tombstone; no kernel reversal. |
-| Worklist | read-models |  |
+| Worklist | read-models | Hint-feed observations are not rows. |
 | Write-off | settlement | Booking by direction is a cross-entity recipe shape. |
 
 ## Rules

@@ -222,6 +222,11 @@ dependencies = [
 [[package]]
 name = "monarch-synth"
 version = "0.1.0"
+dependencies = [
+ "paystub-adapter",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "once_cell"
@@ -418,6 +423,7 @@ name = "ya-app"
 version = "0.1.0"
 dependencies = [
  "accounting-kernel",
+ "monarch-adapter",
  "paystub-adapter",
  "rusqlite",
  "serde_json",

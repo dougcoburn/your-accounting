@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, Connection};
 use sha2::{Digest, Sha256};
 
 use crate::v2::doctor::{DoctorCheck, Finding, Scope, Severity};
@@ -33,6 +33,8 @@ pub const CHECK_DOUBLE_CONSUMED: &str = "import.observation_double_consumed";
 pub const CHECK_UNSEALED: &str = "import.unsealed_rows";
 pub const CHECK_EVIDENCE_HASH: &str = "import.evidence_hash";
 pub const CHECK_ORPHAN_EVIDENCE: &str = "import.orphan_evidence";
+/// A posting links an Observation whose feed the application marked as a hint feed.
+pub const CHECK_HINT_FEED_POSTED: &str = "import.hint_feed_posted";
 
 const CONTEXT: &str = "observation_import";
 
@@ -215,6 +217,99 @@ pub struct EvidenceRecord {
 pub enum EvidenceTarget {
     Event(String),
     Observation(String),
+}
+
+/// Live observations on the worklist, by review state. Hint feeds are omitted
+/// by the caller: the kernel does not store the hint role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorklistCounts {
+    pub unreviewed: i64,
+    pub interpreted: i64,
+    pub reconciled: i64,
+}
+
+impl WorklistCounts {
+    pub fn total(self) -> i64 {
+        self.unreviewed + self.interpreted + self.reconciled
+    }
+}
+
+/// Count live observations in `observation_review_state`, skipping `hint_feed_ids`.
+/// An id that is not a ULID is ignored. An empty list counts every live observation.
+pub fn worklist_counts(kernel: &Kernel, hint_feed_ids: &[String]) -> Result<WorklistCounts, Error> {
+    let ids: Vec<&str> = hint_feed_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_ulid(id))
+        .collect();
+    let sql = if ids.is_empty() {
+        "SELECT
+            coalesce(sum(review_state = 'unreviewed'), 0),
+            coalesce(sum(review_state = 'interpreted'), 0),
+            coalesce(sum(review_state = 'reconciled'), 0)
+         FROM observation_review_state"
+            .to_string()
+    } else {
+        let marks = vec!["?"; ids.len()].join(", ");
+        format!(
+            "SELECT
+                coalesce(sum(s.review_state = 'unreviewed'), 0),
+                coalesce(sum(s.review_state = 'interpreted'), 0),
+                coalesce(sum(s.review_state = 'reconciled'), 0)
+             FROM observation_review_state s
+             JOIN observations o ON o.id = s.observation_id
+             WHERE o.feed_id NOT IN ({marks})"
+        )
+    };
+    let (unreviewed, interpreted, reconciled) = if ids.is_empty() {
+        kernel
+            .connection()
+            .query_row(&sql, [], read_counts)
+            .map_err(read_err)?
+    } else {
+        kernel
+            .connection()
+            .query_row(&sql, params_from_iter(ids), read_counts)
+            .map_err(read_err)?
+    };
+    Ok(WorklistCounts {
+        unreviewed,
+        interpreted,
+        reconciled,
+    })
+}
+
+fn read_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// Register the hint-feed posting backstop when the application has a hint feed id.
+/// An empty list, or ids that are not ULIDs, registers nothing.
+pub fn register_hint_feed_check(kernel: &mut Kernel, hint_feed_ids: &[String]) {
+    let check = HintFeedPostingCheck::new(hint_feed_ids.iter().cloned());
+    if check.feed_ids.is_empty() {
+        return;
+    }
+    kernel.register_doctor_check(Box::new(check));
+}
+
+/// Doctor backstop: no posting may link a hint-feed Observation.
+/// The feed ids come from the application's config. Severity is `import`
+/// (fails doctor, does not freeze) because the role is not a kernel column.
+pub struct HintFeedPostingCheck {
+    feed_ids: Vec<String>,
+}
+
+impl HintFeedPostingCheck {
+    pub fn new(feed_ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            feed_ids: feed_ids
+                .into_iter()
+                .map(Into::into)
+                .filter(|id| is_ulid(id))
+                .collect(),
+        }
+    }
 }
 
 /// Payloads for `append_event_with` / `correct_event_with`.
@@ -1225,6 +1320,56 @@ impl DoctorCheck for OrphanEvidenceCheck {
     }
 }
 
+impl DoctorCheck for HintFeedPostingCheck {
+    fn id(&self) -> &'static str {
+        CHECK_HINT_FEED_POSTED
+    }
+    fn context(&self) -> &'static str {
+        CONTEXT
+    }
+    fn severity(&self) -> Severity {
+        Severity::Import
+    }
+    fn scope(&self) -> Scope {
+        Scope::SingleDb
+    }
+    fn run(&self, db: &Connection) -> Result<Vec<Finding>, Error> {
+        if self.feed_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; self.feed_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT po.posting_id, po.observation_id
+             FROM posting_observations po
+             JOIN observations o ON o.id = po.observation_id
+             WHERE o.feed_id IN ({marks})
+             ORDER BY po.posting_id, po.observation_id"
+        );
+        let mut stmt = db.prepare(&sql).map_err(read_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(self.feed_ids.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(read_err)?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (posting, observation) = row.map_err(read_err)?;
+            push_ulid(&mut ids, posting);
+            push_ulid(&mut ids, observation);
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![finding(
+            CHECK_HINT_FEED_POSTED,
+            Severity::Import,
+            Code::ObservationMismatch,
+            &["hint_feed"],
+            ids,
+        )])
+    }
+}
+
 fn finding(
     check_id: &'static str,
     severity: Severity,
@@ -2111,5 +2256,69 @@ mod tests {
         assert!(report.findings.iter().all(|item| {
             item.check_id != crate::v2::CHECK_UNSEALED || !item.ids.contains(&planted)
         }));
+    }
+
+    #[test]
+    fn hint_feed_rows_are_excluded_from_the_worklist_and_a_link_fails_doctor() {
+        let tmp = Tmp::new("hint-feed");
+        let mut kernel = open_import(tmp.path());
+        let books = chart(&mut kernel);
+        let (_statement_feed, statement) = import_one(&mut kernel, &books, 1);
+        let mut tx = kernel.begin_transaction(Some(2)).expect("begin hint");
+        let hint = tx
+            .ensure_feed(NewFeed {
+                id: Some(uid("FE02")),
+                kind: "monarch_csv".to_string(),
+                name: "Monarch hints".to_string(),
+            })
+            .expect("hint feed");
+        let imported = tx
+            .import_observations(batch(
+                &hint,
+                vec![row(
+                    &books,
+                    "hint-1001",
+                    Some(POSTED),
+                    &hash_of(0x21),
+                    "USD",
+                )],
+            ))
+            .expect("hint row");
+        tx.commit().expect("commit hint");
+        let hint_observation = imported.observation_ids[0].clone();
+
+        let excluded = worklist_counts(&kernel, std::slice::from_ref(&hint)).expect("worklist");
+        assert_eq!(excluded.unreviewed, 1);
+        assert_eq!(excluded.interpreted, 0);
+        assert_eq!(excluded.reconciled, 0);
+        assert_eq!(excluded.total(), 1);
+        let all = worklist_counts(&kernel, &[]).expect("all");
+        assert_eq!(all.unreviewed, 2);
+        assert_eq!(review(&kernel, &statement), "unreviewed");
+
+        register_hint_feed_check(&mut kernel, &[hint]);
+        let mut tx = kernel.begin_transaction(Some(3)).expect("begin link");
+        tx.append_event_with(
+            purchase(&books, "EV02", "PS03", "PS04"),
+            observation_links(vec![ObservationLink {
+                line_index: 1,
+                observation_id: hint_observation.clone(),
+            }]),
+        )
+        .expect("link hint");
+        tx.commit().expect("commit link");
+        let rev = kernel.revision().expect("rev");
+        let report = kernel.doctor(Some(rev)).expect("doctor");
+        assert_eq!(report.exit_status, 1);
+        assert!(report.freeze.is_none());
+        let finding = report
+            .findings
+            .iter()
+            .find(|item| item.check_id == CHECK_HINT_FEED_POSTED)
+            .expect("hint finding");
+        assert_eq!(finding.severity, Severity::Import);
+        assert_eq!(finding.code, Code::ObservationMismatch);
+        assert_eq!(finding.refs, ["hint_feed"]);
+        assert!(finding.ids.contains(&hint_observation));
     }
 }

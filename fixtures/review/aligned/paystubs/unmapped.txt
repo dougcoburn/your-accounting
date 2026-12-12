@@ -1,0 +1,44 @@
+# synthetic
+Earnings Statement                                                                      EMPLOYEE, EXAMPLE
+Pay Date:          10/31/2025          Company: Z9Y88 - ACME CORP                                           Emp #: E100
+Period Start:      10/16/2025          100 MAIN STREET                                        Dept: ENG - Engineering
+Period End:        10/31/2025          EXAMPLESVILLE XX 0000
+Pay Basis: Salary
+
+Rate Hours/Units Current Period Year To Date
+Earnings
+Regular                                                                 8000.00     8000.00
+Bonus                                                                      0.00        0.00
+On Call Weekend Pay                                                      400.00      400.00
+
+Gross Pay                                       8400.00     8400.00
+W/H Taxes
+Federal W/H(M)                                                           1200.00     1200.00
+Medicare                                                                  120.00      120.00
+Social Security                                                             0.00        0.00
+Example State W/H(S/0)                                                    400.00      400.00
+
+Deductions
+401k %                                                                   800.00      800.00
+Roth 401k %                                                              200.00      200.00
+HSA Family                                                               100.00      100.00
+Accident High EE                                                           0.00        0.00
+Vision                                                                    10.00       10.00
+Voluntary Life                                                            15.00       15.00
+  Widget Plan                                                               10.00       10.00
+Net Pay                                    5545.00     5545.00 Voucher No. 1003DD
+Net Pay Distribution
+Direct Deposit Net Check                                                1345.00     1345.00 A/C:1111
+Direct Dep. Distribution 1                                              2400.00     2400.00 A/C:2222
+Direct Dep. Distribution 2                                              1800.00     1800.00 A/C:3333
+
+Employee Benefits, Allowances, and Other                          Current Period Year To Date YTD Taken Available
+ER AD&D Life Memo *                                                        1.00        13.00 *Memo Only
+ER Dental Memo *                                                          50.00      550.00 *Memo Only
+ER HSA Family *                                                          350.00     3500.00 *Memo Only
+ER Long Term Disability *                                                  8.00        88.00 *Memo Only
+ER Medical Memo *                                                        600.00     6600.00 *Memo Only
+ER Short Term Disability *                                                10.00      110.00 *Memo Only
+Flex PTO ** (Hours)                                                                   -40.00        0.00  -40.00
+
+**Accruals balances are accurate as of processing 10/30/2025 08:00 am

@@ -6,7 +6,10 @@
 //! their ids for every seed; the seed only changes filler merchants, amounts,
 //! and days.
 
+mod aligned;
 mod cli;
+
+pub use aligned::{aligned_files, default_aligned_dir, row_ref};
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

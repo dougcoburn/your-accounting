@@ -1,0 +1,106 @@
+{
+  "_synthetic": true,
+  "accounts": [
+    {
+      "account": {
+        "account_key": "2210",
+        "kind": "deposit",
+        "number_last4": "2210",
+        "product": "Pebble Checking"
+      },
+      "period": {
+        "end": "2025-09-30",
+        "start": "2025-09-01"
+      },
+      "summary": {
+        "beginning_balance": "1000.00",
+        "ending_balance": "530.00"
+      },
+      "transactions": [
+        {
+          "amount": "20.00",
+          "date": "2025-09-15",
+          "description": "Fern Market (fictional)",
+          "description_lines": [
+            "Fern Market (fictional)"
+          ],
+          "direction": "debit",
+          "index": 0,
+          "section": "purchases",
+          "transaction_date": "2025-09-15",
+          "transaction_id": "0a0b0c0d0e0f0g1he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "450.00",
+          "date": "2025-09-30",
+          "description": "Card Payoff (fictional)",
+          "description_lines": [
+            "Card Payoff (fictional)"
+          ],
+          "direction": "debit",
+          "index": 1,
+          "section": "purchases",
+          "transaction_date": "2025-09-30",
+          "transaction_id": "0a0b0c0d0e0f0g2he1f2a3b4c5d6e7f8"
+        }
+      ]
+    },
+    {
+      "account": {
+        "account_key": "5582",
+        "kind": "card",
+        "number_last4": "5582",
+        "product": "Cinder Visa"
+      },
+      "period": {
+        "end": "2025-09-30",
+        "start": "2025-09-01"
+      },
+      "summary": {
+        "beginning_balance": "500.00",
+        "ending_balance": "518.50"
+      },
+      "transactions": [
+        {
+          "amount": "18.50",
+          "date": "2025-09-20",
+          "description": "Quill Books (fictional)",
+          "description_lines": [
+            "Quill Books (fictional)"
+          ],
+          "direction": "debit",
+          "index": 0,
+          "section": "purchases",
+          "transaction_date": "2025-09-20",
+          "transaction_id": "0a0b0c0d0e0f0g3he1f2a3b4c5d6e7f8"
+        }
+      ]
+    },
+    {
+      "account": {
+        "account_key": "3340",
+        "kind": "deposit",
+        "number_last4": "3340",
+        "product": "Harbor Savings"
+      },
+      "period": {
+        "end": "2025-09-30",
+        "start": "2025-09-01"
+      },
+      "summary": {
+        "beginning_balance": "200.00",
+        "ending_balance": "200.00"
+      },
+      "transactions": []
+    }
+  ],
+  "bank": "example",
+  "ignored_sections": [],
+  "layout": "example.combined",
+  "parser_version": "0.2.0",
+  "schema_version": "1.1.0",
+  "statement_period": {
+    "end": "2025-09-30",
+    "start": "2025-09-01"
+  }
+}

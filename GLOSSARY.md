@@ -9,6 +9,9 @@ _Avoid_: transaction (ambiguous with journal entry)
 **Feed**:
 A source of Observations (month 1: Monarch CSV export; manual offline extraction for accounts Monarch lacks; November, 2026-11-28: the statement extractor, for all accounts).
 
+**Hint feed**:
+A feed whose Observations are suggestions only. They are stored, revised and voided like any other Observation, and they never post. They are not Worklist rows: the worklist count skips every Observation whose feed is a hint feed. A Monarch CSV import is a hint feed when `accounts.toml` names its id as `hint_feed_id`. Category, e-* tags, Reviewed and Pending stay in the observation payload; Reviewed does not reconcile anything, and e-* tags are mapped to Divisions only as hints at import. The hint role is that feed's id in the data directory's `accounts.toml`, beside the statement `feed_id`. No kernel column records it. A posting that links a hint-feed Observation is an import finding (`import.hint_feed_posted`) and does not freeze the database. _Avoid_: treating a Monarch row as the books. Statements are the source of the October books. _Synthetic_: a Monarch row for Pebble Checking (...2210) is a hint; the statement line for the same account is the Observation on the worklist.
+
 **Evidence**:
 A document supporting an Observation or interpretation (later: saved bank statements). Not a feed in month 1. The stored bytes and links belong to observation import; the document before handoff is **Source evidence**.
 
@@ -236,7 +239,7 @@ Both run at least on open. Neither repairs anything; findings surface as flagged
 Removing an erroneous or duplicate observation from the import context. Appears as a delete to the user; recorded as an append-only tombstone. Ends that observation's live links and does not reverse or correct the kernel event or its lines. The line becomes Expected unless another live observation still links to it.
 
 **Worklist**:
-All observations not yet reconciled or voided. Open is a to-do state, not an end state.
+All observations not yet reconciled or voided, except observations from a Hint feed. Open is a to-do state, not an end state. Hint-feed rows stay on the imported-transaction list so an import can be checked; they are not a to-do.
 
 **In-flight item**:
 A line whose occurred and posted dates fall on opposite sides of a statement cutoff. In-flight items and Date offsets across the cutoff (effective date and occurred date on opposite sides) are the only allowed differences between the effective-dated balance and the statement's ending balance.
@@ -282,7 +285,7 @@ Paystub checks use the Current Period column only: earnings add up to gross, gro
 This is where terms belong. The definitions stay above until the move after U22 (ADR 0010, decided item 3).
 
 - **Line**: the same thing as **Posting** (a `journal_postings` row). The kernel stages an event and its lines only (ADR 0011).
-- **Observation link** (`posting_observations`), **Observation**, **Feed**, **Void**, **Origin**, **Evidence** and **evidence (file) link** (`evidence_links`): observation import context. These are not kernel concepts. **Occurred date** and **Posted date** are parts of the shared **Dates** entry (#88). Observation import stores them as columns and does not own them.
+- **Observation link** (`posting_observations`), **Observation**, **Feed**, **Hint feed**, **Void**, **Origin**, **Evidence** and **evidence (file) link** (`evidence_links`): observation import context. These are not kernel concepts. The hint role is the feed id in `accounts.toml`, not a kernel column. **Occurred date** and **Posted date** are parts of the shared **Dates** entry (#88). Observation import stores them as columns and does not own them.
 - **Source evidence**, **Extracted statement**, **Heading map**, **Unmapped heading**, **Pass-through service**, **Paystub evidence**, **Label map**, **Current Period vs. YTD**: source-evidence context (ADR 0016; docs/contexts/source-evidence/INTERFACE.md). Pass-through service moved here from observation import because the statement reader is what detects it.
 - **Derived opening**, **Statement chain**, **Balance mismatch**, **Coverage gap**: ledger core. The code is `accounting-kernel` `v2/chain.rs` (ADR 0014); source evidence only supplies the closing and the file's net movement.
 - Every term's context is listed in docs/contexts/TERM-INDEX.md.

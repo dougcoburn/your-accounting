@@ -1,0 +1,197 @@
+{
+  "_synthetic": true,
+  "accounts": [
+    {
+      "account": {
+        "account_key": "2210",
+        "kind": "deposit",
+        "number_last4": "2210",
+        "product": "Pebble Checking"
+      },
+      "period": {
+        "end": "2025-10-31",
+        "start": "2025-10-01"
+      },
+      "summary": {
+        "beginning_balance": "530.00",
+        "ending_balance": "424.00"
+      },
+      "transactions": [
+        {
+          "amount": "6.00",
+          "date": "2025-10-21",
+          "description": "Aster Press (fictional)",
+          "description_lines": [
+            "Aster Press (fictional)"
+          ],
+          "direction": "debit",
+          "index": 0,
+          "section": "purchases",
+          "transaction_date": "2025-10-21",
+          "transaction_id": "0a0b0c0d0e0f2g0he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "100.00",
+          "date": "2025-10-28",
+          "description": "Savings Transfer (fictional)",
+          "description_lines": [
+            "Savings Transfer (fictional)"
+          ],
+          "direction": "debit",
+          "index": 1,
+          "section": "purchases",
+          "transaction_date": "2025-10-28",
+          "transaction_id": "0a0b0c0d0e0f2g1he1f2a3b4c5d6e7f8"
+        }
+      ]
+    },
+    {
+      "account": {
+        "account_key": "5582",
+        "kind": "card",
+        "number_last4": "5582",
+        "product": "Cinder Visa"
+      },
+      "period": {
+        "end": "2025-10-31",
+        "start": "2025-10-01"
+      },
+      "summary": {
+        "beginning_balance": "518.50",
+        "ending_balance": "169.68"
+      },
+      "transactions": [
+        {
+          "amount": "450.00",
+          "date": "2025-10-02",
+          "description": "Card Payoff (fictional)",
+          "description_lines": [
+            "Card Payoff (fictional)"
+          ],
+          "direction": "credit",
+          "index": 0,
+          "section": "deposits",
+          "transaction_date": "2025-10-02",
+          "transaction_id": "0a0b0c0d0e0f2g2he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "64.18",
+          "date": "2025-10-04",
+          "description": "Moth Market (fictional)",
+          "description_lines": [
+            "Moth Market (fictional)"
+          ],
+          "direction": "debit",
+          "index": 1,
+          "section": "purchases",
+          "transaction_date": "2025-10-04",
+          "transaction_id": "0a0b0c0d0e0f2g3he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "4.75",
+          "date": "2025-10-06",
+          "description": "Fern Cafe (fictional)",
+          "description_lines": [
+            "Fern Cafe (fictional)"
+          ],
+          "direction": "debit",
+          "index": 2,
+          "section": "purchases",
+          "transaction_date": "2025-10-06",
+          "transaction_id": "0a0b0c0d0e0f2g4he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "4.75",
+          "date": "2025-10-06",
+          "description": "Fern Cafe (fictional)",
+          "description_lines": [
+            "Fern Cafe (fictional)"
+          ],
+          "direction": "debit",
+          "index": 3,
+          "section": "purchases",
+          "transaction_date": "2025-10-06",
+          "transaction_id": "0a0b0c0d0e0f2g5he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "12.00",
+          "date": "2025-10-08",
+          "description": "Copper Supply (fictional)",
+          "description_lines": [
+            "Copper Supply (fictional)"
+          ],
+          "direction": "debit",
+          "index": 4,
+          "section": "purchases",
+          "transaction_date": "2025-10-08",
+          "transaction_id": "0a0b0c0d0e0f2g6he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "12.00",
+          "date": "2025-10-08",
+          "description": "Pewter Electronics (fictional)",
+          "description_lines": [
+            "Pewter Electronics (fictional)"
+          ],
+          "direction": "debit",
+          "index": 5,
+          "section": "purchases",
+          "transaction_date": "2025-10-08",
+          "transaction_id": "0a0b0c0d0e0f2g7he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "18.50",
+          "date": "2025-10-12",
+          "description": "Quill Books (fictional)",
+          "description_lines": [
+            "Quill Books (fictional)"
+          ],
+          "direction": "credit",
+          "index": 6,
+          "section": "deposits",
+          "transaction_date": "2025-10-12",
+          "transaction_id": "0a0b0c0d0e0f2g8he1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "22.00",
+          "date": "2025-10-18",
+          "description": "Nettle Workshop (fictional)",
+          "description_lines": [
+            "Nettle Workshop (fictional)"
+          ],
+          "direction": "debit",
+          "index": 7,
+          "section": "purchases",
+          "transaction_date": "2025-10-18",
+          "transaction_id": "0a0b0c0d0e0f2g9he1f2a3b4c5d6e7f8"
+        }
+      ]
+    },
+    {
+      "account": {
+        "account_key": "3340",
+        "kind": "deposit",
+        "number_last4": "3340",
+        "product": "Harbor Savings"
+      },
+      "period": {
+        "end": "2025-10-31",
+        "start": "2025-10-01"
+      },
+      "summary": {
+        "beginning_balance": "200.00",
+        "ending_balance": "200.00"
+      },
+      "transactions": []
+    }
+  ],
+  "bank": "example",
+  "ignored_sections": [],
+  "layout": "example.combined",
+  "parser_version": "0.2.0",
+  "schema_version": "1.1.0",
+  "statement_period": {
+    "end": "2025-10-31",
+    "start": "2025-10-01"
+  }
+}

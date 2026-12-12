@@ -1524,7 +1524,8 @@ impl Kernel {
             .map_err(|e| map_sql(e, SqlSite::Read))
     }
 
-    #[cfg(test)]
+    /// The open database. Context reads in this crate (worklist counts, doctor
+    /// inputs that are not a registered check) use it. It is not a public API.
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
     }

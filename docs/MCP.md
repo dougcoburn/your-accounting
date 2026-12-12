@@ -127,6 +127,7 @@ To add a second root, repeat `--root <dir>` in the args, or set
 | `ignore_heading(heading_ref, ignore?)` | Stop flagging a heading you don't use, for this data directory (`registry.sqlite`). `ignore: false` un-ignores it. |
 | `list_paystubs(limit?)` | Stored paystubs, newest pay date first, re-checked against the current label map, with `recipe_input` when ready. Read-only. |
 | `map_paystub_label(section, label, role)` | Give a paystub line label its `paycheck_gross_to_net` role in the owner's local label map (`<data>/local/paystub-labels.toml`). Stored stubs pick it up at once. |
+| `import_monarch_hints(path, dry_run?)` | Import a Monarch CSV as a hint feed. Map each account on the Accounts page first (a last 4, or a payroll name with no last 4). Rows are stored and are not posted, and they are not worklist rows. Re-importing the same file adds 0. `dry_run` reports mapped last 4, entity and row counts and writes nothing. The result is counts only. |
 
 A `section` is `{"file": "<path>", "index": n}` exactly as the scan returned
 it. The server re-reads the section from the file, so statement keys never

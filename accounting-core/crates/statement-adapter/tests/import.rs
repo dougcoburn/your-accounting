@@ -942,6 +942,9 @@ fn extractor_failures_are_per_file_and_a_missing_tool_names_the_setup() {
         feed_name: "Synthetic statements".to_string(),
         bankstmt_cmd: None,
         bankstmt_debug: false,
+        hint_feed_id: None,
+        hint_feed_name: None,
+        hint_account: Vec::new(),
         account: vec![statement_adapter::ConfigAccount {
             bank: "example".to_string(),
             kind: "deposit".to_string(),
@@ -1017,6 +1020,83 @@ fn example_config_parses() {
     assert_eq!(config.account.len(), 1);
     assert_eq!(config.account[0].key, "1234");
     assert!(!config.bankstmt_debug);
+    assert!(config.hint_feed_id.is_none());
+    assert!(config.hint_account.is_empty());
+}
+
+#[test]
+fn hint_feed_config_round_trips_and_repoint_keeps_it() {
+    let tmp = Tmp::new("hint-config");
+    let path = tmp.path().join("accounts.toml");
+    let row = statement_adapter::ConfigAccount {
+        bank: "example".to_string(),
+        kind: "deposit".to_string(),
+        key: "2210".to_string(),
+        financial_account_id: "01ARZ3NDEKTSV4RRFFQ69GACCT".to_string(),
+        entity: Some("example-household".to_string()),
+    };
+    statement_adapter::append_config_account(&path, &row, FEED).expect("create");
+    let hint = statement_adapter::ensure_hint_feed(&path, "01ARZ3NDEKTSV4RRFFQ69GFE02")
+        .expect("hint feed");
+    assert_eq!(hint, "01ARZ3NDEKTSV4RRFFQ69GFE02");
+    let again = statement_adapter::ensure_hint_feed(&path, FEED).expect("same");
+    assert_eq!(again, hint);
+    statement_adapter::append_hint_account(
+        &path,
+        &statement_adapter::HintAccount {
+            last4: Some("2210".to_string()),
+            name: None,
+            financial_account_id: Some("01ARZ3NDEKTSV4RRFFQ69GACCT".to_string()),
+            entity: Some("example-household".to_string()),
+            payroll: false,
+        },
+    )
+    .expect("last4");
+    statement_adapter::append_hint_account(
+        &path,
+        &statement_adapter::HintAccount {
+            last4: None,
+            name: Some("Payroll Tracking".to_string()),
+            financial_account_id: None,
+            entity: Some("example-household".to_string()),
+            payroll: true,
+        },
+    )
+    .expect("payroll");
+    let duplicate = statement_adapter::append_hint_account(
+        &path,
+        &statement_adapter::HintAccount {
+            last4: Some("2210".to_string()),
+            name: None,
+            financial_account_id: Some("01ARZ3NDEKTSV4RRFFQ69GACCT".to_string()),
+            entity: Some("other".to_string()),
+            payroll: false,
+        },
+    );
+    assert!(duplicate.is_err());
+    let config = statement_adapter::load_config(&path).expect("load");
+    assert_eq!(config.hint_feed_name.as_deref(), Some("Monarch hints"));
+    assert_eq!(config.hint_account.len(), 2);
+    assert_eq!(config.account.len(), 1);
+    let text = fs::read_to_string(&path).expect("text");
+    let (repointed, changed) =
+        statement_adapter::repoint_config_text(&text, "01ARZ3NDEKTSV4RRFFQ69GACCT", "moved")
+            .expect("repoint");
+    assert_eq!(changed, 1);
+    assert!(repointed.contains("hint_feed_id"));
+    assert!(repointed.contains("payroll = true"));
+    fs::write(&path, &repointed).expect("write");
+    let parsed = statement_adapter::load_config(&path).expect("repoint parses");
+    assert_eq!(parsed.hint_account.len(), 2);
+    assert_eq!(parsed.account[0].entity.as_deref(), Some("moved"));
+    assert_eq!(
+        parsed.hint_account[0].entity.as_deref(),
+        Some("example-household")
+    );
+    assert_eq!(
+        parsed.hint_account[1].entity.as_deref(),
+        Some("example-household")
+    );
 }
 
 #[test]

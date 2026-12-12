@@ -1,0 +1,18 @@
+# synthetic
+Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
+2025-09-02,Moss Depot (fictional),Shopping,Pebble Checking (...2210),ACH MEMO,,-8.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-sep-outsidea
+2025-09-20,Quill Books (fictional),Shopping,Cinder Visa (...5582),ACH MEMO,,-18.50,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-sep-books
+2025-09-30,Card Payoff (fictional),Credit Card Payment,Pebble Checking (...2210),ACH MEMO,,-450.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-sep-payoff
+2025-10-02,Card Payoff (fictional),Credit Card Payment,Cinder Visa (...5582),ACH MEMO,,450.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-payoffa
+2025-10-04,Moth Market (fictional),Groceries,Cinder Visa (...5582),ACH MEMO,,-64.18,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-grocer
+2025-10-06,Fern Cafe (fictional),Coffee Shops,Cinder Visa (...5582),ACH MEMO,,-4.75,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-cafe-a
+2025-10-06,Fern Cafe (fictional),Coffee Shops,Cinder Visa (...5582),ACH MEMO,,-4.75,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-cafe-ba
+2025-10-08,Copper Supply (fictional),Shopping,Cinder Visa (...5582),ACH MEMO,,-12.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-shop-ab
+2025-10-08,Pewter Electronics (fictional),Electronics,Cinder Visa (...5582),ACH MEMO,,-12.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-shop-b
+2025-10-12,Quill Books (fictional),Shopping,Cinder Visa (...5582),ACH MEMO,,18.50,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-refund
+2025-10-15,Acme Corp Payroll,Paychecks,Payroll Tracking,ACH MEMO,,1000.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-payrolla
+2025-10-15,Lantern Diner (fictional),Restaurants,Cinder Visa (...5582),ACH MEMO,,-9.40,e-household,Casey Sample,,,,true,m-oct-pendinga
+2025-10-18,Nettle Workshop (fictional),Shopping,Cinder Visa (...5582),ACH MEMO,,-22.00,e-acme,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-reimbursea
+2025-10-21,Aster Press (fictional),Charity,Pebble Checking (...2210),ACH MEMO,,-6.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-ungroupeda
+2025-10-28,Savings Transfer (fictional),Transfer,Pebble Checking (...2210),ACH MEMO,,-100.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-transfer
+2025-11-02,Savings Transfer (fictional),Transfer,Harbor Savings (...3340),ACH MEMO,,100.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-nov-transfera

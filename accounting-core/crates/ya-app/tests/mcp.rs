@@ -259,6 +259,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "ignore_heading",
             "list_paystubs",
             "map_paystub_label",
+            "import_monarch_hints",
         ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
@@ -1628,4 +1629,98 @@ fn membership_keyed_heading_ref_is_written_as_given() {
         map.contains("[accounts.\"afcu:1111:share savings\"]"),
         "{map}"
     );
+}
+
+#[test]
+fn import_monarch_hints_is_idempotent_and_names_no_merchant() {
+    let tmp = Tmp::new("hints");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("import");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    mcp.call("create_entity", json!({ "name": "Example Household" }));
+    let created = mcp.call(
+        "create_account",
+        json!({
+            "entity": "example-household",
+            "name": "Pebble Checking",
+            "kind": "checking",
+            "last4": "2210",
+        }),
+    );
+    let account = created["account"]["financial_account_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        data.join("accounts.toml"),
+        format!(
+            "feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFEED\"\n\
+             feed_name = \"Bank statements\"\n\
+             hint_feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFE02\"\n\
+             hint_feed_name = \"Monarch hints\"\n\
+             \n[[hint_account]]\n\
+             last4 = \"2210\"\n\
+             financial_account_id = \"{account}\"\n\
+             entity = \"example-household\"\n"
+        ),
+    )
+    .unwrap();
+    let csv = "\
+# synthetic
+Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
+2025-10-04,Moth Market (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-64.18,e-household,Casey Sample,Reviewed,2025-10-04 09:00:00,Rowan Checker,false,hintgrocer
+";
+    let path = root.join("hints.csv");
+    fs::write(&path, csv).unwrap();
+    let dry = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": path.to_str().unwrap(), "dry_run": true }),
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["data_rows"], 1);
+    assert_eq!(dry["accounts"][0]["last4"], "2210");
+    assert_eq!(dry["accounts"][0]["entity"], "example-household");
+    assert_eq!(dry["accounts"][0]["payroll"], false);
+    let imported = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": path.to_str().unwrap() }),
+    );
+    assert_eq!(imported["inserted"], 1);
+    assert_eq!(imported["voided"], 0);
+    assert_eq!(imported["worklist"]["unreviewed"], 0);
+    let again = mcp.call(
+        "import_monarch_hints",
+        json!({ "path": path.to_str().unwrap() }),
+    );
+    assert_eq!(again["inserted"], 0);
+    assert_eq!(again["revised"], 0);
+    assert_eq!(again["unchanged"], 1);
+    assert_eq!(again["voided"], 0);
+
+    let bad = root.join("bad.csv");
+    fs::write(
+        &bad,
+        "\
+# synthetic
+Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
+2025-10-04,Secret Merchant,Groceries,Other Checking (...9999),ACH MEMO,,-1.11,e-household,Casey Sample,Reviewed,2025-10-04 09:00:00,Rowan Checker,false,hintmiss
+",
+    )
+    .unwrap();
+    let reply = mcp.request(
+        "tools/call",
+        json!({
+            "name": "import_monarch_hints",
+            "arguments": { "path": bad.to_str().unwrap() }
+        }),
+    );
+    let blob = reply.to_string();
+    assert!(blob.contains("column=Account"), "{blob}");
+    assert!(!blob.contains("Secret Merchant"), "{blob}");
+    assert!(!blob.contains("1.11"), "{blob}");
+    assert!(!blob.contains("9999"), "{blob}");
 }

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use accounting_kernel::v2::Kernel;
-use statement_adapter::{statement_accounts, ConfigAccount, ImportConfig};
+use statement_adapter::{statement_accounts, ConfigAccount, HintAccount, ImportConfig};
 
 use crate::accounts::{
     create_account, display_key, legacy_note, list_accounts, suggested_kind, AccountForm,
@@ -17,6 +17,7 @@ use crate::accounts::{
 };
 use crate::error::AppError;
 use crate::extractor_map::{map_path, ExtractorMap};
+use crate::hints::{self, HintImport};
 use crate::html::{esc, hidden, option, page, STYLE};
 use crate::http::{Request, Response};
 use crate::intake::{Candidate, Format};
@@ -149,6 +150,7 @@ impl App {
             (false, ["e", slug, "transactions"]) => self.transactions_page(slug, &request.query),
             (true, ["e", slug, "accounts"]) => self.create_account(slug, request),
             (true, ["e", slug, "mappings"]) => self.map_existing(slug, request),
+            (true, ["e", slug, "hint-mappings"]) => self.map_hint(slug, request),
             (true, ["e", slug, "accounts", id, "move"]) => self.move_account(slug, id, request),
             (true, ["e", slug, "issues", id, "resolve"]) => self.resolve_issue(slug, id, request),
             (false, ["e", slug, "upload"]) => {
@@ -156,6 +158,8 @@ impl App {
             }
             (false, ["upload"]) => self.upload_page(&request.query),
             (true, ["upload"]) => self.upload(request),
+            (false, ["hints"]) => self.hints_page(None),
+            (true, ["hints"]) => self.import_hints(request),
             (true, ["fix"]) => self.fix(request),
             (true, ["retry"]) => self.retry(request),
             _ => Ok(Response::html(
@@ -227,6 +231,10 @@ impl App {
                     .map(|slug| format!("?entity={}", esc(slug)))
                     .unwrap_or_default(),
                 if tab == "upload" { " class=\"on\"" } else { "" }
+            ));
+            out.push_str(&format!(
+                "<a href=\"/hints\"{}>Monarch hints</a>",
+                if tab == "hints" { " class=\"on\"" } else { "" }
             ));
         }
         out.push_str(&format!(
@@ -371,6 +379,7 @@ business. Each entity gets its own database. You can add more entities later.</p
             )),
             (None, "account") => body.push_str(&notice("Account created.", false)),
             (None, "mapping") => body.push_str(&notice("Mapping saved.", false)),
+            (None, "hint") => body.push_str(&notice("Monarch hint mapping saved.", false)),
             _ => {}
         }
         let targets: Vec<RegisteredEntity> = self
@@ -385,6 +394,11 @@ business. Each entity gets its own database. You can add more entities later.</p
         body.push_str("<div class=\"row\">");
         body.push_str(&create_account_form(slug, &AccountDefaults::default()));
         body.push_str(&map_existing_form(slug, &accounts));
+        body.push_str(&hint_mapping_form(
+            slug,
+            &accounts,
+            &hints::mappings_for(self.books().config()?.as_ref(), slug),
+        ));
         body.push_str("</div>");
         let status = if message.is_some_and(|(_, error)| error) {
             400
@@ -401,13 +415,30 @@ business. Each entity gets its own database. You can add more entities later.</p
         let (entity, kernel) = self.entity_kernel(slug)?;
         let filter = TransactionFilter::from_query(&parse_urlencoded(query));
         let (listed, accounts) = transactions::load(&kernel, &filter)?;
+        let hint_feed = self
+            .books()
+            .config()
+            .ok()
+            .flatten()
+            .and_then(|config| config.hint_feed_id);
+        let counts = accounting_kernel::v2::worklist_counts(
+            &kernel,
+            &hint_feed.into_iter().collect::<Vec<_>>(),
+        )?;
         drop(kernel);
         Ok(Response::html(
             200,
             page(
                 "Transactions",
                 &self.nav(Some(slug), "transactions"),
-                &transactions::render(&entity.slug, &entity.name, &filter, &listed, &accounts),
+                &transactions::render(
+                    &entity.slug,
+                    &entity.name,
+                    &filter,
+                    &listed,
+                    &accounts,
+                    counts,
+                ),
             ),
         ))
     }
@@ -530,6 +561,79 @@ business. Each entity gets its own database. You can add more entities later.</p
                 "/e/{slug}/accounts?created=mapping"
             ))),
             Err(err) => self.accounts_page(slug, Some((&err.message, true)), ""),
+        }
+    }
+
+    fn map_hint(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        drop(self.entity_kernel(slug)?);
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        match hints::save_mapping(
+            &self.books(),
+            slug,
+            field(&form, "role"),
+            field(&form, "financial_account_id"),
+            field(&form, "name"),
+        ) {
+            Ok(()) => Ok(Response::redirect(&format!(
+                "/e/{slug}/accounts?created=hint"
+            ))),
+            Err(err) => self.accounts_page(slug, Some((&err.message, true)), ""),
+        }
+    }
+
+    // ----- monarch hints ------------------------------------------------
+
+    fn hints_page(&self, message: Option<(&str, bool)>) -> Result<Response, AppError> {
+        if self.registry()?.list()?.is_empty() {
+            return Ok(Response::redirect("/entities/new"));
+        }
+        let mut body = String::from(
+            "<h1>Monarch hints</h1>\
+<p class=\"muted\">A Monarch CSV is a hint feed. Its rows are stored and can be imported again, \
+and they are not posted. They are not worklist rows. Map each Monarch account on the Accounts page first: \
+a last 4, or a payroll name with no last 4.</p>",
+        );
+        if let Some((text, error)) = message {
+            body.push_str(&notice(text, error));
+        }
+        if let Some(config) = self.books().config()? {
+            body.push_str(&hint_mapping_list(&config.hint_account));
+        }
+        body.push_str(
+            "<section><form method=\"post\" action=\"/hints\" enctype=\"multipart/form-data\">\
+<label><span>Monarch CSV</span><input type=\"file\" name=\"file\" accept=\".csv,text/csv\" required></label>\
+<button>Import hints</button></form></section>",
+        );
+        let status = if message.is_some_and(|(_, error)| error) {
+            400
+        } else {
+            200
+        };
+        Ok(Response::html(
+            status,
+            page("Monarch hints", &self.nav(None, "hints"), &body),
+        ))
+    }
+
+    fn import_hints(&self, request: &Request) -> Result<Response, AppError> {
+        let parts = request
+            .header("content-type")
+            .and_then(boundary)
+            .and_then(|boundary| parse_multipart(&request.body, &boundary))
+            .ok_or_else(|| AppError::new("upload", "send the file as multipart/form-data"))?;
+        let file = parts
+            .iter()
+            .find(|part| part.name == "file" && part.filename.is_some())
+            .ok_or_else(|| AppError::new("upload", "choose a .csv file"))?;
+        let name = file.filename.as_deref().unwrap_or("");
+        if !name.to_ascii_lowercase().ends_with(".csv") || name.contains(['/', '\\']) {
+            return self.hints_page(Some(("choose a .csv file", true)));
+        }
+        let csv = String::from_utf8(file.data.clone())
+            .map_err(|_| AppError::new("file", "the file is not text"))?;
+        match hints::import_csv(&self.books(), &csv) {
+            Ok(report) => self.hints_page(Some((&hint_result(&report), false))),
+            Err(err) => self.hints_page(Some((&err.message, true))),
         }
     }
 
@@ -976,6 +1080,76 @@ fn account_select(accounts: &[AccountListing]) -> String {
             option(&listing.account.id, &label, false)
         })
         .collect()
+}
+
+fn hint_mapping_form(slug: &str, accounts: &[AccountListing], mapped: &[HintAccount]) -> String {
+    let options = account_select(accounts);
+    if options.is_empty() && mapped.is_empty() {
+        return String::new();
+    }
+    let mut listed = String::new();
+    if !mapped.is_empty() {
+        listed.push_str("<ul>");
+        for row in mapped {
+            if row.payroll {
+                listed.push_str(&format!(
+                    "<li>Payroll name {}</li>",
+                    esc(row.name.as_deref().unwrap_or(""))
+                ));
+            } else {
+                listed.push_str(&format!(
+                    "<li>Last 4 {}</li>",
+                    esc(row.last4.as_deref().unwrap_or(""))
+                ));
+            }
+        }
+        listed.push_str("</ul>");
+    }
+    format!(
+        "<form method=\"post\" action=\"/e/{}/hint-mappings\"><section><h2>Map a Monarch hint account</h2>\
+<p class=\"muted\">A last 4 matches a Monarch account such as Name (...2210). A payroll name has no last 4 \
+and is stored as a cross-check, not posted.</p>{listed}\
+<label><span>Role</span><select name=\"role\">\
+<option value=\"last4\">Last 4 of an account</option>\
+<option value=\"payroll\">Payroll name</option></select></label>\
+<label><span>Account</span><select name=\"financial_account_id\">{options}</select></label>\
+<label><span>Payroll account name</span><input name=\"name\" placeholder=\"Payroll Tracking\"></label>\
+<button>Save hint mapping</button></section></form>",
+        esc(slug)
+    )
+}
+
+fn hint_mapping_list(rows: &[HintAccount]) -> String {
+    if rows.is_empty() {
+        return "<p class=\"muted\">No Monarch accounts are mapped yet.</p>".to_string();
+    }
+    let mut out = String::from("<ul>");
+    for row in rows {
+        let entity = esc(row.entity.as_deref().unwrap_or(""));
+        if row.payroll {
+            out.push_str(&format!("<li>Payroll name → {entity}</li>"));
+        } else {
+            out.push_str(&format!(
+                "<li>Last 4 {} → {entity}</li>",
+                esc(row.last4.as_deref().unwrap_or(""))
+            ));
+        }
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn hint_result(report: &HintImport) -> String {
+    format!(
+        "Imported {} new, {} revised, {} unchanged, {} voided. Worklist: {} unreviewed, {} interpreted, {} reconciled.",
+        report.inserted,
+        report.revised,
+        report.unchanged,
+        report.voided,
+        report.worklist.unreviewed,
+        report.worklist.interpreted,
+        report.worklist.reconciled
+    )
 }
 
 fn map_existing_form(slug: &str, accounts: &[AccountListing]) -> String {

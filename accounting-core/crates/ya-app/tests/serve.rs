@@ -2296,6 +2296,10 @@ fn the_transactions_page_filters_by_account_and_month_and_shows_sources_and_stat
     }
     assert!(html.contains("Showing 1–5 of 5."), "{html}");
     assert!(
+        html.contains("Worklist: 4 unreviewed, 0 interpreted, 0 reconciled."),
+        "{html}"
+    );
+    assert!(
         html.contains("&lt;script&gt;alert(1)&lt;/script&gt;Acme &amp; Co"),
         "{html}"
     );
@@ -2424,4 +2428,159 @@ fn the_transactions_page_does_not_log_descriptions_or_amounts() {
             );
         }
     }
+}
+
+fn upload_csv(app: &App, name: &str, csv: &str) -> Response {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/csv\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(csv.as_bytes());
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    app.handle(&request(
+        "POST",
+        "/hints",
+        Some(&format!("multipart/form-data; boundary={BOUNDARY}")),
+        body,
+    ))
+}
+
+#[test]
+fn monarch_hint_csv_imports_adds_nothing_on_reimport_and_stays_off_the_worklist() {
+    let tmp = Tmp::new("hints");
+    let app = app(tmp.path());
+    let slug = create_entity(&app, "Example Household");
+    let created = post_form(
+        &app,
+        &format!("/e/{slug}/accounts"),
+        &[
+            ("name", "Pebble Checking"),
+            ("kind", "checking"),
+            ("last4", "2210"),
+        ],
+    );
+    assert_eq!(created.status, 303, "{}", created.body_text());
+    let (_, kernel) = Registry::open(tmp.path())
+        .expect("registry")
+        .open_checked(&slug)
+        .expect("open");
+    let account = kernel.list_financial_accounts().expect("accounts")[0]
+        .id
+        .clone();
+    drop(kernel);
+
+    let unmapped = "\
+# synthetic
+Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
+2025-10-04,Secret Merchant,Groceries,Other Checking (...9999),ACH MEMO,,-1.11,e-household,Casey Sample,Reviewed,2025-10-04 09:00:00,Rowan Checker,false,hintmiss
+";
+    let refused = upload_csv(&app, "miss.csv", unmapped);
+    assert_eq!(refused.status, 400, "{}", refused.body_text());
+    let refused_html = refused.body_text();
+    assert!(refused_html.contains("column=Account"), "{refused_html}");
+    assert!(!refused_html.contains("Secret Merchant"), "{refused_html}");
+    assert!(!refused_html.contains("1.11"), "{refused_html}");
+    assert!(!refused_html.contains("9999"), "{refused_html}");
+
+    let mapped = post_form(
+        &app,
+        &format!("/e/{slug}/hint-mappings"),
+        &[
+            ("role", "last4"),
+            ("financial_account_id", &account),
+            ("name", ""),
+        ],
+    );
+    assert_eq!(mapped.status, 303, "{}", mapped.body_text());
+    let payroll = post_form(
+        &app,
+        &format!("/e/{slug}/hint-mappings"),
+        &[
+            ("role", "payroll"),
+            ("financial_account_id", ""),
+            ("name", "Payroll Tracking"),
+        ],
+    );
+    assert_eq!(payroll.status, 303, "{}", payroll.body_text());
+
+    let csv = "\
+# synthetic
+Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Reviewed,Reviewed At,Reviewed By,Pending,Id
+2025-10-04,Moth Market (fictional),Groceries,Pebble Checking (...2210),ACH MEMO,,-64.18,e-household,Casey Sample,Reviewed,2025-10-04 09:00:00,Rowan Checker,false,hintgrocer
+2025-10-15,Acme Corp Payroll,Paychecks,Payroll Tracking,ACH MEMO,,1000.00,e-household,Casey Sample,Reviewed,2025-10-15 09:00:00,Rowan Checker,false,hintpayroll
+";
+    let imported = upload_csv(&app, "hints.csv", csv);
+    assert_eq!(imported.status, 200, "{}", imported.body_text());
+    let html = imported.body_text();
+    assert!(
+        html.contains("Imported 2 new, 0 revised, 0 unchanged, 0 voided."),
+        "{html}"
+    );
+    assert!(
+        html.contains("Worklist: 0 unreviewed, 0 interpreted, 0 reconciled."),
+        "{html}"
+    );
+    for secret in ["Moth Market", "64.18", "1000.00", "Acme Corp Payroll"] {
+        assert!(!html.contains(secret), "{secret} leaked: {html}");
+    }
+
+    let again = upload_csv(&app, "hints.csv", csv);
+    let again_html = again.body_text();
+    assert!(
+        again_html.contains("Imported 0 new, 0 revised, 2 unchanged, 0 voided."),
+        "{again_html}"
+    );
+
+    let page = get(&app, &format!("/e/{slug}/transactions")).body_text();
+    assert!(page.contains("Moth Market (fictional)"), "{page}");
+    assert!(
+        page.contains("Worklist: 0 unreviewed, 0 interpreted, 0 reconciled."),
+        "{page}"
+    );
+
+    let (_, mut kernel) = Registry::open(tmp.path())
+        .expect("registry")
+        .open_checked(&slug)
+        .expect("open");
+    let revision = kernel.revision().expect("rev");
+    let report = kernel.doctor(Some(revision)).expect("doctor");
+    assert_eq!(report.exit_status, 0);
+    assert!(report.freeze.is_none());
+    let mut tx = kernel.begin_transaction(Some(revision)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: None,
+            kind: "bankstmt_json".to_string(),
+            name: "Statements".to_string(),
+        })
+        .expect("feed");
+    tx.import_observations(ImportBatch {
+        feed_id: feed,
+        importer_id: "ya-serve-test".to_string(),
+        importer_version: "1".to_string(),
+        document_id: None,
+        rows: vec![observation(Row {
+            account: &account,
+            external_id: "stmt-fern",
+            occurred: "2025-09-15",
+            posted: Some("2025-09-15"),
+            direction: "outflow",
+            amount_minor: 2_000,
+            description: "Fern Market",
+            n: 9,
+        })],
+    })
+    .expect("statement row");
+    tx.commit().expect("commit");
+    drop(kernel);
+
+    let after = get(&app, &format!("/e/{slug}/transactions")).body_text();
+    assert!(
+        after.contains("Worklist: 1 unreviewed, 0 interpreted, 0 reconciled."),
+        "{after}"
+    );
+    assert!(after.contains("Fern Market"), "{after}");
 }
