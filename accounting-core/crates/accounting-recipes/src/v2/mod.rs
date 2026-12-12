@@ -10,6 +10,7 @@ mod expand;
 mod model;
 mod participant;
 mod paycheck;
+mod review;
 mod suggest;
 
 pub use apply::{commit_recipe, fault_to_error, stage_changeset, AppliedGroup, AppliedRecipe};
@@ -35,4 +36,5 @@ pub use paycheck::{
     compile_paycheck, compile_paycheck_stub, gross_to_net_ok, DeferralAccount, DepositAccount,
     PaycheckAccounts,
 };
+pub use review::{draft_flags, DraftFlags, MemberAmount};
 pub use suggest::{suggest, StatementDelta, Suggestion, N_SUM_CANDIDATE_CAP};

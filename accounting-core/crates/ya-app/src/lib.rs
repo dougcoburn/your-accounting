@@ -18,6 +18,7 @@
 //!   mapping, stored as append-only evidence in `<data>/paystubs.sqlite`.
 //!
 //! - [`transactions`]: the read-only imported-transaction list in `ya serve`.
+//! - [`worklist`]: the review-state strip (U34), shared by the page and its JSON.
 //!
 //! Nothing here logs statement or paystub text, descriptions, or amounts.
 
@@ -40,5 +41,6 @@ pub mod scan_detail;
 pub mod service;
 pub mod transactions;
 pub mod web;
+pub mod worklist;
 
 pub use error::AppError;

@@ -46,6 +46,17 @@ impl Response {
         }
     }
 
+    pub fn json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            headers: vec![(
+                "Content-Type".into(),
+                "application/json; charset=utf-8".into(),
+            )],
+            body: body.into_bytes(),
+        }
+    }
+
     pub fn text(status: u16, body: &str) -> Self {
         Self {
             status,

@@ -145,8 +145,9 @@ pub fn render(
 This page is read-only: nothing is edited, voided or posted here.</p>",
     );
     body.push_str(&format!(
-        "<p>Worklist: {} unreviewed, {} interpreted, {} reconciled. Hint-feed rows are not included.</p>",
-        worklist.unreviewed, worklist.interpreted, worklist.reconciled
+        "<p>Worklist: {} unreviewed, {} interpreted, {} reconciled. Hint-feed rows are not included. \
+<a href=\"/e/{}/worklist\">Worklist strip</a></p>",
+        worklist.unreviewed, worklist.interpreted, worklist.reconciled, esc(slug)
     ));
     body.push_str(&filter_form(slug, filter, accounts));
     body.push_str(&month_nav(slug, filter, &page.months));
