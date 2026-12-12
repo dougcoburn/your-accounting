@@ -2,7 +2,7 @@
 
 **Status:** Accepted with [ADR 0016](../adr/0016-source-evidence-context-docs-first.md). Definitions stay in [GLOSSARY.md](../../GLOSSARY.md), one per term. This index says which context owns each term, so a change loads one context page and only the glossary entries it needs. ADR 0010 decided item 3 (move definitions into the context pages after U22) is unchanged and not done here. This index is what `GLOSSARY.md` would keep after that move.
 
-Context pages: [ledger-core](ledger-core/INTERFACE.md), [observation-import](observation-import/INTERFACE.md), [doctor](doctor/INTERFACE.md), [source-evidence](source-evidence/INTERFACE.md). Other contexts are in [bounded-contexts.md §3](../design/bounded-contexts.md) and get a page when their first unit is briefed.
+Context pages: [ledger-core](ledger-core/INTERFACE.md), [observation-import](observation-import/INTERFACE.md), [settlement](settlement/INTERFACE.md), [doctor](doctor/INTERFACE.md), [source-evidence](source-evidence/INTERFACE.md). Other contexts are in [bounded-contexts.md §3](../design/bounded-contexts.md) and get a page when their first unit is briefed.
 
 ## Owned terms per context, against the split trigger
 
@@ -15,7 +15,7 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 | observation-import | 9 | no |
 | source-evidence | 8 | no |
 | doctor | 1 | no |
-| settlement and reconciliation | 6 | no |
+| settlement and reconciliation | 7 | no |
 | recipes and matching | 13 | no |
 | cross-entity recipes | 5 | no |
 | FX | 9 | no |
@@ -106,6 +106,7 @@ Retired entries are kept so old references resolve.
 | Registry | shell |  |
 | Reimbursement claim | settlement | Claim rules INV-021 to INV-023. |
 | Review state | read-models | Derived per line. |
+| Settlement group | settlement | Draft, reconcile, dissolve. Code: `v2/settlement.rs`. |
 | Settlement kinds | settlement | `payment`, `forgiveness`; `offset` deferred. |
 | Source evidence | source-evidence | New (ADR 0016). |
 | Statement chain | ledger-core | New. Code: `v2/chain.rs`. |

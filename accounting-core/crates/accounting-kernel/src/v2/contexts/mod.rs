@@ -15,6 +15,7 @@ pub use import::{
     ObservationLink, WorklistCounts, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
     CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED, HINT_JOIN_WINDOW_DAYS,
 };
+pub(crate) use import::{observation_links_any, observed_legs, ObservedLeg};
 
 use rusqlite::Error as SqlError;
 

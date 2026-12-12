@@ -3636,3 +3636,1332 @@ fn participants_run_in_registration_order_and_open_rejects_duplicates() {
     .expect_err("overlap");
     assert_eq!(overlap.code, Code::InvalidShape);
 }
+
+fn user_code(err: Error, code: Code) -> Error {
+    let err = code_of(err, code);
+    assert_eq!(err.class, Class::User, "{err}");
+    assert_ne!(err.code, Code::ValidatorMissed);
+    err
+}
+
+fn group_state(kernel: &Kernel, group_id: &str) -> String {
+    kernel
+        .connection()
+        .query_row(
+            "SELECT state FROM settlement_group_current WHERE group_id = ?1",
+            [group_id],
+            |row| row.get(0),
+        )
+        .expect("group state")
+}
+
+fn last_commit_kind(kernel: &Kernel) -> String {
+    kernel
+        .connection()
+        .query_row(
+            "SELECT kind FROM commits ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("kind")
+}
+
+fn event_lines(conn: &Connection, event_id: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM journal_postings WHERE event_id = ?1 ORDER BY rowid")
+        .expect("lines");
+    stmt.query_map([event_id], |row| row.get(0))
+        .expect("map")
+        .map(|row| row.expect("id"))
+        .collect()
+}
+
+fn open_import(path: &Path) -> Kernel {
+    let import = ObservationImport::new(path.with_file_name("evidence"));
+    Kernel::open_with(
+        path,
+        clock(),
+        Box::new(SequenceIds::new()),
+        "u19",
+        vec![import.participant()],
+    )
+    .expect("open")
+}
+
+fn sample_row(fin: &str, id: &str) -> ObservationInput {
+    ObservationInput {
+        id: Some(uid(id)),
+        external_id: format!("row-{id}"),
+        financial_account_id: fin.to_string(),
+        cross_check_account_id: None,
+        occurred_date: "2026-01-02".to_string(),
+        posted_date: None,
+        direction: "outflow".to_string(),
+        amount_minor: MINOR,
+        currency: "USD".to_string(),
+        description: String::new(),
+        row_hash: "ab".repeat(32),
+        payload_json: r#"{"source":"synthetic"}"#.to_string(),
+        corroborates_id: None,
+    }
+}
+
+type SeenMonths = Vec<(String, Vec<String>)>;
+
+struct CloseProbe {
+    seen: Arc<Mutex<SeenMonths>>,
+    through: &'static str,
+}
+
+impl ClosedMonthCheck for CloseProbe {
+    fn is_violated(&self, earliest: &str, accounts: &[String]) -> bool {
+        self.seen
+            .lock()
+            .expect("seen")
+            .push((earliest.to_string(), accounts.to_vec()));
+        earliest <= self.through
+    }
+}
+
+struct RawPair<'a> {
+    event_id: &'a str,
+    recorded_at: &'a str,
+    debit_account: &'a str,
+    debit_id: &'a str,
+    debit_amount: i64,
+    credit_account: &'a str,
+    credit_id: &'a str,
+    credit_amount: i64,
+}
+
+fn insert_raw_pair(tx: &Transaction<'_>, pair: RawPair<'_>) {
+    let commit_id = tx.open_commit_id().to_string();
+    tx.db()
+        .execute(
+            "INSERT INTO accounting_events(
+                id, commit_id, recipe_id, recipe_version, effective_date, recorded_at
+             ) VALUES (?1, ?2, 'u17_probe', '1', '2026-01-02', ?3)",
+            params![pair.event_id, commit_id, pair.recorded_at],
+        )
+        .expect("raw event");
+    for (id, account, side, amount) in [
+        (
+            pair.debit_id,
+            pair.debit_account,
+            "debit",
+            pair.debit_amount,
+        ),
+        (
+            pair.credit_id,
+            pair.credit_account,
+            "credit",
+            pair.credit_amount,
+        ),
+    ] {
+        tx.db()
+            .execute(
+                "INSERT INTO journal_postings(
+                    id, event_id, ledger_account_id, currency, side, amount_minor
+                 ) VALUES (?1, ?2, ?3, 'USD', ?4, ?5)",
+                params![id, pair.event_id, account, side, amount],
+            )
+            .expect("raw posting");
+    }
+}
+
+#[test]
+fn u19_caller_revision_is_not_reread() {
+    let tmp = Tmp::new("u19-rev");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let steps = [
+        (1, "EV02", "P210", "P211"),
+        (2, "EV03", "P220", "P221"),
+        (3, "EV04", "P230", "P231"),
+    ];
+    for (expected, event_id, debit, credit) in steps {
+        let mut tx = kernel.begin_transaction(Some(expected)).expect("begin");
+        let mut row = purchase(&books, debit, credit, &books.groceries, MINOR, "USD");
+        row.id = Some(uid(event_id));
+        tx.append_event(row).expect("event");
+        let sealed = tx.commit().expect("commit");
+        assert_eq!(sealed.seq, expected + 1);
+    }
+    assert_eq!(kernel.revision().expect("rev"), 4);
+    let before = kernel.commit_count().expect("count");
+    let stale = user_code(
+        kernel.begin_transaction(Some(3)).expect_err("stale"),
+        Code::StaleRevision,
+    );
+    assert!(stale.refs.iter().any(|r| r == "AT-032"));
+    assert_eq!(kernel.commit_count().expect("count"), before);
+    assert_eq!(count_table(&kernel, "accounting_events"), 3);
+
+    let mut tx = kernel.begin_transaction(Some(4)).expect("begin");
+    let mut row = purchase(&books, "P240", "P241", &books.groceries, MINOR, "USD");
+    row.id = Some(uid("EV05"));
+    tx.append_event(row).expect("event");
+    let sealed = tx.commit().expect("commit");
+    assert_eq!(sealed.seq, 5);
+    let (expected, seq): (i64, i64) = kernel
+        .connection()
+        .query_row(
+            "SELECT expected_revision, seq FROM commits WHERE seq = 5",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("stored");
+    assert_eq!(expected, 4);
+    assert_eq!(seq, 5);
+}
+
+#[test]
+fn u19_validator_rejects_unbalanced_before_the_seal() {
+    let tmp = Tmp::new("u19-unbal");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let rev = kernel.revision().expect("rev");
+    let events = count_table(&kernel, "accounting_events");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    let recorded_at = tx.open_recorded_at().to_string();
+    insert_raw_pair(
+        &tx,
+        RawPair {
+            event_id: &uid("EV91"),
+            recorded_at: &recorded_at,
+            debit_account: &books.groceries,
+            debit_id: &uid("DB01"),
+            debit_amount: 1000,
+            credit_account: &books.card,
+            credit_id: &uid("CB01"),
+            credit_amount: 500,
+        },
+    );
+    tx.testing_note_row();
+    let err = user_code(tx.commit().expect_err("unbalanced"), Code::Unbalanced);
+    assert!(err.refs.iter().any(|r| r == "INV-001"));
+    assert_eq!(kernel.revision().expect("rev"), rev);
+    assert_eq!(count_table(&kernel, "accounting_events"), events);
+    kernel.begin_transaction(Some(rev)).expect("not frozen");
+}
+
+#[test]
+fn at013_unbalanced_append_rolls_back_the_transaction() {
+    let tmp = Tmp::new("at013");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let rev = kernel.revision().expect("rev");
+    let parties = count_table(&kernel, "parties");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    tx.create_party(party(&uid("VND1"), "Example Vendor", PartyLabel::Vendor))
+        .expect("party");
+    let mut bad = purchase(&books, "P013", "P014", &books.groceries, MINOR, "USD");
+    bad.id = Some(uid("EV13"));
+    bad.postings[1].amount_minor = MINOR - 100;
+    let err = user_code(
+        tx.append_event(bad).expect_err("unbalanced"),
+        Code::Unbalanced,
+    );
+    drop(tx);
+    assert!(err.refs.iter().any(|r| r == "INV-001"));
+    assert_eq!(count_table(&kernel, "parties"), parties);
+    assert_eq!(kernel.revision().expect("rev"), rev);
+    assert_eq!(count_table(&kernel, "accounting_events"), 0);
+}
+
+#[test]
+fn u19_validator_rejects_a_stale_revision_inside_the_commit() {
+    let tmp = Tmp::new("u19-drift");
+    let mut kernel = open_at(&tmp.db());
+    let _books = chart(&mut kernel);
+    let rev = kernel.revision().expect("rev");
+    let before = kernel.commit_count().expect("count");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    tx.db()
+        .execute(
+            "INSERT INTO commits(id, expected_revision, seq, kind, actor, recorded_at)
+             VALUES (?1, ?2, ?3, 'setup', 'u19', ?4)",
+            params![uid("CMT1"), rev, rev + 1, WHEN],
+        )
+        .expect("drift");
+    tx.testing_note_row();
+    let err = user_code(tx.commit().expect_err("stale"), Code::StaleRevision);
+    assert!(err.refs.iter().any(|r| r == "AT-032"));
+    assert_eq!(kernel.commit_count().expect("count"), before);
+}
+
+#[test]
+fn u19_recorded_at_is_the_commit_timestamp() {
+    let tmp = Tmp::new("u19-stamp");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let rev = kernel.revision().expect("rev");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    insert_raw_pair(
+        &tx,
+        RawPair {
+            event_id: &uid("EVTM"),
+            recorded_at: "2026-01-03T00:00:00Z",
+            debit_account: &books.groceries,
+            debit_id: &uid("DTM1"),
+            debit_amount: 1000,
+            credit_account: &books.card,
+            credit_id: &uid("CTM1"),
+            credit_amount: 1000,
+        },
+    );
+    tx.testing_note_row();
+    user_code(tx.commit().expect_err("stamp"), Code::RecordedAtMismatch);
+    assert_eq!(kernel.revision().expect("rev"), rev);
+}
+
+#[test]
+fn u19_validator_rejects_a_recipe_half_without_expectations() {
+    let tmp = Tmp::new("u19-half");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let rev = kernel.revision().expect("rev");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    let commit_id = tx.open_commit_id().to_string();
+    let recorded_at = tx.open_recorded_at().to_string();
+    let event_id = uid("EVHF");
+    tx.db()
+        .execute(
+            "INSERT INTO accounting_events(
+                id, commit_id, recipe_id, recipe_version, effective_date, recorded_at,
+                recipe_instance_id, counterpart_entity_id
+             ) VALUES (?1, ?2, 'u17_probe', '1', '2026-01-02', ?3, ?4, ?5)",
+            params![event_id, commit_id, recorded_at, uid("RR19"), uid("XENT")],
+        )
+        .expect("half");
+    tx.db()
+        .execute(
+            "INSERT INTO journal_postings(
+                id, event_id, ledger_account_id, currency, side, amount_minor
+             ) VALUES (?1, ?2, ?3, 'USD', 'debit', 1000)",
+            params![uid("DH01"), event_id, books.groceries],
+        )
+        .expect("debit");
+    tx.db()
+        .execute(
+            "INSERT INTO journal_postings(
+                id, event_id, ledger_account_id, currency, side, amount_minor
+             ) VALUES (?1, ?2, ?3, 'USD', 'credit', 1000)",
+            params![uid("CH01"), event_id, books.card],
+        )
+        .expect("credit");
+    tx.testing_note_row();
+    let err = user_code(tx.commit().expect_err("half"), Code::InvalidShape);
+    assert_eq!(err.token, Some("counterpart_expectations"));
+    assert_eq!(kernel.revision().expect("rev"), rev);
+}
+
+#[test]
+fn u19_validator_rejects_a_reversal_without_the_supersede_flag() {
+    let tmp = Tmp::new("u19-flag");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let target = tx
+        .append_event(purchase(
+            &books,
+            "PT01",
+            "PT02",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("target");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let commit_id = tx.open_commit_id().to_string();
+    let recorded_at = tx.open_recorded_at().to_string();
+    let reversal = uid("EVRV");
+    tx.db()
+        .execute(
+            "INSERT INTO accounting_events(
+                id, commit_id, recipe_id, recipe_version, effective_date, recorded_at, reverses_id
+             ) VALUES (?1, ?2, 'u17_probe', '1', '2026-01-02', ?3, ?4)",
+            params![reversal, commit_id, recorded_at, target],
+        )
+        .expect("reversal");
+    tx.db()
+        .execute(
+            "INSERT INTO journal_postings(
+                id, event_id, ledger_account_id, currency, side, amount_minor
+             ) VALUES (?1, ?2, ?3, 'USD', 'credit', ?4)",
+            params![uid("RV01"), reversal, books.groceries, MINOR],
+        )
+        .expect("credit");
+    tx.db()
+        .execute(
+            "INSERT INTO journal_postings(
+                id, event_id, ledger_account_id, currency, side, amount_minor
+             ) VALUES (?1, ?2, ?3, 'USD', 'debit', ?4)",
+            params![uid("RV02"), reversal, books.card, MINOR],
+        )
+        .expect("debit");
+    tx.testing_note_row();
+    user_code(tx.commit().expect_err("flag"), Code::SupersedeMissing);
+    let still: Option<String> = kernel
+        .connection()
+        .query_row(
+            "SELECT superseded_by FROM accounting_events WHERE id = ?1",
+            [&target],
+            |row| row.get(0),
+        )
+        .expect("target");
+    assert!(still.is_none());
+}
+
+#[test]
+fn closed_month_seam_rejects_and_default_does_not() {
+    let tmp = Tmp::new("u19-month");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let mut january = purchase(&books, "PJ01", "PJ02", &books.groceries, MINOR, "USD");
+    january.id = Some(uid("EVJ1"));
+    tx.append_event(january).expect("january");
+    tx.commit().expect("default allows january");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    kernel
+        .set_closed_month_check(Box::new(CloseProbe {
+            seen: Arc::clone(&seen),
+            through: "2026-01-31",
+        }))
+        .expect("seam");
+    let rev = kernel.revision().expect("rev");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    let mut again = purchase(&books, "PJ03", "PJ04", &books.groceries, MINOR, "USD");
+    again.id = Some(uid("EVJ2"));
+    tx.append_event(again).expect("stage");
+    let err = user_code(tx.commit().expect_err("closed"), Code::ClosedMonthViolation);
+    assert!(err.refs.iter().any(|r| r == "ADR 0002"));
+    assert_eq!(kernel.revision().expect("rev"), rev);
+    assert_eq!(count_table(&kernel, "accounting_events"), 1);
+    kernel.begin_transaction(Some(rev)).expect("not frozen");
+    let saw = seen.lock().expect("seen").clone();
+    assert_eq!(saw[0].0, "2026-01-02");
+    assert_eq!(saw[0].1, vec![books.card_fin.clone()]);
+
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    let mut march = purchase(&books, "PM01", "PM02", &books.groceries, MINOR, "USD");
+    march.id = Some(uid("EVM1"));
+    march.effective_date = "2026-03-01".to_string();
+    tx.append_event(march).expect("march");
+    tx.commit().expect("march commits");
+
+    let rev = kernel.revision().expect("rev");
+    let mut tx = kernel.begin_transaction(Some(rev)).expect("begin");
+    let mut replacement = purchase(&books, "PJ05", "PJ06", &books.groceries, MINOR, "USD");
+    replacement.id = Some(uid("EVJ3"));
+    replacement.effective_date = "2026-03-01".to_string();
+    tx.correct_event(&uid("EVJ1"), Some(replacement))
+        .expect("stage correction");
+    user_code(
+        tx.commit().expect_err("reversal date"),
+        Code::ClosedMonthViolation,
+    );
+    let flagged: Option<String> = kernel
+        .connection()
+        .query_row(
+            "SELECT superseded_by FROM accounting_events WHERE id = ?1",
+            [uid("EVJ1")],
+            |row| row.get(0),
+        )
+        .expect("flag");
+    assert!(flagged.is_none());
+}
+
+#[test]
+fn u19_assertion_currency_must_match_the_account() {
+    let tmp = Tmp::new("u19-ccy");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let commit_id = tx.open_commit_id().to_string();
+    let recorded_at = tx.open_recorded_at().to_string();
+    tx.db()
+        .execute(
+            "INSERT INTO balance_assertions(
+                id, financial_account_id, cutoff, balance_minor, currency, source,
+                commit_id, recorded_at
+             ) VALUES (?1, ?2, '2026-01-02', 1000, 'EUR', 'manual', ?3, ?4)",
+            params![uid("BA01"), books.card_fin, commit_id, recorded_at],
+        )
+        .expect("assertion");
+    tx.testing_note_row();
+    let err = user_code(tx.commit().expect_err("currency"), Code::CurrencyMismatch);
+    assert!(err.refs.iter().any(|r| r == "INV-005"));
+    assert!(err.ids.iter().any(|id| id == &books.card_fin));
+    assert!(!err.to_string().contains("1000"));
+    assert_eq!(count_table(&kernel, "balance_assertions"), 0);
+}
+
+#[test]
+fn at004_missing_side_stays_draft_without_clearing() {
+    let tmp = Tmp::new("at004");
+    let mut kernel = open_import(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: Some(uid("FED1")),
+            kind: "manual".to_string(),
+            name: "Synthetic".to_string(),
+        })
+        .expect("feed");
+    let outcome = tx
+        .import_observations(ImportBatch {
+            feed_id: feed,
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![sample_row(&books.card_fin, "RB01")],
+        })
+        .expect("import");
+    let observation = outcome.observation_ids[0].clone();
+    let group = tx
+        .draft_group(DraftGroup {
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            members: vec![
+                GroupMember::Observation {
+                    role: "outflow".to_string(),
+                    observation_id: observation.clone(),
+                },
+                GroupMember::Expected {
+                    role: "inflow".to_string(),
+                    expected_json: r#"{"slot":"missing-side"}"#.to_string(),
+                },
+            ],
+        })
+        .expect("draft");
+    tx.commit().expect("draft commits");
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let event_id = tx
+        .append_event_with(
+            purchase(&books, "P401", "P402", &books.groceries, MINOR, "USD"),
+            observation_links(vec![ObservationLink {
+                line_index: 1,
+                observation_id: observation,
+            }]),
+        )
+        .expect("event");
+    tx.commit().expect("event commits");
+    let lines = event_lines(kernel.connection(), &event_id);
+    let events = count_table(&kernel, "accounting_events");
+    let mut tx = kernel.begin_transaction(Some(3)).expect("begin");
+    let err = user_code(
+        tx.reconcile_group(ReconcileGroup {
+            group_id: Some(group.clone()),
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines,
+        })
+        .expect_err("incomplete"),
+        Code::RecipeIncomplete,
+    );
+    drop(tx);
+    assert!(err.refs.iter().any(|r| r == "INV-008"));
+    assert!(!err.to_string().contains("missing-side"));
+    assert_eq!(count_table(&kernel, "accounting_events"), events);
+    assert_eq!(count_table(&kernel, "settlement_postings"), 0);
+    assert_eq!(
+        kernel
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM ledger_accounts WHERE kind = 'clearing'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("clearing"),
+        0
+    );
+    assert_eq!(group_state(&kernel, &group), "draft");
+}
+
+#[test]
+fn at030_clearing_residuals_do_not_cross_cancel() {
+    let tmp = Tmp::new("at030");
+    let mut kernel = open_at(&tmp.db());
+    let _books = chart(&mut kernel);
+    let clearing = uid("CR01");
+    let cash = uid("CSH1");
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    tx.create_ledger_account(ledger(
+        &clearing,
+        None,
+        AccountType::Asset,
+        LedgerKind::Clearing,
+        None,
+        "Clearing",
+    ))
+    .expect("clearing");
+    tx.create_ledger_account(ledger(
+        &cash,
+        None,
+        AccountType::Asset,
+        LedgerKind::Cash,
+        None,
+        "Example Cash",
+    ))
+    .expect("cash");
+    let mut left = event(
+        "EVA1",
+        vec![
+            posting("PA1D", &clearing, Side::Debit, 1000, "USD"),
+            posting("PA1C", &cash, Side::Credit, 1000, "USD"),
+        ],
+    );
+    left.id = Some(uid("EVA1"));
+    let mut right = event(
+        "EVB1",
+        vec![
+            posting("PB1D", &cash, Side::Debit, 1000, "USD"),
+            posting("PB1C", &clearing, Side::Credit, 1000, "USD"),
+        ],
+    );
+    right.id = Some(uid("EVB1"));
+    tx.append_event(left).expect("left");
+    tx.append_event(right).expect("right");
+    tx.commit().expect("events");
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let err = user_code(
+        tx.reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: vec![uid("PA1D")],
+        })
+        .expect_err("debit residual"),
+        Code::NonzeroClearingResidual,
+    );
+    drop(tx);
+    assert!(err.refs.iter().any(|r| r == "AT-030"));
+    assert!(!err.to_string().contains("1000"));
+    assert_eq!(count_table(&kernel, "settlement_groups"), 0);
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    user_code(
+        tx.reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: vec![uid("PB1C")],
+        })
+        .expect_err("credit residual"),
+        Code::NonzeroClearingResidual,
+    );
+    drop(tx);
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: vec![uid("PA1D"), uid("PB1C")],
+        })
+        .expect("both sides");
+    let sealed = tx.commit().expect("settle");
+    assert_eq!(sealed.seq, 3);
+    assert_eq!(last_commit_kind(&kernel), "settle");
+    assert_eq!(group_state(&kernel, &group), "reconciled");
+    let stored: i64 = kernel
+        .connection()
+        .query_row(
+            "SELECT expected_revision FROM commits WHERE seq = 3",
+            [],
+            |row| row.get(0),
+        )
+        .expect("expected");
+    assert_eq!(stored, 2);
+}
+
+#[test]
+fn at030_validator_does_not_net_residuals_across_groups() {
+    let tmp = Tmp::new("at030-groups");
+    let mut kernel = open_at(&tmp.db());
+    let _books = chart(&mut kernel);
+    let clearing = uid("CR01");
+    let cash = uid("CSH1");
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    tx.create_ledger_account(ledger(
+        &clearing,
+        None,
+        AccountType::Asset,
+        LedgerKind::Clearing,
+        None,
+        "Clearing",
+    ))
+    .expect("clearing");
+    tx.create_ledger_account(ledger(
+        &cash,
+        None,
+        AccountType::Asset,
+        LedgerKind::Cash,
+        None,
+        "Example Cash",
+    ))
+    .expect("cash");
+    tx.append_event(event(
+        "EVA1",
+        vec![
+            posting("PA1D", &clearing, Side::Debit, 1000, "USD"),
+            posting("PA1C", &cash, Side::Credit, 1000, "USD"),
+        ],
+    ))
+    .expect("left");
+    tx.append_event(event(
+        "EVB1",
+        vec![
+            posting("PB1D", &cash, Side::Debit, 1000, "USD"),
+            posting("PB1C", &clearing, Side::Credit, 1000, "USD"),
+        ],
+    ))
+    .expect("right");
+    tx.commit().expect("events");
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let commit_id = tx.open_commit_id().to_string();
+    let recorded_at = tx.open_recorded_at().to_string();
+    for (group, state, posting) in [
+        (uid("GRP1"), uid("ST01"), uid("PA1D")),
+        (uid("GRP2"), uid("ST02"), uid("PB1C")),
+    ] {
+        tx.db()
+            .execute(
+                "INSERT INTO settlement_groups(
+                    id, recipe_id, recipe_version, commit_id, recorded_at
+                 ) VALUES (?1, 'u17_probe', '1', ?2, ?3)",
+                params![group, commit_id, recorded_at],
+            )
+            .expect("group");
+        tx.db()
+            .execute(
+                "INSERT INTO settlement_group_states(
+                    id, group_id, seq, state, commit_id, recorded_at
+                 ) VALUES (?1, ?2, 1, 'reconciled', ?3, ?4)",
+                params![state, group, commit_id, recorded_at],
+            )
+            .expect("state");
+        tx.db()
+            .execute(
+                "INSERT INTO settlement_postings(group_id, posting_id, commit_id)
+                 VALUES (?1, ?2, ?3)",
+                params![group, posting, commit_id],
+            )
+            .expect("posting");
+    }
+    tx.testing_note_row();
+    user_code(
+        tx.commit().expect_err("cross"),
+        Code::NonzeroClearingResidual,
+    );
+    assert_eq!(count_table(&kernel, "settlement_groups"), 0);
+    assert_eq!(kernel.revision().expect("rev"), 2);
+}
+
+#[test]
+fn inv006_draft_group_has_no_postings() {
+    let tmp = Tmp::new("inv006");
+    let mut kernel = open_at(&tmp.db());
+    let _books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let group = tx
+        .draft_group(DraftGroup {
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            members: vec![GroupMember::Expected {
+                role: "outflow".to_string(),
+                expected_json: r#"{"slot":"open"}"#.to_string(),
+            }],
+        })
+        .expect("draft");
+    tx.redraft_group(
+        &group,
+        vec![GroupMember::Expected {
+            role: "outflow".to_string(),
+            expected_json: r#"{"slot":"open"}"#.to_string(),
+        }],
+    )
+    .expect("redraft");
+    let sealed = tx.commit().expect("commit");
+    assert_eq!(last_commit_kind(&kernel), "settle");
+    assert_eq!(sealed.seq, 2);
+    assert_eq!(count_table(&kernel, "settlement_postings"), 0);
+    assert_eq!(group_state(&kernel, &group), "draft");
+    let seq: i64 = kernel
+        .connection()
+        .query_row(
+            "SELECT seq FROM settlement_group_current WHERE group_id = ?1",
+            [&group],
+            |row| row.get(0),
+        )
+        .expect("seq");
+    assert_eq!(seq, 2);
+}
+
+#[test]
+fn inv006_validator_rejects_postings_on_a_draft() {
+    let tmp = Tmp::new("inv006-raw");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "P601",
+            "P602",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    let group = tx
+        .draft_group(DraftGroup {
+            id: Some(uid("GRP6")),
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            members: vec![GroupMember::Expected {
+                role: "outflow".to_string(),
+                expected_json: r#"{"slot":"open"}"#.to_string(),
+            }],
+        })
+        .expect("draft");
+    tx.commit().expect("commit");
+    let posting = event_lines(kernel.connection(), &event_id)[0].clone();
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.db()
+        .execute(
+            "INSERT INTO settlement_postings(group_id, posting_id, commit_id)
+             VALUES (?1, ?2, ?3)",
+            params![group, posting, tx.open_commit_id()],
+        )
+        .expect("link");
+    tx.testing_note_row();
+    let err = user_code(tx.commit().expect_err("draft"), Code::DraftHasPostings);
+    assert!(err.refs.iter().any(|r| r == "INV-006"));
+    assert_eq!(count_table(&kernel, "settlement_postings"), 0);
+    assert_eq!(group_state(&kernel, &uid("GRP6")), "draft");
+}
+
+#[test]
+fn posting_belongs_to_one_group() {
+    let tmp = Tmp::new("one-group");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "P701",
+            "P702",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines.clone(),
+        })
+        .expect("reconcile");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let err = user_code(
+        tx.reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: vec![lines[0].clone()],
+        })
+        .expect_err("exclusive"),
+        Code::PostingAlreadySettled,
+    );
+    drop(tx);
+    assert!(err.ids.iter().any(|id| id == &group));
+    assert_eq!(group_state(&kernel, &group), "reconciled");
+    assert_eq!(count_table(&kernel, "settlement_groups"), 1);
+}
+
+#[test]
+fn settlement_posting_must_be_current() {
+    let tmp = Tmp::new("current");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "P801",
+            "P802",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let mut replacement = purchase(&books, "P803", "P804", &books.groceries, MINOR, "USD");
+    replacement.id = Some(uid("EV82"));
+    tx.correct_event(&event_id, Some(replacement))
+        .expect("correct");
+    tx.commit().expect("correct commits");
+    let reversal: String = kernel
+        .connection()
+        .query_row(
+            "SELECT id FROM accounting_events WHERE reverses_id = ?1",
+            [&event_id],
+            |row| row.get(0),
+        )
+        .expect("reversal");
+    let reversal_line = event_lines(kernel.connection(), &reversal)[0].clone();
+    let mut tx = kernel.begin_transaction(Some(3)).expect("begin");
+    user_code(
+        tx.reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: vec![reversal_line],
+        })
+        .expect_err("reversal"),
+        Code::SettlementPostingNotCurrent,
+    );
+}
+
+#[test]
+fn invalid_group_transition_on_a_second_dissolve() {
+    let tmp = Tmp::new("dissolve-twice");
+    let mut kernel = open_at(&tmp.db());
+    let _books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let group = tx
+        .draft_group(DraftGroup {
+            id: Some(uid("GRPD")),
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            members: vec![GroupMember::Expected {
+                role: "outflow".to_string(),
+                expected_json: r#"{"slot":"open"}"#.to_string(),
+            }],
+        })
+        .expect("draft");
+    tx.dissolve_group(&group).expect("dissolve");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    user_code(
+        tx.dissolve_group(&group).expect_err("again"),
+        Code::InvalidGroupTransition,
+    );
+    drop(tx);
+    let dissolved: i64 = kernel
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM settlement_group_states
+             WHERE group_id = ?1 AND state = 'dissolved'",
+            [&group],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(dissolved, 1);
+    assert_eq!(group_state(&kernel, &group), "dissolved");
+}
+
+#[test]
+fn reconciled_group_dissolves_only_with_reversal() {
+    let tmp = Tmp::new("dissolve-rev");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "P901",
+            "P902",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: Some(uid("GRP9")),
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines,
+        })
+        .expect("reconcile");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.dissolve_group(&group).expect("stage");
+    user_code(
+        tx.commit().expect_err("no reversal"),
+        Code::DissolveWithoutReversal,
+    );
+    assert_eq!(group_state(&kernel, &group), "reconciled");
+}
+
+#[test]
+fn dissolved_observed_leg_must_be_reposted_and_regrouped() {
+    let tmp = Tmp::new("regroup");
+    let mut kernel = open_import(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: Some(uid("FED9")),
+            kind: "manual".to_string(),
+            name: "Synthetic".to_string(),
+        })
+        .expect("feed");
+    let observation = tx
+        .import_observations(ImportBatch {
+            feed_id: feed,
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![sample_row(&books.card_fin, "RB09")],
+        })
+        .expect("import")
+        .observation_ids[0]
+        .clone();
+    let event_id = tx
+        .append_event_with(
+            purchase(&books, "P911", "P912", &books.groceries, MINOR, "USD"),
+            observation_links(vec![ObservationLink {
+                line_index: 1,
+                observation_id: observation.clone(),
+            }]),
+        )
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: Some(uid("GRPA")),
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines,
+        })
+        .expect("reconcile");
+    tx.commit().expect("commit");
+
+    let mut replacement = purchase(&books, "P913", "P914", &books.groceries, MINOR, "USD");
+    replacement.id = Some(uid("EV9B"));
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.correct_event(&event_id, Some(replacement.clone()))
+        .expect("correct");
+    tx.dissolve_group(&group).expect("dissolve");
+    user_code(
+        tx.commit().expect_err("repost"),
+        Code::DissolveWithoutRepost,
+    );
+    assert_eq!(group_state(&kernel, &group), "reconciled");
+    let flagged: Option<String> = kernel
+        .connection()
+        .query_row(
+            "SELECT superseded_by FROM accounting_events WHERE id = ?1",
+            [&event_id],
+            |row| row.get(0),
+        )
+        .expect("flag");
+    assert!(flagged.is_none());
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.correct_event_with(
+        &event_id,
+        Some(replacement.clone()),
+        observation_links(vec![ObservationLink {
+            line_index: 1,
+            observation_id: observation.clone(),
+        }]),
+    )
+    .expect("relink");
+    tx.dissolve_group(&group).expect("dissolve");
+    user_code(tx.commit().expect_err("regroup"), Code::LegsNotRegrouped);
+    assert_eq!(group_state(&kernel, &group), "reconciled");
+
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let next = tx
+        .correct_event_with(
+            &event_id,
+            Some(replacement),
+            observation_links(vec![ObservationLink {
+                line_index: 1,
+                observation_id: observation,
+            }]),
+        )
+        .expect("relink")
+        .expect("replacement");
+    let next_lines = event_lines(tx.db(), &next);
+    tx.dissolve_group(&group).expect("dissolve");
+    let fresh = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: Some(uid("GRPB")),
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: next_lines,
+        })
+        .expect("new group");
+    let sealed = tx.commit().expect("commit");
+    assert_eq!(last_commit_kind(&kernel), "correct");
+    assert_eq!(sealed.seq, 3);
+    assert_eq!(group_state(&kernel, &group), "dissolved");
+    assert_eq!(group_state(&kernel, &fresh), "reconciled");
+    let flagged: String = kernel
+        .connection()
+        .query_row(
+            "SELECT superseded_by FROM accounting_events WHERE id = ?1",
+            [&event_id],
+            |row| row.get(0),
+        )
+        .expect("flagged");
+    assert!(is_ulid(&flagged));
+}
+
+#[test]
+fn voided_observation_need_not_be_reposted() {
+    let tmp = Tmp::new("void-repost");
+    let mut kernel = open_import(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: Some(uid("FEDA")),
+            kind: "manual".to_string(),
+            name: "Synthetic".to_string(),
+        })
+        .expect("feed");
+    let observation = tx
+        .import_observations(ImportBatch {
+            feed_id: feed,
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![sample_row(&books.card_fin, "RBA1")],
+        })
+        .expect("import")
+        .observation_ids[0]
+        .clone();
+    let event_id = tx
+        .append_event_with(
+            purchase(&books, "PA11", "PA12", &books.groceries, MINOR, "USD"),
+            observation_links(vec![ObservationLink {
+                line_index: 1,
+                observation_id: observation.clone(),
+            }]),
+        )
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines,
+        })
+        .expect("reconcile");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.void_observation(&observation, "other").expect("void");
+    tx.correct_event(&event_id, None).expect("retire");
+    tx.dissolve_group(&group).expect("dissolve");
+    tx.commit().expect("voided leg");
+    assert_eq!(group_state(&kernel, &group), "dissolved");
+}
+
+#[test]
+fn correction_that_touches_a_reconciled_group_is_transitive_invalid() {
+    let tmp = Tmp::new("transitive");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "PB01",
+            "PB02",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines,
+        })
+        .expect("reconcile");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let mut replacement = purchase(&books, "PB03", "PB04", &books.groceries, MINOR, "USD");
+    replacement.id = Some(uid("EVB2"));
+    tx.correct_event(&event_id, Some(replacement))
+        .expect("correct");
+    let err = user_code(tx.commit().expect_err("group"), Code::TransitiveInvalid);
+    assert!(err.refs.iter().any(|r| r == "INV-013"));
+    assert_eq!(group_state(&kernel, &group), "reconciled");
+    let flagged: Option<String> = kernel
+        .connection()
+        .query_row(
+            "SELECT superseded_by FROM accounting_events WHERE id = ?1",
+            [&event_id],
+            |row| row.get(0),
+        )
+        .expect("flag");
+    assert!(flagged.is_none());
+    kernel.begin_transaction(Some(2)).expect("not frozen");
+}
+
+#[test]
+fn correction_of_a_claim_opening_is_transitive_invalid() {
+    let tmp = Tmp::new("claim");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let receivable = uid("RCV1");
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    tx.create_ledger_account(ledger(
+        &receivable,
+        None,
+        AccountType::Asset,
+        LedgerKind::Receivable,
+        None,
+        "Example Receivable",
+    ))
+    .expect("receivable");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "PC01",
+            "PC02",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    tx.commit().expect("event");
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let commit_id = tx.open_commit_id().to_string();
+    let recorded_at = tx.open_recorded_at().to_string();
+    tx.db()
+        .execute(
+            "INSERT INTO obligations(
+                id, party_id, direction, ledger_account_id, currency, original_minor,
+                opened_event_id, commit_id, recorded_at
+             ) VALUES (?1, ?2, 'receivable', ?3, 'USD', 1000, ?4, ?5, ?6)",
+            params![
+                uid("RMB1"),
+                books.employer,
+                receivable,
+                event_id,
+                commit_id,
+                recorded_at
+            ],
+        )
+        .expect("obligation");
+    tx.testing_note_row();
+    tx.commit().expect("obligation commits");
+    assert_eq!(count_table(&kernel, "obligations"), 1);
+
+    let mut tx = kernel.begin_transaction(Some(3)).expect("begin");
+    let mut replacement = purchase(&books, "PC03", "PC04", &books.groceries, MINOR, "USD");
+    replacement.id = Some(uid("EVC2"));
+    tx.correct_event(&event_id, Some(replacement))
+        .expect("correct");
+    user_code(tx.commit().expect_err("claim"), Code::TransitiveInvalid);
+    assert_eq!(count_table(&kernel, "obligations"), 1);
+    let flagged: Option<String> = kernel
+        .connection()
+        .query_row(
+            "SELECT superseded_by FROM accounting_events WHERE id = ?1",
+            [&event_id],
+            |row| row.get(0),
+        )
+        .expect("flag");
+    assert!(flagged.is_none());
+    kernel.begin_transaction(Some(3)).expect("not frozen");
+}
+
+#[test]
+fn atomic_group_commit_seals_one_revision() {
+    let tmp = Tmp::new("atomic");
+    let mut kernel = open_at(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let event_id = tx
+        .append_event(purchase(
+            &books,
+            "PD01",
+            "PD02",
+            &books.groceries,
+            MINOR,
+            "USD",
+        ))
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    tx.reconcile_group(ReconcileGroup {
+        group_id: None,
+        id: None,
+        recipe_id: "u17_probe".to_string(),
+        recipe_version: "1".to_string(),
+        recipe_instance_id: None,
+        posting_ids: lines,
+    })
+    .expect("reconcile");
+    let sealed = tx.commit().expect("one commit");
+    assert_eq!(sealed.seq, 2);
+    assert_eq!(kernel.commit_count().expect("count"), 2);
+    assert_eq!(last_commit_kind(&kernel), "settle");
+    let expected: i64 = kernel
+        .connection()
+        .query_row(
+            "SELECT expected_revision FROM commits WHERE seq = 2",
+            [],
+            |row| row.get(0),
+        )
+        .expect("expected");
+    assert_eq!(expected, 1);
+}

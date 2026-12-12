@@ -24,6 +24,7 @@ use crate::v2::types::{
     require_ulid, shape, AccountType, Clock, FinancialKind, IdSource, LedgerKind, PartyLabel,
     ReferenceKind, Side, TrackingMode,
 };
+use crate::v2::validator::{self, ClosedMonthCheck, MonthsOpen};
 
 const SCHEMA_SQL: &str = include_str!("../../../../../docs/schema-v2.sql");
 /// Upgrades a migration-1 database to `SCHEMA_SQL` (user_version 2).
@@ -297,6 +298,7 @@ struct Staged {
     subjects: Vec<Subject>,
     cross_entity: bool,
     correcting: bool,
+    settling: bool,
     kernel_events: Vec<StagedKernelEvent>,
     superseded_targets: Vec<String>,
     context_staged: BTreeMap<String, Vec<StagedContextRow>>,
@@ -311,6 +313,7 @@ impl Staged {
             subjects: Vec::new(),
             cross_entity: false,
             correcting: false,
+            settling: false,
             kernel_events: Vec::new(),
             superseded_targets: Vec::new(),
             context_staged: BTreeMap::new(),
@@ -391,6 +394,7 @@ pub struct Kernel {
     freezing: bool,
     doctor_checks: Vec<Box<dyn DoctorCheck>>,
     participants: Vec<Box<dyn ContextParticipant>>,
+    closed_months: Box<dyn ClosedMonthCheck>,
 }
 
 /// Open write transaction. Dropping it rolls the attempt back.
@@ -516,7 +520,21 @@ impl Kernel {
             freezing: false,
             doctor_checks: Vec::new(),
             participants,
+            closed_months: Box::new(MonthsOpen),
         })
+    }
+
+    /// Install the closed-month seam. U32 defines which months are closed.
+    /// The default reports none. Refused while a write transaction is open.
+    pub fn set_closed_month_check(
+        &mut self,
+        check: Box<dyn ClosedMonthCheck>,
+    ) -> Result<(), Error> {
+        if self.write_open {
+            return Err(Error::new(Code::WriteLocked, &[], vec![]));
+        }
+        self.closed_months = check;
+        Ok(())
     }
 
     pub fn is_writable(&self) -> bool {
@@ -2513,11 +2531,22 @@ impl Transaction<'_> {
                 subjects: std::mem::take(&mut self.staged.subjects),
             });
         }
+        if let Err(err) = validator::validate(
+            &self.kernel.conn,
+            &self.commit_id,
+            self.expected_revision,
+            &self.recorded_at,
+            self.kernel.closed_months.as_ref(),
+        ) {
+            return Err(self.fail(err));
+        }
         self.validate_participants()?;
         let kind = if self.staged.correcting {
             "correct"
         } else if self.staged.cross_entity {
             "cross_entity"
+        } else if self.staged.settling {
+            "settle"
         } else if !self.staged.event_ids.is_empty() {
             "interpret"
         } else if self.staged.context_rows > 0 {
@@ -2713,6 +2742,32 @@ impl Transaction<'_> {
 
     pub(crate) fn db(&self) -> &Connection {
         &self.kernel.conn
+    }
+
+    pub(crate) fn open_commit_id(&self) -> &str {
+        &self.commit_id
+    }
+
+    pub(crate) fn open_recorded_at(&self) -> &str {
+        &self.recorded_at
+    }
+
+    /// Insert one settlement row and count it toward this commit.
+    pub(crate) fn insert_staged<P: rusqlite::Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<(), Error> {
+        self.exec(sql, params)?;
+        self.staged.new_rows += 1;
+        self.staged.settling = true;
+        Ok(())
+    }
+
+    /// Count a row this test inserted with raw SQL, so `commit` is not a no-op.
+    #[cfg(test)]
+    pub(crate) fn testing_note_row(&mut self) {
+        self.staged.new_rows += 1;
     }
 
     pub(crate) fn downcast_participant<T: std::any::Any>(&self) -> Option<&T> {

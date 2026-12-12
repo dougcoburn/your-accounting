@@ -47,6 +47,9 @@ Closing (forgiving) an unpaid Reimbursement claim by reclassifying it as a new e
 - **Household → Doug** = **Household gift**: Household Dr Household gift (non-deductible expense) / Cr AR / Doug; Doug Dr AP / Household / Cr Gift received — Household (non-taxable income).
 A viewer who sees only one entity sees only that entity's half, with the other entity as a Party label. Parties without books (Esther, Acme Corp): the user picks the treatment (ADR 0001).
 
+**Settlement group**:
+The set of posting lines that reconcile together under one recipe. State is the latest `settlement_group_states` row: draft, reconciled, or dissolved. A draft names observations or an expected slot and holds no postings (INV-006). A group reconciles only in the commit that links its lines, and only when every clearing account in the group nets to zero per currency (INV-008, AT-030). A posting line belongs to at most one group, ever (ADR 0006). Dissolving a reconciled group reverses every leg and puts each reposted observed leg in a new reconciled group. _Avoid_: "clearing entry" for a missing counterpart. _Synthetic_: a card payoff's checking withdrawal and card credit are one reconciled group; a missing card credit stays a draft with an expected slot and posts nothing.
+
 **Expected movement**:
 A movement a recipe says must exist in another account (e.g. HSA receipt for a payroll deduction) that has not been observed. Shown as an unreviewed (draft) register item in its own uncommitted group until its counterpart exists; never parked in committed clearing (ADR 0006).
 
@@ -288,6 +291,7 @@ Paystub checks use the Current Period column only: earnings add up to gross, gro
 This is where terms belong. The definitions stay above until the move after U22 (ADR 0010, decided item 3).
 
 - **Line**: the same thing as **Posting** (a `journal_postings` row). The kernel stages an event and its lines only (ADR 0011).
+- **Settlement group**: settlement and reconciliation. Code is `accounting-kernel` `v2/settlement.rs`. The commit validator that seals a group is `v2/validator.rs` (ledger core).
 - **Observation link** (`posting_observations`), **Observation**, **Feed**, **Hint feed**, **Hint join**, **Void**, **Origin**, **Evidence** and **evidence (file) link** (`evidence_links`): observation import context. These are not kernel concepts. The hint role is the feed id in `accounts.toml`, not a kernel column. The hint join is computed on read and is not stored. **Occurred date** and **Posted date** are parts of the shared **Dates** entry (#88). Observation import stores them as columns and does not own them.
 - **Source evidence**, **Extracted statement**, **Heading map**, **Unmapped heading**, **Pass-through service**, **Paystub evidence**, **Label map**, **Current Period vs. YTD**: source-evidence context (ADR 0016; docs/contexts/source-evidence/INTERFACE.md). Pass-through service moved here from observation import because the statement reader is what detects it.
 - **Derived opening**, **Statement chain**, **Balance mismatch**, **Coverage gap**: ledger core. The code is `accounting-kernel` `v2/chain.rs` (ADR 0014); source evidence only supplies the closing and the file's net movement.

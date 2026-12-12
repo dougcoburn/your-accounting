@@ -6,18 +6,22 @@
 //! clock and id source injected at `open`. An identical recipe retry returns
 //! the existing event id and stages nothing. `correct_event` writes the
 //! reversal, sets `superseded_by` once, then writes the replacement, then asks
-//! each participant to re-link. `doctor` runs the ledger-core checks and any
-//! checks a context registered. It does not repair rows and it does not clear
-//! a freeze.
+//! each participant to re-link. `commit` runs the commit validator (U19) before
+//! participant `validate` and before the `commits` row. Settlement groups
+//! (U26) are drafted, reconciled, and dissolved in that same transaction.
+//! `doctor` runs the ledger-core checks and any checks a context registered.
+//! It does not repair rows and it does not clear a freeze.
 
 mod chain;
 mod contexts;
 mod doctor;
 mod error;
 mod participant;
+mod settlement;
 mod sqlmap;
 mod store;
 mod types;
+mod validator;
 
 pub use chain::{
     date_gap, days_apart, is_adjacent, AccountChain, AccountIssue, ChainStatement, CoverageGap,
@@ -40,6 +44,7 @@ pub use participant::{
     CommitStagedSet, ContextParticipant, ContextTx, KernelStaged, ParticipantPayload,
     ParticipantPayloads, StageOp, StageOutcome, StagedContextRow, StagedKernelEvent,
 };
+pub use settlement::{DraftGroup, GroupMember, ReconcileGroup};
 pub use store::{
     CommitInfo, CommitResult, CounterpartExpectation, DoctorReport, EntityRow, FinancialAccountRow,
     FreezeOutcome, Kernel, LedgerAccountRow, LiveObservation, NewEntity, NewEvent,
@@ -51,6 +56,7 @@ pub use types::{
     is_ulid, AccountType, Clock, FinancialKind, FixedClock, IdSource, LedgerKind, PartyLabel,
     ReferenceKind, SequenceIds, Side, TrackingMode,
 };
+pub use validator::{ClosedMonthCheck, MonthsOpen};
 
 #[cfg(test)]
 mod tests;
