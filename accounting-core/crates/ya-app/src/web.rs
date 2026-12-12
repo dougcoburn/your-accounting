@@ -158,6 +158,9 @@ impl App {
             (false, ["e", slug, "review", "run"]) => self.review_run(slug, &request.query, None),
             (true, ["e", slug, "review", "commit"]) => self.review_commit(slug, request),
             (true, ["e", slug, "review", "clear"]) => self.review_clear(slug, request),
+            (true, ["e", slug, "review", "paycheck-setup"]) => {
+                self.review_paycheck_setup(slug, request)
+            }
             (true, ["e", slug, "review", "void"]) => self.review_void(slug, request),
             (true, ["e", slug, "review", "categories"]) => self.review_add_category(slug, request),
             (true, ["e", slug, "review", "run"]) => self.review_run_summary(slug, request),
@@ -520,7 +523,7 @@ business. Each entity gets its own database. You can add more entities later.</p
         month: &str,
     ) -> Result<(RegisteredEntity, Kernel, review::ReviewBoard), AppError> {
         let (entity, kernel) = self.entity_kernel(slug)?;
-        let board = review::load(&kernel, &self.hint_feed_ids(), Some(month))?;
+        let board = review::load(&kernel, &self.hint_feed_ids(), &self.stubs()?, Some(month))?;
         Ok((entity, kernel, board))
     }
 
@@ -553,7 +556,13 @@ business. Each entity gets its own database. You can add more entities later.</p
             ));
         };
         let category = review_page::clean_token(field(&q, "category"));
-        let preview = review::preview(&kernel, &self.hint_feed_ids(), group, category.as_deref())?;
+        let preview = review::preview(
+            &kernel,
+            &self.hint_feed_ids(),
+            &self.stubs()?,
+            group,
+            category.as_deref(),
+        )?;
         let categories = match review::category_type(&group.recipe_id) {
             Some(wanted) => review::categories(&kernel, wanted)?,
             None => Vec::new(),
@@ -605,6 +614,7 @@ business. Each entity gets its own database. You can add more entities later.</p
         match review::commit_group(
             &mut kernel,
             &self.hint_feed_ids(),
+            &self.stubs()?,
             &parsed.key,
             parsed.category.as_deref(),
             parsed.rev,
@@ -629,6 +639,28 @@ business. Each entity gets its own database. You can add more entities later.</p
         }
     }
 
+    fn stubs(&self) -> Result<Vec<crate::paycheck::StubInput>, AppError> {
+        crate::paycheck::load_stubs(&self.books())
+    }
+
+    fn review_paycheck_setup(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, mut kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_group_form(&form) {
+            Ok(parsed) => parsed,
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let done = match review::setup_paycheck(&mut kernel, parsed.rev) {
+            Ok(_) => "paycheck_ready",
+            Err(err) => err.code,
+        };
+        Ok(Self::review_back_group(
+            &entity.slug,
+            parsed.month.as_deref(),
+            &[("key", &parsed.key), ("done", done)],
+        ))
+    }
+
     fn review_clear(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
         let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
         let (entity, mut kernel) = self.entity_kernel(slug)?;
@@ -637,7 +669,13 @@ business. Each entity gets its own database. You can add more entities later.</p
             Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
         };
         let month = parsed.month.as_deref();
-        match review::clear_recipe(&mut kernel, &self.hint_feed_ids(), &parsed.key, parsed.rev) {
+        match review::clear_recipe(
+            &mut kernel,
+            &self.hint_feed_ids(),
+            &self.stubs()?,
+            &parsed.key,
+            parsed.rev,
+        ) {
             Ok(()) => Ok(Self::review_back(
                 &entity.slug,
                 month,
@@ -769,8 +807,13 @@ business. Each entity gets its own database. You can add more entities later.</p
             }
             Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
         };
-        let outcome =
-            review::commit_run(&mut kernel, &self.hint_feed_ids(), &parsed.keys, parsed.rev)?;
+        let outcome = review::commit_run(
+            &mut kernel,
+            &self.hint_feed_ids(),
+            &self.stubs()?,
+            &parsed.keys,
+            parsed.rev,
+        )?;
         let count = outcome.committed.to_string();
         Ok(Self::review_back(
             &entity.slug,
@@ -1912,7 +1955,7 @@ fn paystubs_table(files: &[PaystubFile]) -> String {
         }
     }
     format!(
-        "<section><h2>Paystubs</h2><p class=\"muted\">Earnings statements need no account mapping. They are stored as evidence; posting through the paycheck recipe is not built yet. Unmapped labels go in <code>local-data/local/paystub-labels.toml</code>.</p>\
+        "<section><h2>Paystubs</h2><p class=\"muted\">Earnings statements need no account mapping. They are stored as evidence; commit each paycheck from the Review page. Unmapped labels go in <code>local-data/local/paystub-labels.toml</code>.</p>\
 <table><tr><th>File</th><th>Pay date</th><th>Net pay</th><th>Result</th><th>Deposits</th><th>Checks</th></tr>{rows}</table></section>"
     )
 }

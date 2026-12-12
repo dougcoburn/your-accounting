@@ -13,12 +13,21 @@
 //! category can supply, so a category recipe is at most T3 until saved rules
 //! exist (plan section 5). Monarch hints are evidence on the Why line and never
 //! set the tier alone.
+//!
+//! Paychecks (slice 7b): each stored paystub whose deposit legs land in the
+//! entity is one Suggested paycheck group (crate::paycheck). It is T2 when
+//! every net-pay leg matched a deposit by last 4, amount and window, else T3.
+//! Its deposit observations are not offered to other recipes. Commit writes the
+//! whole gross-to-net change set through commit_recipe with a stable settlement
+//! instance id, so one paystub commits once. Paychecks are not simple, so they
+//! never join a Commit run.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use accounting_kernel::v2::{
-    hint_join, is_ulid, match_observations, review_command_facts, substate, AccountType, Code,
-    Error, Kernel, LedgerKind, MatchObservation, NewLedgerAccount, Side, HINT_JOIN_WINDOW_DAYS,
+    hint_join, is_ulid, match_observations, recipe_instance_ids, review_command_facts, substate,
+    AccountType, Code, Error, Kernel, LedgerKind, MatchObservation, NewLedgerAccount, Side,
+    HINT_JOIN_WINDOW_DAYS,
 };
 use accounting_recipes::v2::{
     commit_recipe, contract, expand_card_payoff, expand_card_purchase, expand_dividend,
@@ -28,6 +37,7 @@ use accounting_recipes::v2::{
 };
 
 use crate::error::AppError;
+use crate::paycheck::{self, StubInput};
 use crate::worklist::{in_month, is_month, load_parts, WorklistReport};
 
 /// Deterministic evidence level of a suggestion. T4 is the Unassigned lane, not a group.
@@ -75,6 +85,8 @@ pub enum GroupKey {
     },
     Draft(String),
     Reconciled(String),
+    /// A stored paystub's paycheck occurrence, by its settlement instance id.
+    Paycheck(String),
 }
 
 impl GroupKey {
@@ -104,6 +116,7 @@ impl GroupKey {
             "r" if rest.len() == 1 && is_ulid(rest[0]) => {
                 Some(Self::Reconciled(rest[0].to_string()))
             }
+            "p" if rest.len() == 1 && is_ulid(rest[0]) => Some(Self::Paycheck(rest[0].to_string())),
             _ => None,
         }
     }
@@ -116,6 +129,7 @@ impl GroupKey {
             } => format!("s.{recipe_id}.{}", observation_ids.join(".")),
             Self::Draft(id) => format!("d.{id}"),
             Self::Reconciled(id) => format!("r.{id}"),
+            Self::Paycheck(id) => format!("p.{id}"),
         }
     }
 }
@@ -326,10 +340,17 @@ fn bare(id: &str, date: &str) -> ReviewMember {
 pub fn load(
     kernel: &Kernel,
     hint_feed_ids: &[String],
+    stubs: &[StubInput],
     month: Option<&str>,
 ) -> Result<ReviewBoard, AppError> {
     let month = month.map(str::trim).filter(|value| is_month(value));
     let parts = load_parts(kernel, hint_feed_ids, month)?;
+    let free = free_observations(&parts);
+    let paychecks = paycheck_groups(kernel, stubs, &free)?;
+    let claimed: BTreeSet<String> = paychecks
+        .iter()
+        .flat_map(|group| group.members.iter().map(|m| m.observation_id.clone()))
+        .collect();
     let join = hint_join(kernel, hint_feed_ids, HINT_JOIN_WINDOW_DAYS)?;
     let joined: BTreeSet<&str> = join
         .joined
@@ -386,7 +407,11 @@ pub fn load(
     };
 
     let mut groups = Vec::new();
-    for suggestion in &parts.suggestions {
+    for suggestion in parts
+        .suggestions
+        .iter()
+        .filter(|s| !s.observation_ids.iter().any(|id| claimed.contains(id)))
+    {
         let mut why = suggestion.why.clone();
         if suggestion
             .observation_ids
@@ -464,12 +489,16 @@ pub fn load(
             expected_roles: Vec::new(),
         });
     }
+    groups.extend(paychecks);
     groups.retain(|group| match month {
         None => true,
-        Some(month) => group
-            .members
-            .iter()
-            .any(|m| in_month(&m.occurred_date, month)),
+        Some(month) => {
+            in_month(&group.occurred_date, month)
+                || group
+                    .members
+                    .iter()
+                    .any(|m| in_month(&m.occurred_date, month))
+        }
     });
     groups.sort_by(|a, b| {
         let rank = |g: &ReviewGroup| g.tier.map(|t| t as u8).unwrap_or(9);
@@ -516,6 +545,8 @@ pub fn find<'a>(board: &'a ReviewBoard, key: &str) -> Option<&'a ReviewGroup> {
 /// One journal line for the preview. Names are ledger account names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewLine {
+    /// The settlement group's role (paycheck lines: net_pay, tax_federal, ...); empty otherwise.
+    pub group: String,
     pub account_name: String,
     pub side: &'static str,
     pub amount_minor: i64,
@@ -648,6 +679,7 @@ fn side_code(side: Side) -> &'static str {
 pub fn preview(
     kernel: &Kernel,
     hint_feed_ids: &[String],
+    stubs: &[StubInput],
     group: &ReviewGroup,
     category_id: Option<&str>,
 ) -> Result<Preview, AppError> {
@@ -672,6 +704,7 @@ pub fn preview(
         {
             for line in &event.lines {
                 lines.push(PreviewLine {
+                    group: String::new(),
                     account_name: name(&line.ledger_account_id)?,
                     side: if line.side == "debit" {
                         "debit"
@@ -688,6 +721,13 @@ pub fn preview(
     if group.substate == Some("blocked") {
         return Ok(Preview::Missing("blocked"));
     }
+    if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
+        let set = match paycheck_set(kernel, hint_feed_ids, stubs, &instance) {
+            Ok(set) => set,
+            Err(err) => return Ok(Preview::Missing(err.code)),
+        };
+        return planned_lines(kernel, &set).map(Preview::Lines);
+    }
     let category = match category_account(kernel, &group.recipe_id, category_id) {
         Ok(category) => category,
         Err(err) => return Ok(Preview::Missing(err.code)),
@@ -700,18 +740,145 @@ pub fn preview(
         Ok(set) => set,
         Err(err) => return Ok(Preview::Missing(err.code)),
     };
+    planned_lines(kernel, &set).map(Preview::Lines)
+}
+
+/// The postings of every group a change set would reconcile, by group role.
+fn planned_lines(kernel: &Kernel, set: &ChangeSet) -> Result<Vec<PreviewLine>, AppError> {
     let mut lines = Vec::new();
     for planned in &set.groups {
         for posting in &planned.postings {
             lines.push(PreviewLine {
-                account_name: name(&posting.ledger_account_id)?,
+                group: planned.role.clone(),
+                account_name: kernel
+                    .ledger_account(&posting.ledger_account_id)?
+                    .map(|row| row.name)
+                    .unwrap_or_else(|| posting.ledger_account_id.clone()),
                 side: side_code(posting.side),
                 amount_minor: posting.amount_minor,
                 currency: posting.currency.clone(),
             });
         }
     }
-    Ok(Preview::Lines(lines))
+    Ok(lines)
+}
+
+/// Unreviewed, non-voided observations: what a new interpretation may use.
+fn free_observations(parts: &crate::worklist::WorklistParts) -> Vec<MatchObservation> {
+    let unreviewed: BTreeSet<&str> = parts
+        .facts
+        .observations
+        .iter()
+        .filter(|row| !row.voided && row.review_state.as_deref() == Some("unreviewed"))
+        .map(|row| row.id.as_str())
+        .collect();
+    parts
+        .matched
+        .iter()
+        .filter(|row| unreviewed.contains(row.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// One Suggested paycheck group per stored stub that lands in this entity and
+/// has not been committed. A stub that cannot compile (unmapped label, missing
+/// categories) is still listed, flagged, so it blocks visibly.
+fn paycheck_groups(
+    kernel: &Kernel,
+    stubs: &[StubInput],
+    free: &[MatchObservation],
+) -> Result<Vec<ReviewGroup>, AppError> {
+    if stubs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let accounts = paycheck::entity_accounts(kernel)?;
+    let committed: BTreeSet<String> = recipe_instance_ids(kernel, PAYCHECK)?.into_iter().collect();
+    let by_id: BTreeMap<&str, &MatchObservation> =
+        free.iter().map(|row| (row.id.as_str(), row)).collect();
+    let mut out = Vec::new();
+    for stub in stubs
+        .iter()
+        .filter(|stub| paycheck::belongs(stub, &accounts))
+    {
+        let instance = paycheck::instance_id(&stub.identity);
+        if committed.contains(&instance) {
+            continue;
+        }
+        let mut group = ReviewGroup {
+            key: GroupKey::Paycheck(instance).format(),
+            kind: GroupKind::Suggested,
+            recipe_id: PAYCHECK.to_string(),
+            tier: Some(Tier::T3),
+            why: vec!["paystub"],
+            substate: None,
+            flags: Vec::new(),
+            members: Vec::new(),
+            expected_roles: Vec::new(),
+            occurred_date: stub.pay_date.clone(),
+        };
+        let compiled = match paycheck::compile_for(kernel, stub, free) {
+            Ok(set) => Ok(paycheck::claim(&set)),
+            Err("paycheck_setup") => {
+                group.flags.push("paycheck_setup");
+                paycheck::claim_before_setup(kernel, stub, free).ok_or("paycheck_setup")
+            }
+            Err(code) => Err(code),
+        };
+        match compiled {
+            Ok(claim) => {
+                if claim.net_matched {
+                    group.tier = Some(Tier::T2);
+                    group.why = vec!["paystub", "amount", "account_last4", "window"];
+                }
+                if !claim.expected.is_empty() {
+                    group.flags.push("expected_slot");
+                }
+                group.members = claim
+                    .members
+                    .iter()
+                    .filter_map(|id| by_id.get(id.as_str()).map(|row| member_of(row)))
+                    .collect();
+                group.expected_roles = claim.expected;
+            }
+            Err(code) => {
+                if !group.flags.contains(&code) {
+                    group.flags.push(code);
+                }
+            }
+        }
+        out.push(group);
+    }
+    Ok(out)
+}
+
+fn paycheck_set(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    stubs: &[StubInput],
+    instance: &str,
+) -> Result<ChangeSet, AppError> {
+    if recipe_instance_ids(kernel, PAYCHECK)?
+        .iter()
+        .any(|id| id == instance)
+    {
+        return Err(AppError::new(
+            "reconciled",
+            "this paycheck is already committed",
+        ));
+    }
+    let stub = stubs
+        .iter()
+        .find(|stub| paycheck::instance_id(&stub.identity) == instance)
+        .ok_or_else(|| AppError::new("gone", "that paystub is no longer stored"))?;
+    let parts = load_parts(kernel, hint_feed_ids, None)?;
+    let free = free_observations(&parts);
+    paycheck::compile_for(kernel, stub, &free)
+        .map_err(|code| AppError::new(code, format!("code={code}")))
+}
+
+/// Create the paycheck categories (Wages, Payroll taxes, ...) that are missing.
+pub fn setup_paycheck(kernel: &mut Kernel, expected_revision: i64) -> Result<usize, AppError> {
+    paycheck::ensure_categories(kernel, expected_revision)
 }
 
 fn kernel_err(err: Error) -> AppError {
@@ -727,6 +894,7 @@ fn kernel_err(err: Error) -> AppError {
 fn commit_found(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
+    stubs: &[StubInput],
     group: &ReviewGroup,
     category_id: Option<&str>,
     expected_revision: i64,
@@ -739,6 +907,11 @@ fn commit_found(
             }
         }
         GroupKind::Suggested => {}
+    }
+    if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
+        let set = paycheck_set(kernel, hint_feed_ids, stubs, &instance)?;
+        commit_recipe(kernel, expected_revision, &set).map_err(kernel_err)?;
+        return Ok(());
     }
     let category = category_account(kernel, &group.recipe_id, category_id)?;
     let legs = legs(kernel, hint_feed_ids, group)?;
@@ -760,11 +933,12 @@ fn commit_found(
 pub fn commit_group(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
+    stubs: &[StubInput],
     key: &str,
     category_id: Option<&str>,
     expected_revision: i64,
 ) -> Result<(), AppError> {
-    let board = load(kernel, hint_feed_ids, None)?;
+    let board = load(kernel, hint_feed_ids, stubs, None)?;
     if board.revision != expected_revision {
         return Err(AppError::new(
             "stale_revision",
@@ -777,6 +951,7 @@ pub fn commit_group(
     commit_found(
         kernel,
         hint_feed_ids,
+        stubs,
         &group,
         category_id,
         expected_revision,
@@ -787,6 +962,7 @@ pub fn commit_group(
 pub fn clear_recipe(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
+    stubs: &[StubInput],
     key: &str,
     expected_revision: i64,
 ) -> Result<(), AppError> {
@@ -796,7 +972,7 @@ pub fn clear_recipe(
             "only an Interpreted draft can be cleared",
         ));
     };
-    let board = load(kernel, hint_feed_ids, None)?;
+    let board = load(kernel, hint_feed_ids, stubs, None)?;
     if find(&board, key).is_none() {
         return Err(AppError::new(
             "gone",
@@ -870,6 +1046,7 @@ pub struct RunOutcome {
 pub fn commit_run(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
+    stubs: &[StubInput],
     keys: &[String],
     expected_revision: i64,
 ) -> Result<RunOutcome, AppError> {
@@ -882,12 +1059,12 @@ pub fn commit_run(
     let mut committed = 0;
     let mut revision = expected_revision;
     for key in keys {
-        let board = load(kernel, hint_feed_ids, None)?;
+        let board = load(kernel, hint_feed_ids, stubs, None)?;
         let refused = match find(&board, key) {
             None => Some("gone"),
             Some(group) => match run_exclusion(group) {
                 Some(reason) => Some(reason),
-                None => commit_found(kernel, hint_feed_ids, &group.clone(), None, revision)
+                None => commit_found(kernel, hint_feed_ids, stubs, &group.clone(), None, revision)
                     .err()
                     .map(|err| err.code),
             },

@@ -35,6 +35,7 @@ pub mod institutions;
 pub mod intake;
 pub mod mcp;
 pub mod multipart;
+pub mod paycheck; // slice 7b: paystub to paycheck settlement groups
 pub mod paystub_json;
 pub mod paystubs;
 pub mod registry;
