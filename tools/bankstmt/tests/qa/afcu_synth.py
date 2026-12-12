@@ -170,6 +170,7 @@ def build(
     stmt_date: date = date(2026, 6, 2),
     extra_summary: list[tuple[str, str]] | None = None,
     totals: dict[str, Decimal | None] | None = None,
+    member: str = "0000",
 ) -> list[Line]:
     """Lines of a synthetic statement; deposit blocks go left, card/loan right."""
     b = _B()
@@ -177,7 +178,7 @@ def build(
     b.text("P.O.Box1,Faketown,ZZ00000")
     b.text(f"12345 1 Statement Date: {stmt_date:%B} {stmt_date.day}, {stmt_date.year}")
     b.text("#ABC1")
-    b.text("#ABC1# " + "Account" + " Number: " + "X" * 6 + "0000")  # split: privacy guard
+    b.text("#ABC1# " + "Account" + " Number: " + "X" * 6 + member)  # split: privacy guard
     b.text("FAKE MEMBER")
     b.text("1 NOWHERE LANE")
     b.text("Page Number 1 of 3")

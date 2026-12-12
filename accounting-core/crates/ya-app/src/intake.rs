@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use accounting_kernel::v2::{AccountIssue, CoverageGap, Kernel};
+use accounting_kernel::v2::{AccountIssue, CoverageGap};
 use statement_adapter::{
     error_column, extract_statement_files, is_placeholder_key, preview_statement_sections,
     statement_sections, AccountBinding, ImportConfig, ImportPreview, ImportRequest,
@@ -22,7 +22,10 @@ use crate::accounts::{create_account, suggested_kind, AccountForm, CreatedAccoun
 use crate::error::AppError;
 use crate::institutions::institution_for;
 use crate::registry::RegisteredEntity;
-use crate::routing::{import_routed, pass_through_sections, row_entity, RoutedFile};
+use crate::routing::{
+    account_home_problem, import_routed, locate_account, pass_through_sections, row_entity,
+    stale_entity_note, AccountHome, KernelCache, RoutedFile,
+};
 use crate::service::{Books, Mapping};
 
 /// Most files one scan or import walks. A larger folder is refused rather
@@ -319,6 +322,9 @@ pub struct ScannedSection {
     /// The mapped account's coverage gaps this section's period overlaps:
     /// importing it fills or narrows them.
     pub fills_gaps: Vec<CoverageGap>,
+    /// Set when the mapping row names a stale entity and the scan followed
+    /// the account to the entity that holds it.
+    pub mapping_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -420,7 +426,7 @@ pub fn scan(
     let (config, has_config) = reading_config(books)?;
     let registry = books.registry()?;
     let entities = registry.list()?;
-    let mut kernels: HashMap<String, Result<(RegisteredEntity, Kernel), AppError>> = HashMap::new();
+    let mut kernels: KernelCache = HashMap::new();
     let jsons = extract_all(books, &config, files, command)?;
     let ignored = registry.ignored_headings()?;
     let mut out = Vec::with_capacity(files.len());
@@ -478,6 +484,7 @@ pub fn scan(
                 state: ImportState::NotChecked,
                 open_issues: Vec::new(),
                 fills_gaps: Vec::new(),
+                mapping_note: None,
             };
             let row = match mapping {
                 Mapping::Unmapped => {
@@ -503,12 +510,45 @@ pub fn scan(
             let opened = kernels
                 .entry(slug.clone())
                 .or_insert_with(|| registry.open_checked(&slug));
-            let (entity, kernel) = match opened {
-                Ok((entity, kernel)) => (entity.clone(), &*kernel),
-                Err(err) => {
+            if let Err(err) = opened {
+                result.target = SectionTarget::Broken {
+                    column: "entity".to_string(),
+                    message: format!("entity {slug}: {}", err.message),
+                };
+                scanned.sections.push(result);
+                continue;
+            }
+            let home = locate_account(
+                &registry,
+                &mut kernels,
+                &entities,
+                &slug,
+                &row.financial_account_id,
+            );
+            if let Some(message) = account_home_problem(&home, &slug, &row.financial_account_id) {
+                result.target = SectionTarget::Broken {
+                    column: "account".to_string(),
+                    message,
+                };
+                scanned.sections.push(result);
+                continue;
+            }
+            let slug = match home {
+                AccountHome::Elsewhere(actual) => {
+                    result.mapping_note = Some(format!(
+                        "{}; importing routes it there and rewrites the row",
+                        stale_entity_note(&slug, &actual)
+                    ));
+                    actual
+                }
+                _ => slug,
+            };
+            let (entity, kernel) = match kernels.get(&slug) {
+                Some(Ok((entity, kernel))) => (entity.clone(), kernel),
+                _ => {
                     result.target = SectionTarget::Broken {
                         column: "entity".to_string(),
-                        message: format!("entity {slug}: {}", err.message),
+                        message: format!("entity {slug} could not be opened"),
                     };
                     scanned.sections.push(result);
                     continue;
@@ -519,7 +559,10 @@ pub fn scan(
                 _ => {
                     result.target = SectionTarget::Broken {
                         column: "account".to_string(),
-                        message: "the mapped financial account is not in that entity".to_string(),
+                        message: format!(
+                            "the mapped financial account {} could not be read in entity {slug}",
+                            row.financial_account_id
+                        ),
                     };
                     scanned.sections.push(result);
                     continue;

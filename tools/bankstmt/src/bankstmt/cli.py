@@ -40,12 +40,13 @@ from bankstmt.output import (
 from bankstmt.parsers import afcu, chase_card, chase_consumer, registry
 from bankstmt.parsers.afcu_tokens import within_card_lag
 from bankstmt.parsers.chase_business import ParseError, parse_lines
+from bankstmt.parsers.common import mdy
 from bankstmt.pdf import require_text_layer
 from bankstmt.reconcile import LOAN_PATH_VERIFIED, ReconciliationError, reconcile_exit_code
 from bankstmt.schema import schema_errors
 from bankstmt.verified import is_verified
 from bankstmt.verify import OracleError, compare_report, is_card_qfx, read_oracle
-from bankstmt.words import extract_lines
+from bankstmt.words import Line, extract_lines
 
 EXIT_USAGE = 1
 log = logging.getLogger("bankstmt")
@@ -101,6 +102,16 @@ def _err(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)
 
 
+def _note_printed_dates(lines: Sequence[Line]) -> None:
+    """``note: printed dates A..B``: earliest and latest full date on page 1, so a
+    refused file can be placed in time (dates only, never row text or amounts)."""
+    days = sorted(
+        d for ln in lines if ln.page == 0 for w in ln.words if (d := mdy(w.text)) is not None
+    )
+    if days:
+        print(f"note: printed dates {days[0].isoformat()}..{days[-1].isoformat()}", file=sys.stderr)
+
+
 def _not_implemented(command: str) -> int:
     _err(f"{command}: not implemented")
     return EXIT_UNSUPPORTED
@@ -132,6 +143,7 @@ def _parse_pdf(pdf: str, debug: bool) -> Statement | int:
             lines = extract_lines(pdf, dedupe=True)
     except UnsupportedLayoutError as exc:
         _err(str(exc))
+        _note_printed_dates(lines)
         return EXIT_UNSUPPORTED
     if debug:
         print(f"layout: {layout}", file=sys.stderr)
@@ -150,6 +162,7 @@ def _parse_pdf(pdf: str, debug: bool) -> Statement | int:
         stmt: Statement = parsers[layout](lines)
     except (ParseError, UnmappedHeadingError, AccountsFileError) as exc:
         _err(str(exc))  # section/line index, or a heading name: never row text or amounts
+        _note_printed_dates(lines)
         return EXIT_UNSUPPORTED
     except ReconciliationError as exc:  # parse-time cross-checks (check + index only)
         for f in exc.failures:
@@ -157,6 +170,7 @@ def _parse_pdf(pdf: str, debug: bool) -> Statement | int:
         return EXIT_RECONCILIATION_FAILED
     except Exception as exc:  # safety net: never a traceback with statement text
         _err(f"parse: internal error ({type(exc).__name__})")
+        _note_printed_dates(lines)
         return EXIT_UNSUPPORTED
     if not LOAN_PATH_VERIFIED and any(a.account.kind == "loan" for a in stmt.accounts):
         print("warning: loan path is unverified (synthetic tests only)", file=sys.stderr)

@@ -7,6 +7,8 @@ Two entry kinds (docs/spec.md section 4, docs/schema.md ``account_key``)::
 
     [accounts."afcu:share savings"]  # AFCU: heading, case-folded, whitespace collapsed
     key = "savings"                  # the emitted account_key
+    # [accounts."afcu:0001:share savings"] (membership last 4 first) wins over the
+    # plain heading for that membership's statements
     last4 = "0001"                   # optional -> account.number_last4
     bank_id = "999999999"            # optional, export-only
 
@@ -109,10 +111,19 @@ def load_accounts(path: Path = DEFAULT_ACCOUNTS_FILE) -> dict[str, AccountSettin
 
 
 def lookup_heading(
-    settings: dict[str, AccountSettings], bank: str, heading: str
+    settings: dict[str, AccountSettings], bank: str, heading: str, member: str | None = None
 ) -> AccountSettings:
-    """Entry for a printed heading (AFCU parser); unmapped raises (CLI exit 3)."""
-    found = settings.get(heading_ref(bank, heading))
+    """Entry for a printed heading (AFCU parser); unmapped raises (CLI exit 3).
+
+    ``member`` is the membership's printed last 4: ``<bank>:<member>:<heading>``
+    is tried first, so two memberships that print the same heading (both have
+    "Share Savings") can map to separate accounts; ``<bank>:<heading>`` is the
+    fallback. The unmapped message names the plain ref."""
+    found = None
+    if member is not None:
+        found = settings.get(heading_ref(bank, f"{member}:{heading}"))
+    if found is None or found.key is None:
+        found = settings.get(heading_ref(bank, heading))
     if found is None or found.key is None:
         raise UnmappedHeadingError(bank, normalize_heading(heading))
     return found

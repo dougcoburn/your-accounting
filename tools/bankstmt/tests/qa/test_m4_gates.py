@@ -89,12 +89,13 @@ def test_detects_card_layout() -> None:
 @pytest.mark.parametrize(
     "drop",
     [
-        "Merchant Name or Transaction Description",  # table header missing
-        "ACCOUNT ACTIVITY",
-        "Opening/Closing Date",
+        # no activity table and no year-to-date totals (a no-activity month keeps the totals)
+        ("Merchant Name or Transaction Description", "2026 Totals Year-to-Date"),
+        ("Opening/Closing Date",),
+        ("Previous Balance",),
     ],
 )
-def test_lookalike_without_all_anchors_not_card(drop: str) -> None:
+def test_lookalike_without_all_anchors_not_card(drop: tuple[str, ...]) -> None:
     ls = _lines_with(Card(), lambda t: None if t.startswith(drop) else t)
     try:
         assert detect_layout(ls) != CHASE_CREDIT_CARD
@@ -352,8 +353,8 @@ def test_ledgerbal_credit_and_zero(ending: str, want: str) -> None:
 
 def test_trntype_mixed_and_payments_only() -> None:
     # Chase combined credits section: payment and refund rows are both CREDIT.
-    card = Card()
-    card.activity[0].insert(2, ("row", "11/21", "FAKE REFUND", "-0.00"))
+    card = _sum(_sum(Card(), "Payment, Credits", "-$101.00"), "New Balance", "$54.50")
+    card.activity[0].insert(2, ("row", "11/21", "FAKE REFUND", "-1.00"))
     st = _ofx(to_ofx(_doc(card), {})).statements[0]
     assert [t.trntype for t in st.transactions][:2] == ["CREDIT", "CREDIT"]
     assert "PAYMENT" not in {t.trntype for t in st.transactions}

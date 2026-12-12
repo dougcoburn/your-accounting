@@ -138,6 +138,7 @@ def test_production_registry_hook_is_empty() -> None:
         "paypal.account",
         "phh.mortgage",
         "mrcooper.mortgage",
+        "mrcooper.rocket",
         "kasteel.owner_statement",
     }
 

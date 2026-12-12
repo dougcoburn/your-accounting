@@ -5,15 +5,17 @@ Layout ``mrcooper.mortgage``. Page 1: "STATEMENT DATE" (value on the next line),
 BALANCE" (values on the next line, same column) and "TRANSACTION ACTIVITY
 (MM/DD/YYYY to MM/DD/YYYY)" whose rows print TOTAL, PRINCIPAL, INTEREST, ESCROW
 and OTHER columns (blank columns omitted, so amounts are assigned to the nearest
-header). Each row's TOTAL must equal its parts. See ``mortgage`` for the
-two-account model.
+header). Each row's TOTAL must equal its parts. Amounts print unsigned: a
+"Reversal" row is negated and a disbursement is paid out of escrow. A row dated
+up to 31 days before the window (a backdated re-application) widens the period.
+See ``mortgage`` for the two-account model.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from bankstmt.model import Period, Statement
@@ -55,24 +57,30 @@ def _below(lines: Sequence[Line], label: str, *, digits: bool = False) -> Decima
     raise ParseError("header", 0, "labelled value not found")
 
 
-def parse_lines(lines: Sequence[Line]) -> Statement:
-    win = [m for ln in lines if (m := _WINDOW.match(ln.text))]
-    if len(win) != 1:
-        raise ParseError("activity", 0, "transaction activity window not found")
-    start, end = mdy(win[0][1]), mdy(win[0][2])
-    if start is None or end is None or start > end:
-        raise ParseError("activity", 0, "invalid activity window")
-    period = Period(start, end)
-    loan_no = _below(lines, "LOAN NUMBER", digits=True)
-    principal_end = _below(lines, "PRINCIPAL BALANCE")
-    escrow_end = _below(lines, "ESCROW BALANCE")
-    assert isinstance(loan_no, str)
-    assert isinstance(principal_end, Decimal) and isinstance(escrow_end, Decimal)
-    head = next(i for i, ln in enumerate(lines) if _WINDOW.match(ln.text))
+_BACKDATE_DAYS = 31  # a reversal/re-application may carry an earlier effective date
+
+
+def signed(desc: str, vals: dict[str, Decimal]) -> dict[str, Decimal]:
+    """Signs for one row. Amounts print unsigned: a "Reversal" undoes a row, and a
+    disbursement (tax, insurance, overage refund) is paid out of escrow."""
+    low = desc.lower()
+    out = dict(vals)
+    if "reversal" in low:
+        out = {c: -v for c, v in out.items()}
+    if "disburs" in low and out["ESCROW"] > 0:
+        out["ESCROW"] = -out["ESCROW"]
+    return out
+
+
+def activity(
+    lines: Sequence[Line], head: int, columns: Sequence[str], start: date, end: date
+) -> list[tuple[date, str, Decimal, Decimal, str]]:
+    """Rows under the activity header at ``head + 1`` (``columns`` as printed)."""
     hdr = lines[head + 1]
-    cols = {w.text: w.x0 for w in hdr.words if w.text in _COLUMNS}
+    cols = {w.text.upper(): w.x0 for w in hdr.words if w.text in columns}
     if set(cols) != set(_COLUMNS):
         raise ParseError("activity", head + 1, "column header not found")
+    window = f"activity window {start.isoformat()}..{end.isoformat()}"
     rows: list[tuple[date, str, Decimal, Decimal, str]] = []
     for i in range(head + 2, len(lines)):
         ln = lines[i]
@@ -81,8 +89,8 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
             if has_amount(ln.words):
                 raise ParseError("activity", i, "amount outside a transaction row")
             break
-        if not start <= day <= end:
-            raise ParseError("activity", i, "row date outside activity window")
+        if not start - timedelta(days=_BACKDATE_DAYS) <= day <= end:
+            raise ParseError("activity", i, f"row date outside {window}")
         vals = {c: Decimal(0) for c in _COLUMNS}
         desc = []
         for w in ln.words[1:]:
@@ -94,10 +102,31 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
             vals[col] += v
         if vals["TOTAL"] != vals["PRINCIPAL"] + vals["INTEREST"] + vals["ESCROW"] + vals["OTHER"]:
             raise ReconciliationError([ReconciliationFailure(ROW_TOTAL, len(rows))])
+        text = " ".join(desc)
+        vals = signed(text, vals)
         note = (
             f"interest {vals['INTEREST']:.2f}; other {vals['OTHER']:.2f}; total {vals['TOTAL']:.2f}"
         )
-        rows.append((day, " ".join(desc), vals["PRINCIPAL"], vals["ESCROW"], note))
+        rows.append((day, text, vals["PRINCIPAL"], vals["ESCROW"], note))
+    return rows
+
+
+def parse_lines(lines: Sequence[Line]) -> Statement:
+    win = [m for ln in lines if (m := _WINDOW.match(ln.text))]
+    if len(win) != 1:
+        raise ParseError("activity", 0, "transaction activity window not found")
+    start, end = mdy(win[0][1]), mdy(win[0][2])
+    if start is None or end is None or start > end:
+        raise ParseError("activity", 0, "invalid activity window")
+    loan_no = _below(lines, "LOAN NUMBER", digits=True)
+    principal_end = _below(lines, "PRINCIPAL BALANCE")
+    escrow_end = _below(lines, "ESCROW BALANCE")
+    assert isinstance(loan_no, str)
+    assert isinstance(principal_end, Decimal) and isinstance(escrow_end, Decimal)
+    head = next(i for i, ln in enumerate(lines) if _WINDOW.match(ln.text))
+    rows = activity(lines, head, _COLUMNS, start, end)
+    # A backdated row (e.g. a reversal and re-application) widens the period, as PHH does.
+    period = Period(min([start, *(r[0] for r in rows)]), end)
     accts = mortgage.builders(
         "Mr. Cooper mortgage", loan_no[-4:], period, principal_end, escrow_end, rows
     )

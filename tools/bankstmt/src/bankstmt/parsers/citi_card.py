@@ -34,7 +34,8 @@ from bankstmt.words import Line
 LAYOUT_ID = "citi.credit_card"
 BANK = "citi"
 DEDUPE = True
-ANCHORS = ("citicards", "billingperiod:", "accountsummary", "standardpurchases")
+# A month without activity prints no transaction table ("standardpurchases").
+ANCHORS = ("citicards", "billingperiod:", "accountsummary", "newbalanceasof")
 NONE_OF = ("*start*",)
 
 SUMMARY_LABELS = {
@@ -55,6 +56,7 @@ SECTIONS = {
     "interestcharged": "Interest Charged",
 }
 _PERIOD = re.compile(r"^(\d{2}/\d{2}/\d{2})-(\d{2}/\d{2}/\d{2})$")
+_LABELLED_PERIOD = re.compile(r"^billingperiod:(\d{2}/\d{2}/\d{2})-(\d{2}/\d{2}/\d{2})$")
 _LAST4 = re.compile(r"accountnumberendingin:?(\d{4})")
 _TABLE_X_MAX = 400.0  # left column (rewards sidebar starts right of this)
 _MARGIN_X_MIN = 40.0  # drops the margin control number
@@ -63,7 +65,14 @@ _END = re.compile(r"^(\d{4}totalsyear-to-date|interestchargecalculation)$")
 
 
 def _period(lines: Sequence[Line]) -> Period:
+    # Either the range alone on its line, or "Billing Period: <range>" (older print
+    # runs) sharing the line with the right-hand column.
     found = {m.groups() for ln in lines if (m := _PERIOD.match(norm(ln.text)))}
+    found |= {
+        m.groups()
+        for ln in crop(lines, 0.0, _TABLE_X_MAX - 10.0)
+        if (m := _LABELLED_PERIOD.match(norm(ln.text)))
+    }
     if len(found) != 1:
         raise ParseError("header", 0, "billing period not found")
     a, b = found.pop()
@@ -119,7 +128,9 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
     table = crop([ln for ln in lines if ln.page > 0], _MARGIN_X_MIN, _TABLE_X_MAX)
     start = next((i for i, ln in enumerate(table) if norm(ln.text) == _START), None)
     if start is None:
-        raise ParseError("transactions", 0, "table header not found")
+        if any(line.amount for line in acct.summary) or acct.beginning != acct.ending:
+            raise ParseError("transactions", 0, "table header not found")
+        return statement(BANK, LAYOUT_ID, period, [acct])  # no activity this period
     section: str | None = None
     pending: tuple[int, list[str], date, date | None] | None = None  # row awaiting its amount
     last_row = False
@@ -139,7 +150,9 @@ def parse_lines(lines: Sequence[Line]) -> Statement:
         label = (
             norm(" ".join(w.text for w in words[: len(words) - used])) if value is not None else key
         )
-        if label.startswith("total") and label.endswith("forthisperiod"):
+        if key == "datedescriptionamount":
+            continue  # column header repeated inside the Fees/Interest blocks
+        if label.startswith("total") and label.endswith(("forthisperiod", "inthisbillingperiod")):
             if value is not None and section is not None:
                 acct.printed_totals[section] = abs(value)
             last_row = False

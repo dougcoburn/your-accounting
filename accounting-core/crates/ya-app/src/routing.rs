@@ -9,13 +9,14 @@
 //! transactions is a recipe concern, not an import one.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use accounting_kernel::v2::{IssueSync, Kernel};
 use statement_adapter::{
     error_column, extract_statement_files, import_statement_sections, is_placeholder_key,
-    statement_accounts, AccountBinding, ConfigAccount, ImportConfig, ImportRequest,
-    UnmappedHeading, UnsupportedDetail,
+    repoint_config_text, statement_accounts, write_config_text, AccountBinding, ConfigAccount,
+    ImportConfig, ImportRequest, UnmappedHeading, UnsupportedDetail,
 };
 
 use crate::error::AppError;
@@ -59,6 +60,9 @@ pub struct SectionResult {
     /// issues the re-sync opened and cleared, and every open one (ADR 0014).
     /// `None` when not imported or the re-sync could not run.
     pub issues: Option<IssueSync>,
+    /// Set when the mapping row named a stale entity and the section was
+    /// routed to the entity that holds the account.
+    pub mapping_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +129,72 @@ pub fn row_entity(
         .or_else(|| (entities.len() == 1).then(|| entities[0].slug.clone()))
 }
 
+/// Where a mapping row's financial account actually is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountHome {
+    /// In the entity the row names.
+    Named,
+    /// Not in the named entity but in this one (account ids are unique across
+    /// entities, so the account is unambiguous): the row's entity is stale.
+    Elsewhere(String),
+    /// In no entity: deleted, or the row was hand-edited.
+    Missing,
+    /// The named entity could not read it.
+    Unreadable(String),
+}
+
+pub type KernelCache = HashMap<String, Result<(RegisteredEntity, Kernel), AppError>>;
+
+/// Find `financial_account_id`, starting with `slug` (already opened in
+/// `kernels`), then every other registered entity.
+pub fn locate_account(
+    registry: &Registry,
+    kernels: &mut KernelCache,
+    entities: &[RegisteredEntity],
+    slug: &str,
+    financial_account_id: &str,
+) -> AccountHome {
+    if let Some(Ok((_, kernel))) = kernels.get(slug) {
+        match kernel.financial_account(financial_account_id) {
+            Ok(Some(_)) => return AccountHome::Named,
+            Ok(None) => {}
+            Err(err) => return AccountHome::Unreadable(AppError::from(err).message),
+        }
+    }
+    for other in entities.iter().filter(|entity| entity.slug != slug) {
+        let opened = kernels
+            .entry(other.slug.clone())
+            .or_insert_with(|| registry.open_checked(&other.slug));
+        if let Ok((_, kernel)) = opened {
+            if matches!(kernel.financial_account(financial_account_id), Ok(Some(_))) {
+                return AccountHome::Elsewhere(other.slug.clone());
+            }
+        }
+    }
+    AccountHome::Missing
+}
+
+/// The `Broken`/`Failed` message for a row whose account is not usable, or
+/// `None` when the section can go ahead (possibly in another entity).
+pub fn account_home_problem(home: &AccountHome, slug: &str, id: &str) -> Option<String> {
+    match home {
+        AccountHome::Named | AccountHome::Elsewhere(_) => None,
+        AccountHome::Missing => Some(format!(
+            "accounts.toml maps this section to financial account {id} in entity {slug}, but no entity has that account (deleted, or the row was edited); map the section again"
+        )),
+        AccountHome::Unreadable(message) => Some(format!(
+            "entity {slug}: the mapped financial account {id} could not be read: {message}"
+        )),
+    }
+}
+
+/// The note for a row whose entity is stale.
+pub fn stale_entity_note(named: &str, actual: &str) -> String {
+    format!(
+        "accounts.toml names entity {named} for this section, but its account is in entity {actual}; it is routed to {actual}"
+    )
+}
+
 /// Extract every file, then import each account section into its owning
 /// entity's database.
 pub fn import_routed(
@@ -138,7 +208,8 @@ pub fn import_routed(
     let entities = registry.list()?;
     let extracted = extract_statement_files(config, data_dir, paths, command)?;
     let ignored = registry.ignored_headings()?;
-    let mut kernels: HashMap<String, Result<(RegisteredEntity, Kernel), AppError>> = HashMap::new();
+    let mut kernels: KernelCache = HashMap::new();
+    let mut repoint: Vec<(String, String)> = Vec::new();
     let mut out = Vec::with_capacity(extracted.len());
     for file in extracted {
         let mut routed = RoutedFile {
@@ -189,6 +260,7 @@ pub fn import_routed(
                 entity: None,
                 status: SectionStatus::Unmapped,
                 issues: None,
+                mapping_note: None,
             };
             let rows: Vec<&ConfigAccount> = config
                 .account
@@ -215,7 +287,7 @@ pub fn import_routed(
                     continue;
                 }
             };
-            let Some(slug) = row_entity(row, default_entity, &entities) else {
+            let Some(mut slug) = row_entity(row, default_entity, &entities) else {
                 result.status = SectionStatus::Failed {
                     column: "entity".to_string(),
                     message: "this mapping names no entity; add entity = \"<slug>\" to its row"
@@ -227,17 +299,48 @@ pub fn import_routed(
             let opened = kernels
                 .entry(slug.clone())
                 .or_insert_with(|| registry.open_checked(&slug));
-            let (entity, kernel) = match opened {
-                Ok((entity, kernel)) => (entity.clone(), kernel),
-                Err(err) => {
-                    result.status = SectionStatus::Failed {
-                        column: "entity".to_string(),
-                        message: format!("entity {slug}: {}", err.message),
-                    };
-                    routed.sections.push(result);
-                    continue;
+            if let Err(err) = opened {
+                result.status = SectionStatus::Failed {
+                    column: "entity".to_string(),
+                    message: format!("entity {slug}: {}", err.message),
+                };
+                routed.sections.push(result);
+                continue;
+            }
+            let home = locate_account(
+                &registry,
+                &mut kernels,
+                &entities,
+                &slug,
+                &row.financial_account_id,
+            );
+            if let Some(message) = account_home_problem(&home, &slug, &row.financial_account_id) {
+                result.status = SectionStatus::Failed {
+                    column: "account".to_string(),
+                    message,
+                };
+                routed.sections.push(result);
+                continue;
+            }
+            if let AccountHome::Elsewhere(actual) = home {
+                result.mapping_note = Some(stale_entity_note(&slug, &actual));
+                if !repoint
+                    .iter()
+                    .any(|(id, _)| id == &row.financial_account_id)
+                {
+                    repoint.push((row.financial_account_id.clone(), actual.clone()));
                 }
+                slug = actual;
+            }
+            let Some(Ok((entity, kernel))) = kernels.get_mut(&slug) else {
+                result.status = SectionStatus::Failed {
+                    column: "entity".to_string(),
+                    message: format!("entity {slug} could not be opened"),
+                };
+                routed.sections.push(result);
+                continue;
             };
+            let entity = entity.clone();
             result.entity = Some(entity);
             let binding = [AccountBinding {
                 bank: &row.bank,
@@ -288,5 +391,38 @@ pub fn import_routed(
         }
         out.push(routed);
     }
+    drop(kernels);
+    repoint_rows(data_dir, &repoint, &mut out);
     Ok(out)
+}
+
+/// Rewrite stale `entity = ...` on the rows of accounts that were found in
+/// another entity, so the next scan is clean. A failed rewrite is noted on the
+/// affected sections; the imports themselves already went to the right entity.
+fn repoint_rows(data_dir: &Path, repoint: &[(String, String)], out: &mut [RoutedFile]) {
+    let config_path = data_dir.join("accounts.toml");
+    for (id, slug) in repoint {
+        let fixed = fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|text| repoint_config_text(&text, id, slug).ok())
+            .is_some_and(|(text, changed)| {
+                changed == 0 || write_config_text(&config_path, &text).is_ok()
+            });
+        let suffix = if fixed {
+            format!(" (accounts.toml now names {slug})")
+        } else {
+            format!(" (accounts.toml could not be rewritten; set entity = \"{slug}\" on its row)")
+        };
+        for section in out.iter_mut().flat_map(|file| file.sections.iter_mut()) {
+            let routed_here = section
+                .entity
+                .as_ref()
+                .is_some_and(|entity| &entity.slug == slug);
+            if let Some(note) = section.mapping_note.as_mut().filter(|_| routed_here) {
+                if note.ends_with(&format!("it is routed to {slug}")) {
+                    note.push_str(&suffix);
+                }
+            }
+        }
+    }
 }

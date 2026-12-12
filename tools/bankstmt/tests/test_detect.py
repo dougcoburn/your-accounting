@@ -30,6 +30,8 @@ CONSUMER = (
 )
 CREDIT = (
     "Opening/Closing Date 01/01/30 - 01/31/30",
+    "Previous Balance $1.00",
+    "New Balance $1.00",
     "ACCOUNT ACTIVITY",
     "Date of Transaction Merchant Name or Transaction Description $ Amount",
 )

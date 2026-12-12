@@ -175,6 +175,7 @@ _PROSE_ANCHORS = (
     ("Average Daily Balance:", "average_daily_balance"),
     ("Daily Balance:", "daily_balance"),
 )
+_PERCENT = re.compile(r"\d*\.\d+%")
 _PROSE_AMOUNT_LINES = (
     re.compile(r"^up to \$[\d,]+\.\d\d\.$"),
     re.compile(r"^payment \d+ month\(s\) [\d,]+\.\d\d$"),
@@ -416,6 +417,13 @@ def _heading_positions(lines: Sequence[tuple[int, Line]]) -> set[int]:
     }
 
 
+def prose_has_amount(text: str) -> bool:
+    """A money amount in a notice paragraph (rates such as "4.49%" are not amounts)."""
+    if not AMOUNTISH.search(_PERCENT.sub("", text)):
+        return False
+    return not any(rx.match(text) for rx in _PROSE_AMOUNT_LINES)
+
+
 def _is_structural(t: str) -> bool:
     return bool(
         t in HEADERS
@@ -584,7 +592,7 @@ def split_blocks(lines: Sequence[Line]) -> RawStatement:
                 pt = _text(body[p][1])
                 if _is_structural(pt):
                     break
-                if AMOUNTISH.search(pt) and not any(rx.match(pt) for rx in _PROSE_AMOUNT_LINES):
+                if prose_has_amount(pt):
                     raise ParseError(name, body[p][0], "amount in prose")
                 p += 1
             continue
@@ -705,6 +713,10 @@ def _transactions(block: RawBlock, rows: Sequence[RawRow]) -> tuple[Transaction,
 
         amount = require_amount(r.cells["amount"][0], "rows", r.line_index)
         balance = require_amount(r.cells["balance"][0], "rows", r.line_index)
+        if amount == 0:
+            # A zero row (e.g. a card's "INTEREST CHARGE 0.00" line) moves no money
+            # and leaves the running balance unchanged; it is not a transaction.
+            continue
         transaction_date: date | None = None
         if kind == "card":
             posted = d("effective_date")  # card posting date; may precede the period start
@@ -850,6 +862,22 @@ def _terms(b: RawBlock) -> tuple[tuple[str, str], ...] | None:
     return tuple(sorted(merged.items()))
 
 
+_MEMBER = re.compile(r"accountnumber:x*(\d{4})")
+
+
+def membership_last4(lines: Sequence[Line]) -> str | None:
+    """Last 4 of the masked membership number on page 1 ("Account Number:
+    XXXXXX1234"); None when absent or not exactly one."""
+    found = {
+        m.group(1)
+        for ln in lines
+        if ln.page == 0
+        for m in [_MEMBER.search("".join(ln.text.split()).lower())]
+        if m
+    }
+    return found.pop() if len(found) == 1 else None
+
+
 def parse_lines(
     lines: Sequence[Line], accounts: Mapping[str, AccountSettings] | None = None
 ) -> Statement:
@@ -867,10 +895,12 @@ def parse_lines(
     fails = _crosscheck(raw, pairs)
     if fails:
         raise ReconciliationError(fails)
+    member = membership_last4(lines)
     out: list[AccountStatement] = []
     for bi, b in enumerate(raw.blocks):
         assert b.columns is not None
-        st = lookup_heading(settings, BANK, b.title)  # unmapped -> UnmappedHeadingError (exit 3)
+        # unmapped -> UnmappedHeadingError (exit 3)
+        st = lookup_heading(settings, BANK, b.title, member)
         assert st.key is not None
         txns = _transactions(b, extract_rows(b))
         out.append(

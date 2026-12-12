@@ -1509,3 +1509,123 @@ fn an_unknown_paystub_label_is_warned_then_mapped() {
     assert!(!stderr.contains("401k"), "no labels on stderr: {stderr}");
     assert!(!stderr.contains("200.00"), "no amounts on stderr: {stderr}");
 }
+
+#[test]
+fn stale_mapping_entity_follows_the_account() {
+    // A mapping row whose entity no longer holds its account (seen after
+    // accounts moved between entities) is routed to the entity that does,
+    // and importing rewrites the row. An id no entity has stays broken with
+    // a message that says so.
+    let tmp = Tmp::new("stale-entity");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("statements");
+    for dir in [&data, &root] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut doc: Value =
+        serde_json::from_slice(&fs::read(fixtures().join("no-last4.json")).unwrap()).unwrap();
+    doc["bank"] = json!("kasteel");
+    doc["layout"] = json!("kasteel.owner_statement");
+    doc["accounts"][0]["account"]["account_key"] = json!("owner-cash");
+    doc["accounts"][0]["account"]["product"] = json!("Owner cash");
+    fs::write(root.join("owner.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "t", "version": "0" }
+        }),
+    );
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    mcp.call("create_entity", json!({ "name": "Person" }));
+    mcp.call("create_entity", json!({ "name": "Rentals" }));
+    let path = root.to_str().unwrap();
+    let scan = mcp.call("scan_statements", json!({ "path": path }));
+    let section = sections(&scan)[0]["section"].clone();
+    let created = mcp.call(
+        "create_account",
+        json!({ "entity": "rentals", "name": "Owner cash", "kind": "checking", "section": section }),
+    );
+    let id = created["account"]["financial_account_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let config = data.join("accounts.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("entity = \"rentals\""), "{text}");
+    fs::write(
+        &config,
+        text.replace("entity = \"rentals\"", "entity = \"person\""),
+    )
+    .unwrap();
+
+    let scan = mcp.call("scan_statements", json!({ "path": path }));
+    let found = sections(&scan)[0].clone();
+    assert_eq!(found["status"], "ready", "{found}");
+    assert_eq!(found["mapped_to"]["entity"], "rentals");
+    let note = found["mapping_note"].as_str().unwrap();
+    assert!(
+        note.contains("entity person") && note.contains("entity rentals"),
+        "{note}"
+    );
+
+    let imported = mcp.call("import_statements", json!({ "path": path }));
+    let first = sections(&imported)[0].clone();
+    assert_eq!(first["status"], "imported", "{first}");
+    assert_eq!(first["entity"], "rentals");
+    assert!(first["mapping_note"]
+        .as_str()
+        .unwrap()
+        .contains("accounts.toml now names rentals"));
+    assert!(fs::read_to_string(&config)
+        .unwrap()
+        .contains("entity = \"rentals\""));
+    let scan = mcp.call("scan_statements", json!({ "path": path }));
+    let clean = sections(&scan)[0].clone();
+    assert_eq!(clean["status"], "already_imported", "{clean}");
+    assert!(clean.get("mapping_note").is_none());
+
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace(&id, "fa_missing0000")).unwrap();
+    let scan = mcp.call("scan_statements", json!({ "path": path }));
+    let broken = sections(&scan)[0].clone();
+    assert_eq!(broken["status"], "mapping_broken", "{broken}");
+    assert!(broken["problem"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no entity has that account"));
+}
+
+#[test]
+fn membership_keyed_heading_ref_is_written_as_given() {
+    // AFCU: "<bank>:<membership last 4>:<heading>" maps one membership's
+    // heading only; the extractor prefers it over the plain heading.
+    let tmp = Tmp::new("member-heading");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("statements");
+    for dir in [&data, &root] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let mapped = mcp.call(
+        "map_heading",
+        json!({
+            "heading_ref": "afcu:1111:Share   Savings",
+            "key": "share-savings-1111",
+            "last4": "1111",
+        }),
+    );
+    assert_eq!(
+        mapped["mapped_heading"]["heading_ref"],
+        "afcu:1111:share savings"
+    );
+    let map = fs::read_to_string(data.join("local/accounts.toml")).unwrap();
+    assert!(
+        map.contains("[accounts.\"afcu:1111:share savings\"]"),
+        "{map}"
+    );
+}

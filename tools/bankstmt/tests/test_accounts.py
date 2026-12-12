@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from bankstmt.accounts import (
+    AccountSettings,
     AccountsFileError,
     UnmappedHeadingError,
     bank_ids,
@@ -18,6 +19,7 @@ from bankstmt.accounts import (
 )
 from bankstmt.cli import main
 from bankstmt.output import build_document, dumps, load_statement
+from bankstmt.parsers import afcu
 from tests.contract_synth import FAKE_BANK_ID, doc_of, multi_statement
 
 AFCU_TOML = """
@@ -113,3 +115,59 @@ def test_export_afcu_bank_id_from_heading_entry(
     assert "skipped card" not in err
     assert "skipped loan Fake HELOC ...fakecu-heloc" in err
     assert "1234567" not in err and "Secret" not in err
+
+
+MEMBER_TOML = """
+[accounts."afcu:share savings"]
+key = "share-savings"
+
+[accounts."afcu:1111:share savings"]
+key = "share-savings-1111"
+last4 = "1111"
+
+[accounts."afcu:2222:share savings"]
+key = "share-savings-2222"
+last4 = "2222"
+"""
+
+
+def test_membership_entry_wins_over_plain_heading(tmp_path: Path) -> None:
+    s = load_accounts(_write(tmp_path, MEMBER_TOML))
+    assert lookup_heading(s, "afcu", "Share Savings", "1111").key == "share-savings-1111"
+    assert lookup_heading(s, "afcu", "Share Savings", "2222").key == "share-savings-2222"
+    # fallback: a membership without its own entry, or no membership read
+    assert lookup_heading(s, "afcu", "Share Savings", "3333").key == "share-savings"
+    assert lookup_heading(s, "afcu", "Share Savings").key == "share-savings"
+
+
+def test_membership_unmapped_names_plain_ref(tmp_path: Path) -> None:
+    s = load_accounts(_write(tmp_path, MEMBER_TOML))
+    with pytest.raises(UnmappedHeadingError) as exc:
+        lookup_heading(s, "afcu", "Fake Checking", "1111")
+    assert '"afcu:fake checking"' in str(exc.value)
+
+
+def test_afcu_membership_separates_share_savings() -> None:
+    from tests.qa import afcu_synth
+
+    accounts = afcu_synth.settings(*afcu_synth.DEFAULT_KEYS)
+    accounts = {
+        **accounts,
+        "afcu:share savings": AccountSettings(key="share-savings"),
+        "afcu:1111:share savings": AccountSettings(key="share-savings-1111", last4="1111"),
+    }
+    got = {}
+    for member in ("1111", "2222"):
+        stmt = afcu.parse_lines(
+            afcu_synth.build(afcu_synth.default_blocks(), member=member), accounts
+        )
+        savings = next(a for a in stmt.accounts if a.account.product == "Share Savings")
+        got[member] = (savings.account.account_key, savings.account.number_last4)
+    assert got == {"1111": ("share-savings-1111", "1111"), "2222": ("share-savings", None)}
+
+
+def test_afcu_membership_read_from_page_one() -> None:
+    from tests.qa import afcu_synth
+
+    lines = afcu_synth.build(afcu_synth.default_blocks(), member="1111")
+    assert afcu.membership_last4(lines) == "1111"

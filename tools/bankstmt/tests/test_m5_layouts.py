@@ -39,6 +39,10 @@ EXPECTED: dict[str, list[tuple[str, str, str, str, int]]] = {
         ("8888", "loan", "150250.00", "150000.00", 1),
         ("8888-escrow", "deposit", "1650.00", "2000.00", 1),
     ],
+    "mrcooper.rocket": [
+        ("7777", "loan", "150250.00", "150000.00", 1),
+        ("7777-escrow", "deposit", "1750.00", "2000.00", 2),
+    ],
     "kasteel.owner_statement": [("kasteel-owner", "deposit", "1000.00", "1100.00", 2)],
 }
 
@@ -52,6 +56,7 @@ TAMPER: dict[str, tuple[str, str]] = {
     "morgan_stanley.client_statement": ("300.00", "310.00"),
     "fidelity.investment_report": ("500.00", "510.00"),
     "mrcooper.mortgage": ("250.00", "260.00"),
+    "mrcooper.rocket": ("$250.00", "$260.00"),
     "kasteel.owner_statement": ("900.00", "910.00"),
 }
 
