@@ -200,6 +200,7 @@ impl Server {
             "list_paystubs" => self.list_paystubs(args),
             "map_paystub_label" => self.map_paystub_label(args),
             "import_monarch_hints" => self.import_monarch_hints(args),
+            "worklist_counts" => self.worklist_counts(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -461,6 +462,32 @@ impl Server {
         let mut value = import_json(&files, &routed, ignored);
         add_paystubs(&mut value, &process(&self.books, &paystubs, true)?);
         Ok(self.with_root_warnings(value))
+    }
+
+    /// Read-only worklist counts for one entity (slice 10). The same report
+    /// as GET /e/{slug}/worklist.json, without its rows: counts only.
+    fn worklist_counts(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let slug = text(args, "entity")?;
+        let month = optional_text(args, "month")?;
+        if month.is_some_and(|value| !crate::worklist::is_month(value.trim())) {
+            return Err(AppError::new("month", "month must be YYYY-MM"));
+        }
+        let (entity, kernel) = self.books.entity_kernel(slug)?;
+        let hints: Vec<String> = self
+            .books
+            .config()
+            .ok()
+            .flatten()
+            .and_then(|config| config.hint_feed_id)
+            .into_iter()
+            .collect();
+        let report = crate::worklist::load(&kernel, &hints, month.map(str::trim))?;
+        let mut value = crate::worklist::to_json(&report);
+        if let Some(object) = value.as_object_mut() {
+            object.remove("rows");
+            object.insert("entity".to_string(), entity_json(&entity));
+        }
+        Ok(value)
     }
 
     /// Stored paystubs, newest first, re-checked against the current label
@@ -1232,6 +1259,21 @@ pub fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "worklist_counts",
+            "title": "Worklist counts",
+            "description": "Read-only counts of one entity's worklist, optionally for one month (YYYY-MM): observations by review state (unassigned, suggested, interpreted with its draft, needs_answer, blocked and ready sub-states, reconciled, voided) and settlement groups, with the as-of stamp. Counts only: no rows, descriptions, amounts or account numbers. It changes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "The entity's short name, as list_entities shows it." },
+                    "month": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$", "description": "YYYY-MM. Omit for every month." },
+                },
+                "required": ["entity"],
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
         },
     ])
 }
