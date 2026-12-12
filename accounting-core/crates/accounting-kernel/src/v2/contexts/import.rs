@@ -25,7 +25,9 @@ use crate::v2::participant::{
     ParticipantPayloads, StageOutcome, Subject,
 };
 use crate::v2::sqlmap::{map_sql, SqlSite};
-use crate::v2::store::{Kernel, Transaction};
+use crate::v2::store::{
+    map_stored_observation, Kernel, StoredObservation, Transaction, STORED_OBSERVATION_SQL,
+};
 use crate::v2::types::is_ulid;
 
 pub const PARTICIPANT_ID: &str = "observation_import";
@@ -559,14 +561,6 @@ struct ImportWork {
     subjects: Vec<Subject>,
 }
 
-struct StoredObservation {
-    id: String,
-    row_hash: String,
-    commit_id: String,
-    seq: i64,
-    voided: bool,
-}
-
 fn stage_import(
     tx: &mut ContextTx<'_>,
     batch: &ImportBatch,
@@ -794,23 +788,9 @@ fn stored_observation(
     financial_account_id: &str,
 ) -> Result<Option<StoredObservation>, Error> {
     tx.query_optional(
-        "SELECT o.id, cur.row_hash, o.commit_id, c.seq,
-                EXISTS(SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id)
-         FROM observations o
-         JOIN observation_current cur ON cur.id = o.id
-         JOIN commits c ON c.id = o.commit_id
-         WHERE o.feed_id = ?1 AND o.external_id = ?2
-           AND (o.financial_account_id = ?3 OR o.cross_check_account_id = ?3)",
+        STORED_OBSERVATION_SQL,
         params![feed_id, external_id, financial_account_id],
-        |row| {
-            Ok(StoredObservation {
-                id: row.get(0)?,
-                row_hash: row.get(1)?,
-                commit_id: row.get(2)?,
-                seq: row.get(3)?,
-                voided: row.get::<_, i64>(4)? != 0,
-            })
-        },
+        map_stored_observation,
     )
 }
 

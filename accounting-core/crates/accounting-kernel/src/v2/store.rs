@@ -142,6 +142,42 @@ pub struct ObservationFact {
     pub payload_json: String,
 }
 
+/// The stored observation an import row would land on: same feed, external
+/// id and account (`financial_account_id`, or `cross_check_account_id` for a
+/// payroll cross-check row). `row_hash` is the current one (latest revision).
+/// An import leaves a voided observation untouched, so `voided` decides
+/// "written" the same way for the importer and for a preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredObservation {
+    pub id: String,
+    pub row_hash: String,
+    pub commit_id: String,
+    pub seq: i64,
+    pub voided: bool,
+}
+
+/// The one account-scoped lookup the importer and the read-only preview both
+/// use. Params: feed id, external id, account id.
+pub(crate) const STORED_OBSERVATION_SQL: &str = "SELECT o.id, cur.row_hash, o.commit_id, c.seq,
+                EXISTS(SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id)
+         FROM observations o
+         JOIN observation_current cur ON cur.id = o.id
+         JOIN commits c ON c.id = o.commit_id
+         WHERE o.feed_id = ?1 AND o.external_id = ?2
+           AND (o.financial_account_id = ?3 OR o.cross_check_account_id = ?3)";
+
+pub(crate) fn map_stored_observation(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<StoredObservation> {
+    Ok(StoredObservation {
+        id: row.get(0)?,
+        row_hash: row.get(1)?,
+        commit_id: row.get(2)?,
+        seq: row.get(3)?,
+        voided: row.get::<_, i64>(4)? != 0,
+    })
+}
+
 /// One imported observation as shown on a read-only list. Current attributes
 /// only; no payload. `revision_count` is later snapshots, not including the
 /// first. `void_reason` is set when the observation was voided.
@@ -733,6 +769,25 @@ impl Kernel {
                 })
             },
         )
+    }
+
+    /// What an import of a row for `account_id` would find: the observation
+    /// with this feed, external id and account, including a voided one. The
+    /// same lookup `import_observations` runs, so a preview agrees with it.
+    pub fn stored_observation(
+        &self,
+        feed_id: &str,
+        external_id: &str,
+        account_id: &str,
+    ) -> Result<Option<StoredObservation>, Error> {
+        self.conn
+            .query_row(
+                STORED_OBSERVATION_SQL,
+                params![feed_id, external_id, account_id],
+                map_stored_observation,
+            )
+            .optional()
+            .map_err(|err| map_sql(err, SqlSite::Read))
     }
 
     pub fn observation_by_external_id(

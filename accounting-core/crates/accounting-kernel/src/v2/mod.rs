@@ -43,7 +43,7 @@ pub use store::{
     FreezeOutcome, Kernel, LedgerAccountRow, LiveObservation, NewEntity, NewEvent,
     NewFinancialAccount, NewLedgerAccount, NewParty, NewPosting, ObservationFact,
     ObservationListRow, ObservationMonthCount, ObservationPage, PartyRow, PriorClosing,
-    StatementClosing, Subject, Transaction, SCHEMA_VERSION,
+    StatementClosing, StoredObservation, Subject, Transaction, SCHEMA_VERSION,
 };
 pub use types::{
     is_ulid, AccountType, Clock, FinancialKind, FixedClock, IdSource, LedgerKind, PartyLabel,

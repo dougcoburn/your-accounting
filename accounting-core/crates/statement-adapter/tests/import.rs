@@ -1561,3 +1561,107 @@ fn a_preview_reports_breaks_on_both_sides() {
     assert_eq!(after.days_apart, 1);
     assert_eq!(after.gap, None);
 }
+
+fn preview_of(kernel: &Kernel, json: &str, rows: &[MapRow]) -> statement_adapter::ImportPreview {
+    let bound = bindings(rows);
+    statement_adapter::preview_statement_sections(
+        kernel,
+        &ImportRequest {
+            json,
+            feed_id: FEED,
+            feed_name: "Synthetic statements",
+            expected_revision: 0,
+            accounts: &bound,
+        },
+        None,
+    )
+    .expect("preview")
+}
+
+/// Regression: the preview looked rows up by (feed, transaction id) only, so a
+/// statement already stored for one account looked imported when the same
+/// section was remapped to another account, while the import inserts it there.
+#[test]
+fn a_preview_after_a_remap_counts_the_rows_the_import_inserts() {
+    let tmp = Tmp::new("remap");
+    let mut kernel = open(tmp.path());
+    let (revision, ids) = create_accounts(
+        &mut kernel,
+        &[
+            Book {
+                name: "Example Checking ...1234",
+                kind: FinancialKind::Checking,
+                last4: Some("1234"),
+                currency: "USD",
+            },
+            Book {
+                name: "Example Checking ...5678",
+                kind: FinancialKind::Checking,
+                last4: Some("5678"),
+                currency: "USD",
+            },
+        ],
+    );
+    let original = vec![checking(ids[0].clone())];
+    let remapped = vec![checking(ids[1].clone())];
+    let json = fixture("september.json");
+    let first = import(&mut kernel, revision, &json, &original).expect("first");
+    assert_eq!(first.inserted, 1);
+
+    let same_account = preview_of(&kernel, &json, &original);
+    assert_eq!((same_account.new, same_account.unchanged), (0, 1));
+    assert!(same_account.already_imported());
+
+    let preview = preview_of(&kernel, &json, &remapped);
+    assert_eq!(
+        (preview.new, preview.revised, preview.unchanged),
+        (1, 0, 0),
+        "the other account has no observation for this transaction id"
+    );
+    assert!(!preview.already_imported());
+
+    let second = import(&mut kernel, first.seq, &json, &remapped).expect("remapped");
+    assert_eq!(
+        (second.inserted, second.revised, second.unchanged),
+        (preview.new, preview.revised, preview.unchanged)
+    );
+    assert_eq!(kernel.observation_count().expect("count"), 2);
+    assert!(preview_of(&kernel, &json, &remapped).already_imported());
+}
+
+/// Regression: a voided observation is left as it is by an import, even when
+/// the file's row changed. The preview must not call that row revised.
+#[test]
+fn a_preview_leaves_a_voided_row_alone_like_the_import() {
+    let (_tmp, mut kernel, revision, rows, _id) = one_checking("void-preview");
+    let original = fixture("september.json");
+    let first = import(&mut kernel, revision, &original, &rows).expect("first");
+    let observation = kernel
+        .observation_by_external_id(FEED, PAYROLL_ID)
+        .expect("read")
+        .expect("payroll");
+    let mut tx = kernel.begin_transaction(Some(first.seq)).expect("begin");
+    tx.void_observation(&observation.id, "duplicate")
+        .expect("void");
+    let voided = tx.commit().expect("commit");
+
+    let mut september: serde_json::Value = serde_json::from_str(&original).expect("json");
+    september["accounts"][0]["transactions"][0]["description"] =
+        serde_json::json!("Example Payroll Corrected");
+    september["accounts"][0]["transactions"][0]["description_lines"][0] =
+        serde_json::json!("Example Payroll Corrected");
+    let changed = september.to_string();
+
+    let preview = preview_of(&kernel, &changed, &rows);
+    assert_eq!(
+        (preview.new, preview.revised, preview.unchanged),
+        (0, 0, 1),
+        "a voided observation is neither new nor revised"
+    );
+    let again = import(&mut kernel, voided.seq, &changed, &rows).expect("again");
+    assert_eq!(
+        (again.inserted, again.revised, again.unchanged),
+        (preview.new, preview.revised, preview.unchanged)
+    );
+    assert_eq!(kernel.observation_count().expect("count"), 1);
+}
