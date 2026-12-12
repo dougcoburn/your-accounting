@@ -17,3 +17,18 @@ kind = "deposit"
 key = "1234"
 financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GACCT"
 entity = "example-household"
+
+# A Monarch CSV is a hint feed when these two keys are set. Hint rows are
+# stored and are not posted, and they are not worklist rows. A last-4 row
+# binds Name (...2210) to a financial account. A payroll row is a name with
+# no last 4 and is the payroll cross-check.
+# hint_feed_id = "01ARZ3NDEKTSV4RRFFQ69GFE02"
+# hint_feed_name = "Monarch hints"
+# [[hint_account]]
+# last4 = "2210"
+# financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GACCT"
+# entity = "example-household"
+# [[hint_account]]
+# name = "Payroll Tracking"
+# payroll = true
+# entity = "example-household"

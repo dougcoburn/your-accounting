@@ -1,0 +1,122 @@
+{
+  "_synthetic": true,
+  "groups": [
+    {
+      "ambiguous_ok": false,
+      "deferred": false,
+      "division": "household",
+      "id": "g01",
+      "partial": {
+        "direction": "prior",
+        "slots": 1
+      },
+      "recipe": "card_payoff",
+      "rows": [
+        "415de98e8a5ea3c5",
+        "b77b698eeb4e2fbe"
+      ]
+    },
+    {
+      "ambiguous_ok": false,
+      "deferred": false,
+      "division": "household",
+      "id": "g02",
+      "partial": null,
+      "recipe": "card_purchase",
+      "rows": [
+        "5b05c869dd94b83c"
+      ]
+    },
+    {
+      "ambiguous_ok": true,
+      "deferred": false,
+      "division": "household",
+      "id": "g03",
+      "partial": null,
+      "recipe": "card_purchase",
+      "rows": [
+        "86db1f73bff8f532",
+        "8b012a3966fa2e35"
+      ]
+    },
+    {
+      "ambiguous_ok": false,
+      "deferred": false,
+      "division": "household",
+      "id": "g04",
+      "partial": null,
+      "recipe": "card_purchase",
+      "rows": [
+        "f9d44dcbf806bc88",
+        "fd00af08c19c6a33"
+      ]
+    },
+    {
+      "ambiguous_ok": false,
+      "deferred": false,
+      "division": "household",
+      "id": "g05",
+      "partial": null,
+      "recipe": "refund",
+      "rows": [
+        "eaac7fc66b1de119"
+      ]
+    },
+    {
+      "ambiguous_ok": false,
+      "deferred": false,
+      "division": "household",
+      "id": "g06",
+      "partial": {
+        "direction": "later",
+        "slots": 1
+      },
+      "recipe": "transfer",
+      "rows": [
+        "3c4b2ee3770a748d",
+        "f5b1a650a6806f5a"
+      ]
+    },
+    {
+      "ambiguous_ok": false,
+      "deferred": true,
+      "division": "household",
+      "id": "g07",
+      "partial": null,
+      "recipe": "reimbursement",
+      "rows": [
+        "c5ae2658f0493b2d"
+      ]
+    }
+  ],
+  "month": "2025-10",
+  "rows": [
+    {
+      "expected_unmatched": "no_statement",
+      "ref": "2284abe9055f0986"
+    },
+    {
+      "expected_unmatched": "pending",
+      "ref": "0fd7d4b99de91d18"
+    },
+    {
+      "expected_unmatched": "outside_period",
+      "ref": "bb273cb213e4ec08"
+    }
+  ],
+  "schema": "ya-review-key/1",
+  "totals": {
+    "expected_unmatched_rows": 3,
+    "grouped_rows": 9,
+    "groups": 7,
+    "monarch_rows": 12,
+    "statement_lines": 10,
+    "ungrouped_rows": 1
+  },
+  "ungrouped": [
+    {
+      "expect": "unassigned",
+      "ref": "352c4de45cbe42d0"
+    }
+  ]
+}

@@ -8,9 +8,11 @@ The store of **already-keyed** observations, their revisions, voids, links to ke
 
 **Code today:** `accounting-kernel`, module `v2/contexts/import.rs` and `observation.rs`, registered as a participant. Feed adapters (`monarch-adapter`, and `statement-adapter` for the statement feed) are separate crates that call this interface.
 
-## Owned terms (7)
+## Owned terms (8)
 
-Observation, Feed, Evidence, Void, Origin, observation link (`posting_observations`), evidence (file) link (`evidence_links`).
+Observation, Feed, Hint feed, Evidence, Void, Origin, observation link (`posting_observations`), evidence (file) link (`evidence_links`).
+
+**Hint feed** is a feed whose observations are suggestions. The role is `hint_feed_id` in the data directory's `accounts.toml`, not a column on `feeds`. This context does not read that file. The application passes the id into `worklist_counts` and into the doctor check below.
 
 Not owned: **Posted date** and **Occurred date**. #88 merged them into the shared **Dates** entry. This context stores both as columns and uses them for in-flight display only. See [TERM-INDEX](../TERM-INDEX.md).
 
@@ -21,8 +23,8 @@ Not owned: **Posted date** and **Occurred date**. #88 merged them into the share
 - `observation_links(links)` payload for `append_event_with` and `correct_event_with`. A link names a line by position. `stage` inserts it and `validate` checks it.
 - `void_observation(observation_id, reason)`, with `reason` one of `duplicate`, `extraction_error`, `other`.
 - `put_evidence(NewEvidence { bytes, filename?, media_type? }) -> EvidenceRecord { hash, document_id }` and `link_evidence(document_id, Event(id) | Observation(id))`.
-- Reads for others: observation review state and line origin (derived views), live observations per account.
-- Doctor checks (see [doctor](../doctor/INTERFACE.md)): `import.observation_double_consumed`, `import.unsealed_rows`, `import.evidence_hash`, `import.orphan_evidence`.
+- Reads for others: observation review state and line origin (derived views), live observations per account, `worklist_counts(kernel, hint_feed_ids)`. The count is live rows in `observation_review_state` whose feed id is not in that list. An empty list counts every live row. Ids that are not ULIDs are ignored. The imported-transaction list is unchanged and still shows hint rows.
+- Doctor checks (see [doctor](../doctor/INTERFACE.md)): `import.observation_double_consumed`, `import.unsealed_rows`, `import.evidence_hash`, `import.orphan_evidence`, `import.hint_feed_posted`. The hint-feed check is registered by the application when `accounts.toml` sets `hint_feed_id`. `open_entity` does not register it.
 - Errors: `ImportConflict` (only the unique-key race), `CorroborationMismatch`, `VoidedObservation`, `ObservationAlreadyVoided`, `ObservationMismatch`, `ObservationDoubleConsumed`, `OrphanEvidence`, `EvidenceHashMismatch`.
 
 ## Inbound ACL (the only way rows arrive)

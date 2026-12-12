@@ -34,6 +34,7 @@ The kernel owns one read-only runner and one finding shape. Each context contrib
 | `import.unsealed_rows` (context tables) | observation-import | bugcheck |
 | `import.evidence_hash` | observation-import | bugcheck |
 | `import.orphan_evidence` | observation-import | import |
+| `import.hint_feed_posted` | observation-import | import |
 
 **Planned, not built:** recipe check (U29, U31; `registry` scope), `doctor_fx_clearing_shape` and rate plausibility (FX unit), registry entry check (U36), refund-link and tag seal checks (U27, U34/U36).
 

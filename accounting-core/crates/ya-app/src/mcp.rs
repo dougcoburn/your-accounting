@@ -199,6 +199,7 @@ impl Server {
             "ignore_heading" => self.ignore_heading(args),
             "list_paystubs" => self.list_paystubs(args),
             "map_paystub_label" => self.map_paystub_label(args),
+            "import_monarch_hints" => self.import_monarch_hints(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -486,6 +487,40 @@ impl Server {
             "mapped_label": { "section": section, "label": label, "role": role },
             "map_file": "local/paystub-labels.toml (in the data directory, never committed)",
             "next_step": "Stored stubs pick this up at once: list_paystubs (or scan the file again) shows them re-checked.",
+        }))
+    }
+
+    /// Import a Monarch CSV as hint observations. Results are counts only.
+    fn import_monarch_hints(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let path = text(args, "path")?;
+        let checked = self.roots.check(std::path::Path::new(path))?;
+        let csv = std::fs::read_to_string(&checked)
+            .map_err(|_| AppError::new("file", "cannot read the file"))?;
+        if flag(args, "dry_run")? {
+            let preview = crate::hints::preview_csv(&self.books, &csv)?;
+            return Ok(json!({
+                "dry_run": true,
+                "data_rows": preview.data_rows,
+                "accounts": preview.accounts.iter().map(|account| json!({
+                    "last4": account.last4,
+                    "entity": account.entity,
+                    "payroll": account.payroll,
+                    "rows": account.rows,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        let report = crate::hints::import_csv(&self.books, &csv)?;
+        Ok(json!({
+            "data_rows": report.data_rows,
+            "inserted": report.inserted,
+            "revised": report.revised,
+            "unchanged": report.unchanged,
+            "voided": report.voided,
+            "worklist": {
+                "unreviewed": report.worklist.unreviewed,
+                "interpreted": report.worklist.interpreted,
+                "reconciled": report.worklist.reconciled,
+            },
         }))
     }
 
@@ -1176,6 +1211,21 @@ pub fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": write,
+        },
+        {
+            "name": "import_monarch_hints",
+            "title": "Import Monarch hints",
+            "description": "Import a Monarch CSV as a hint feed. Rows are stored and are not posted, and they are not worklist rows. Map each account on the Accounts page first (a last 4, or a payroll name). Re-importing the same file adds 0. dry_run reports mapped last 4, entity and row counts and writes nothing. Results are counts only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "CSV file inside an import root." },
+                    "dry_run": { "type": "boolean", "description": "Report the mapping and write nothing." },
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
     ])
 }

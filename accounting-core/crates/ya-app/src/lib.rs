@@ -24,6 +24,7 @@
 pub mod accounts;
 pub mod error;
 pub mod extractor_map;
+pub mod hints;
 pub mod html;
 pub mod http;
 pub mod institutions;

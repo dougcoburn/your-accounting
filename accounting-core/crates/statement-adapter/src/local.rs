@@ -18,7 +18,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use accounting_kernel::v2::Kernel;
+use accounting_kernel::v2::{is_ulid, Kernel};
 
 use crate::error::ImportError;
 use crate::{AccountBinding, ImportRequest};
@@ -39,6 +39,24 @@ pub struct ImportConfig {
     pub bankstmt_cmd: Option<String>,
     pub bankstmt_debug: bool,
     pub account: Vec<ConfigAccount>,
+    /// Set together with `hint_feed_name`. Observations of this feed are hints:
+    /// the application excludes them from worklist counts, and a posting that
+    /// links one is an import finding. The kernel has no column for the role.
+    pub hint_feed_id: Option<String>,
+    pub hint_feed_name: Option<String>,
+    pub hint_account: Vec<HintAccount>,
+}
+
+/// A Monarch account bound to one entity. A last-4 row names a financial
+/// account. A payroll row names the Monarch account and is the payroll
+/// cross-check (not posted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintAccount {
+    pub last4: Option<String>,
+    pub name: Option<String>,
+    pub financial_account_id: Option<String>,
+    pub entity: Option<String>,
+    pub payroll: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +83,7 @@ pub fn load_config(path: &Path) -> Result<ImportConfig, ImportError> {
 }
 
 /// The subset of TOML the example config uses: comments, `key = "value"`,
-/// `key = true`, and `[[account]]` tables.
+/// `key = true`, `[[account]]` tables, and the hint-feed keys.
 fn parse_config(text: &str) -> Result<ImportConfig, ()> {
     let mut config = ImportConfig {
         feed_id: String::new(),
@@ -73,46 +91,60 @@ fn parse_config(text: &str) -> Result<ImportConfig, ()> {
         bankstmt_cmd: None,
         bankstmt_debug: false,
         account: Vec::new(),
+        hint_feed_id: None,
+        hint_feed_name: None,
+        hint_account: Vec::new(),
     };
-    let mut current: Option<ConfigAccount> = None;
+    let mut current: Option<OpenTable> = None;
     for raw in text.lines() {
         let line = strip_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
-        if line == "[[account]]" {
-            if let Some(account) = current.take() {
-                config.account.push(account);
-            }
-            current = Some(empty_account());
+        if line == "[[account]]" || line == "[[hint_account]]" {
+            flush_table(&mut config, current.take());
+            current = Some(if line == "[[account]]" {
+                OpenTable::Account(empty_account())
+            } else {
+                OpenTable::Hint(empty_hint())
+            });
             continue;
         }
         let (key, value) = line.split_once('=').ok_or(())?;
         let key = key.trim();
         let value = value.trim();
-        if let Some(account) = current.as_mut() {
-            let text = quoted(value)?;
-            match key {
-                "bank" => account.bank = text,
-                "kind" => account.kind = text,
-                "key" => account.key = text,
-                "financial_account_id" => account.financial_account_id = text,
-                "entity" => account.entity = Some(text),
-                _ => return Err(()),
+        match current.as_mut() {
+            Some(OpenTable::Account(account)) => {
+                let text = quoted(value)?;
+                match key {
+                    "bank" => account.bank = text,
+                    "kind" => account.kind = text,
+                    "key" => account.key = text,
+                    "financial_account_id" => account.financial_account_id = text,
+                    "entity" => account.entity = Some(text),
+                    _ => return Err(()),
+                }
             }
-        } else {
-            match key {
+            Some(OpenTable::Hint(account)) => match key {
+                "last4" => account.last4 = Some(quoted(value)?),
+                "name" => account.name = Some(quoted(value)?),
+                "financial_account_id" => account.financial_account_id = Some(quoted(value)?),
+                "entity" => account.entity = Some(quoted(value)?),
+                "payroll" => account.payroll = bool_value(value)?,
+                _ => return Err(()),
+            },
+            None => match key {
                 "feed_id" => config.feed_id = quoted(value)?,
                 "feed_name" => config.feed_name = quoted(value)?,
                 "bankstmt_cmd" => config.bankstmt_cmd = Some(quoted(value)?),
                 "bankstmt_debug" => config.bankstmt_debug = bool_value(value)?,
+                "hint_feed_id" => config.hint_feed_id = Some(quoted(value)?),
+                "hint_feed_name" => config.hint_feed_name = Some(quoted(value)?),
                 _ => return Err(()),
-            }
+            },
         }
     }
-    if let Some(account) = current {
-        config.account.push(account);
-    }
+    flush_table(&mut config, current);
     if config.feed_id.is_empty() || config.feed_name.is_empty() {
         return Err(());
     }
@@ -126,7 +158,72 @@ fn parse_config(text: &str) -> Result<ImportConfig, ()> {
             return Err(());
         }
     }
+    validate_hints(&config)?;
     Ok(config)
+}
+
+enum OpenTable {
+    Account(ConfigAccount),
+    Hint(HintAccount),
+}
+
+fn flush_table(config: &mut ImportConfig, table: Option<OpenTable>) {
+    match table {
+        Some(OpenTable::Account(account)) => config.account.push(account),
+        Some(OpenTable::Hint(account)) => config.hint_account.push(account),
+        None => {}
+    }
+}
+
+fn empty_hint() -> HintAccount {
+    HintAccount {
+        last4: None,
+        name: None,
+        financial_account_id: None,
+        entity: None,
+        payroll: false,
+    }
+}
+
+/// Both hint-feed keys, or neither. A payroll row is a name only. Any other
+/// row is a 4-digit last 4, a financial account, and an entity. The same
+/// last 4 or the same name cannot be mapped twice.
+fn validate_hints(config: &ImportConfig) -> Result<(), ()> {
+    match (&config.hint_feed_id, &config.hint_feed_name) {
+        (None, None) if config.hint_account.is_empty() => return Ok(()),
+        (Some(id), Some(name)) if is_ulid(id) && plain_value(name) => {}
+        _ => return Err(()),
+    }
+    let mut last4s = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    for account in &config.hint_account {
+        let entity = account.entity.as_deref().unwrap_or("");
+        if !plain_value(entity) {
+            return Err(());
+        }
+        if account.payroll {
+            let name = account.name.as_deref().unwrap_or("");
+            if !plain_value(name)
+                || account.last4.is_some()
+                || account.financial_account_id.is_some()
+                || !names.insert(name.to_string())
+            {
+                return Err(());
+            }
+        } else {
+            let last4 = account.last4.as_deref().unwrap_or("");
+            let id = account.financial_account_id.as_deref().unwrap_or("");
+            if last4.len() != 4
+                || !last4.bytes().all(|byte| byte.is_ascii_digit())
+                || !plain_value(id)
+                || account.name.is_some()
+                || !last4s.insert(last4.to_string())
+            {
+                return Err(());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn empty_account() -> ConfigAccount {
@@ -245,6 +342,121 @@ pub fn append_config_account(
     write_replacing(path, text.as_bytes()).map_err(|_| ImportError::file("config"))
 }
 
+/// Set `hint_feed_id` and `hint_feed_name` when they are absent. An existing
+/// hint feed id is returned unchanged and nothing is written. `new_id` is
+/// used only when the file has no hint feed yet.
+pub fn ensure_hint_feed(path: &Path, new_id: &str) -> Result<String, ImportError> {
+    let text = fs::read_to_string(path).map_err(|_| ImportError::file("config"))?;
+    let config = parse_config(&text).map_err(|_| ImportError::file("config"))?;
+    if let Some(id) = config.hint_feed_id {
+        return Ok(id);
+    }
+    if !is_ulid(new_id) || !plain_value(new_id) {
+        return Err(ImportError::file("config_value"));
+    }
+    let updated = insert_hint_header(&text, new_id);
+    parse_config(&updated).map_err(|_| ImportError::file("config"))?;
+    write_replacing(path, updated.as_bytes()).map_err(|_| ImportError::file("config"))?;
+    Ok(new_id.to_string())
+}
+
+fn insert_hint_header(text: &str, id: &str) -> String {
+    let insert = format!("hint_feed_id = \"{id}\"\nhint_feed_name = \"Monarch hints\"\n");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at = lines.iter().position(|raw| {
+        let line = strip_comment(raw).trim();
+        line == "[[account]]" || line == "[[hint_account]]"
+    });
+    let mut out = String::new();
+    match at {
+        Some(index) => {
+            for line in lines.iter().take(index) {
+                out.push_str(line);
+            }
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&insert);
+            for line in lines.iter().skip(index) {
+                out.push_str(line);
+            }
+        }
+        None => {
+            out.push_str(text);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&insert);
+        }
+    }
+    out
+}
+
+/// Append one hint-account row. The file must already name a hint feed.
+/// A repeated last 4 or payroll name is `column=duplicate` and is not written.
+pub fn append_hint_account(path: &Path, row: &HintAccount) -> Result<(), ImportError> {
+    if !hint_values_plain(row) {
+        return Err(ImportError::file("config_value"));
+    }
+    let mut text = fs::read_to_string(path).map_err(|_| ImportError::file("config"))?;
+    let config = parse_config(&text).map_err(|_| ImportError::file("config"))?;
+    if config.hint_feed_id.is_none() {
+        return Err(ImportError::file("config"));
+    }
+    if config
+        .hint_account
+        .iter()
+        .any(|existing| hint_conflicts(existing, row))
+    {
+        return Err(ImportError::file("duplicate"));
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&hint_block(row));
+    parse_config(&text).map_err(|_| ImportError::file("config"))?;
+    write_replacing(path, text.as_bytes()).map_err(|_| ImportError::file("config"))
+}
+
+fn hint_values_plain(row: &HintAccount) -> bool {
+    row.last4.as_deref().is_none_or(plain_value)
+        && row.name.as_deref().is_none_or(plain_value)
+        && row.financial_account_id.as_deref().is_none_or(plain_value)
+        && row.entity.as_deref().is_none_or(plain_value)
+}
+
+fn hint_conflicts(existing: &HintAccount, row: &HintAccount) -> bool {
+    match (&existing.last4, &row.last4) {
+        (Some(left), Some(right)) if left == right => return true,
+        _ => {}
+    }
+    match (&existing.name, &row.name) {
+        (Some(left), Some(right)) if left == right => return true,
+        _ => {}
+    }
+    false
+}
+
+fn hint_block(row: &HintAccount) -> String {
+    let mut out = String::from("\n[[hint_account]]\n");
+    if let Some(last4) = &row.last4 {
+        out.push_str(&format!("last4 = \"{last4}\"\n"));
+    }
+    if let Some(name) = &row.name {
+        out.push_str(&format!("name = \"{name}\"\n"));
+    }
+    if let Some(id) = &row.financial_account_id {
+        out.push_str(&format!("financial_account_id = \"{id}\"\n"));
+    }
+    if row.payroll {
+        out.push_str("payroll = true\n");
+    }
+    if let Some(entity) = &row.entity {
+        out.push_str(&format!("entity = \"{entity}\"\n"));
+    }
+    out
+}
+
 /// `text` with every `[[account]]` row for `financial_account_id` set to
 /// `entity = "<entity>"` (an existing `entity` line is replaced, otherwise
 /// one is added after the `financial_account_id` line). Every other line,
@@ -261,17 +473,22 @@ pub fn repoint_config_text(
     }
     parse_config(text).map_err(|_| ImportError::file("config"))?;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    // (start, end) line ranges of each [[account]] table.
+    // (start, end) line ranges of each [[account]] table. A [[hint_account]]
+    // table ends the account table and is not itself repointed.
     let mut blocks = Vec::new();
-    let mut start = None;
+    let mut account_start = None;
     for (index, raw) in lines.iter().enumerate() {
-        if strip_comment(raw).trim() == "[[account]]" {
-            if let Some(begin) = start.replace(index) {
+        let header = strip_comment(raw).trim();
+        if header == "[[account]]" || header == "[[hint_account]]" {
+            if let Some(begin) = account_start.take() {
                 blocks.push((begin, index));
+            }
+            if header == "[[account]]" {
+                account_start = Some(index);
             }
         }
     }
-    if let Some(begin) = start {
+    if let Some(begin) = account_start {
         blocks.push((begin, lines.len()));
     }
     let field = |raw: &str| -> Option<(String, String)> {

@@ -9,9 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use accounting_kernel::v2::{Kernel, NewEntity};
+use accounting_kernel::v2::{register_hint_feed_check, Kernel, NewEntity};
 use rusqlite::{params, Connection, OptionalExtension};
-use statement_adapter::open_entity;
+use statement_adapter::{load_config, open_entity};
 
 use crate::error::AppError;
 
@@ -282,9 +282,10 @@ version used. Pick another name, for example {slug} books"
                 "the entity database file is missing",
             ));
         }
-        let kernel = open_entity(&self.data_dir, &entity.slug)?;
+        let mut kernel = open_entity(&self.data_dir, &entity.slug)?;
         match kernel.entity()? {
             Some(row) if row.id == entity.entity_id && row.party_id == entity.party_id => {
+                register_hint_role(&self.data_dir, &mut kernel);
                 Ok((entity, kernel))
             }
             _ => Err(AppError::new(
@@ -293,4 +294,16 @@ version used. Pick another name, for example {slug} books"
             )),
         }
     }
+}
+
+/// The hint role lives in `accounts.toml`, not in the entity database.
+/// A missing or unreadable config registers nothing and does not fail the open.
+fn register_hint_role(data_dir: &Path, kernel: &mut Kernel) {
+    let Ok(config) = load_config(&data_dir.join("accounts.toml")) else {
+        return;
+    };
+    let Some(id) = config.hint_feed_id else {
+        return;
+    };
+    register_hint_feed_check(kernel, &[id]);
 }

@@ -9,5 +9,12 @@ description = "Seeded generator for a synthetic Monarch Money transactions CSV"
 name = "monarch-synth"
 path = "src/main.rs"
 
+[dependencies]
+serde_json = "=1.0.138"
+sha2 = "0.10"
+
+[dev-dependencies]
+paystub-adapter = { path = "../paystub-adapter" }
+
 [lints]
 workspace = true

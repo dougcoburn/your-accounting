@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    default_coverage_path, default_csv_path, generate, render_coverage, render_csv, DEFAULT_SEED,
+    aligned_files, default_aligned_dir, default_coverage_path, default_csv_path, generate,
+    render_coverage, render_csv, DEFAULT_SEED,
 };
 
 /// Run the generator the way the `monarch-synth` binary does.
@@ -17,9 +18,13 @@ where
     S: AsRef<str>,
 {
     let mut seed = DEFAULT_SEED;
+    let mut seed_given = false;
     let mut out = default_csv_path();
+    let mut out_given = false;
     let mut coverage = default_coverage_path();
+    let mut coverage_given = false;
     let mut check = false;
+    let mut aligned = false;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
@@ -29,14 +34,29 @@ where
                 return Ok(0);
             }
             "--check" => check = true,
+            "--aligned" => aligned = true,
             "--seed" => {
                 let value = next_value(&mut args, "--seed")?;
                 seed = parse_seed(&value)?;
+                seed_given = true;
             }
-            "--out" => out = PathBuf::from(next_value(&mut args, "--out")?),
-            "--coverage" => coverage = PathBuf::from(next_value(&mut args, "--coverage")?),
+            "--out" => {
+                out = PathBuf::from(next_value(&mut args, "--out")?);
+                out_given = true;
+            }
+            "--coverage" => {
+                coverage = PathBuf::from(next_value(&mut args, "--coverage")?);
+                coverage_given = true;
+            }
             other => return Err(format!("unknown argument {other} (try --help)")),
         }
+    }
+
+    if aligned {
+        if seed_given || out_given || coverage_given {
+            return Err("--aligned does not take --seed, --out, or --coverage".into());
+        }
+        return write_aligned(check);
     }
 
     let fixture = generate(seed);
@@ -80,6 +100,34 @@ where
     Ok(0)
 }
 
+fn write_aligned(check: bool) -> Result<i32, String> {
+    let dir = default_aligned_dir();
+    let files = aligned_files();
+    if check {
+        let mut ok = true;
+        for (name, body) in &files {
+            if !files_match(&dir.join(name), body)? {
+                eprintln!("{} differs", dir.join(name).display());
+                ok = false;
+            }
+        }
+        if ok {
+            println!("aligned fixture matches");
+            return Ok(0);
+        }
+        return Ok(1);
+    }
+    for (name, body) in &files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        fs::write(&path, body).map_err(|err| err.to_string())?;
+    }
+    println!("wrote {} aligned files in {}", files.len(), dir.display());
+    Ok(0)
+}
+
 fn print_help() {
     println!(
         "\
@@ -88,10 +136,14 @@ monarch-synth writes a synthetic October 2025 Monarch transactions CSV.
 Usage:
   monarch-synth [--seed <u64>] [--out <csv>] [--coverage <md>]
   monarch-synth --check [--seed <u64>] [--out <csv>] [--coverage <md>]
+  monarch-synth --aligned [--check]
 
 The default seed is {DEFAULT_SEED}. One seed always produces the same bytes.
 Scenario row ids stay fixed; the seed changes filler merchants, amounts, and days.
 --check exits 0 when the CSV and coverage files already match that seed.
+--aligned writes the September-November hint pair under fixtures/review/aligned.
+It does not change the default October fixture. --aligned does not take
+--seed, --out, or --coverage.
 "
     );
 }

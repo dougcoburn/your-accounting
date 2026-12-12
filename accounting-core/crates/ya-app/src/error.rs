@@ -32,6 +32,16 @@ impl From<accounting_kernel::v2::Error> for AppError {
     }
 }
 
+impl From<monarch_adapter::ImportError> for AppError {
+    fn from(err: monarch_adapter::ImportError) -> Self {
+        let code = match &err {
+            monarch_adapter::ImportError::UnmappedAccounts(_) => "account",
+            _ => "import",
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
 impl From<statement_adapter::ImportError> for AppError {
     fn from(err: statement_adapter::ImportError) -> Self {
         Self::new("import", err.to_string())
