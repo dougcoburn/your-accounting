@@ -158,6 +158,7 @@ impl App {
             (false, ["e", slug, "review", "run"]) => self.review_run(slug, &request.query, None),
             (true, ["e", slug, "review", "commit"]) => self.review_commit(slug, request),
             (true, ["e", slug, "review", "clear"]) => self.review_clear(slug, request),
+            (true, ["e", slug, "review", "defaults"]) => self.review_defaults(slug, request),
             (true, ["e", slug, "review", "paycheck-setup"]) => {
                 self.review_paycheck_setup(slug, request)
             }
@@ -523,7 +524,12 @@ business. Each entity gets its own database. You can add more entities later.</p
         month: &str,
     ) -> Result<(RegisteredEntity, Kernel, review::ReviewBoard), AppError> {
         let (entity, kernel) = self.entity_kernel(slug)?;
-        let board = review::load(&kernel, &self.hint_feed_ids(), &self.stubs()?, Some(month))?;
+        let board = review::load(
+            &kernel,
+            &self.hint_feed_ids(),
+            &self.paychecks(&entity)?,
+            Some(month),
+        )?;
         Ok((entity, kernel, board))
     }
 
@@ -556,12 +562,26 @@ business. Each entity gets its own database. You can add more entities later.</p
             ));
         };
         let category = review_page::clean_token(field(&q, "category"));
+        let overrides = review_page::parse_overrides(&q).unwrap_or_default();
+        let paychecks = self.paychecks(&entity)?;
+        let detail = review::paycheck_detail(
+            &kernel,
+            &self.hint_feed_ids(),
+            &paychecks,
+            group,
+            &overrides,
+        )?;
+        let (group, slots) = match &detail {
+            Some((group, slots)) => (group, slots.as_slice()),
+            None => (group, &[][..]),
+        };
         let preview = review::preview(
             &kernel,
             &self.hint_feed_ids(),
-            &self.stubs()?,
+            &paychecks,
             group,
             category.as_deref(),
+            &overrides,
         )?;
         let categories = match review::category_type(&group.recipe_id) {
             Some(wanted) => review::categories(&kernel, wanted)?,
@@ -582,6 +602,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                     &preview,
                     &categories,
                     category.as_deref(),
+                    slots,
                     done.as_deref(),
                 ),
             ),
@@ -611,12 +632,26 @@ business. Each entity gets its own database. You can add more entities later.</p
         };
         let month = parsed.month.as_deref();
         let category = parsed.category.clone().unwrap_or_default();
+        let Ok(overrides) = review_page::parse_overrides(&form) else {
+            return Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[("key", &parsed.key), ("done", "bad_override")],
+            ));
+        };
+        let registry = self.registry()?;
+        let remember = review_page::wants_save_default(&form)
+            .then_some((&registry, entity.entity_id.as_str()));
         match review::commit_group(
             &mut kernel,
             &self.hint_feed_ids(),
-            &self.stubs()?,
+            &self.paychecks(&entity)?,
             &parsed.key,
-            parsed.category.as_deref(),
+            &review::CommitPicks {
+                category_id: parsed.category.as_deref(),
+                overrides: Some(&overrides),
+                remember,
+            },
             parsed.rev,
         ) {
             Ok(()) => Ok(Self::review_back(
@@ -639,8 +674,39 @@ business. Each entity gets its own database. You can add more entities later.</p
         }
     }
 
-    fn stubs(&self) -> Result<Vec<crate::paycheck::StubInput>, AppError> {
-        crate::paycheck::load_stubs(&self.books())
+    /// Stored paystubs plus this entity's saved paycheck recipe defaults.
+    fn paychecks(&self, entity: &RegisteredEntity) -> Result<crate::paycheck::Paychecks, AppError> {
+        Ok(crate::paycheck::Paychecks {
+            stubs: crate::paycheck::load_stubs(&self.books())?,
+            defaults: self
+                .registry()?
+                .recipe_defaults(&entity.entity_id, accounting_recipes::v2::PAYCHECK)?,
+        })
+    }
+
+    fn review_defaults(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        let parsed = match review_page::parse_defaults_form(&form) {
+            Ok(parsed) => parsed,
+            Err(code) => return Ok(Self::review_back(&entity.slug, None, &[("done", code)])),
+        };
+        let done = match review::save_paycheck_defaults(
+            &kernel,
+            &self.registry()?,
+            &entity.entity_id,
+            &self.paychecks(&entity)?,
+            &parsed.key,
+            &parsed.overrides,
+        ) {
+            Ok(_) => "defaults_saved",
+            Err(err) => err.code,
+        };
+        Ok(Self::review_back_group(
+            &entity.slug,
+            parsed.month.as_deref(),
+            &[("key", &parsed.key), ("done", done)],
+        ))
     }
 
     fn review_paycheck_setup(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
@@ -672,7 +738,7 @@ business. Each entity gets its own database. You can add more entities later.</p
         match review::clear_recipe(
             &mut kernel,
             &self.hint_feed_ids(),
-            &self.stubs()?,
+            &self.paychecks(&entity)?,
             &parsed.key,
             parsed.rev,
         ) {
@@ -810,7 +876,7 @@ business. Each entity gets its own database. You can add more entities later.</p
         let outcome = review::commit_run(
             &mut kernel,
             &self.hint_feed_ids(),
-            &self.stubs()?,
+            &self.paychecks(&entity)?,
             &parsed.keys,
             parsed.rev,
         )?;

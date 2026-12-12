@@ -21,6 +21,11 @@
 //! whole gross-to-net change set through commit_recipe with a stable settlement
 //! instance id, so one paystub commits once. Paychecks are not simple, so they
 //! never join a Commit run.
+//!
+//! Recipe defaults and overrides (slice 7c): the board resolves paycheck
+//! fields with saved recipe defaults (registry.sqlite); the detail page and
+//! Commit also take the reviewer's overrides, and Commit can save them as the
+//! defaults. A pick that is not a candidate refuses the Commit or the save.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +42,8 @@ use accounting_recipes::v2::{
 };
 
 use crate::error::AppError;
-use crate::paycheck::{self, StubInput};
+use crate::paycheck::{self, Choices, Paychecks, SlotChoice, StubInput};
+use crate::registry::Registry;
 use crate::worklist::{in_month, is_month, load_parts, WorklistReport};
 
 /// Deterministic evidence level of a suggestion. T4 is the Unassigned lane, not a group.
@@ -340,14 +346,14 @@ fn bare(id: &str, date: &str) -> ReviewMember {
 pub fn load(
     kernel: &Kernel,
     hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     month: Option<&str>,
 ) -> Result<ReviewBoard, AppError> {
     let month = month.map(str::trim).filter(|value| is_month(value));
     let parts = load_parts(kernel, hint_feed_ids, month)?;
     let free = free_observations(&parts);
-    let paychecks = paycheck_groups(kernel, stubs, &free)?;
-    let claimed: BTreeSet<String> = paychecks
+    let paycheck_list = paycheck_groups(kernel, paychecks, &free)?;
+    let claimed: BTreeSet<String> = paycheck_list
         .iter()
         .flat_map(|group| group.members.iter().map(|m| m.observation_id.clone()))
         .collect();
@@ -489,7 +495,7 @@ pub fn load(
             expected_roles: Vec::new(),
         });
     }
-    groups.extend(paychecks);
+    groups.extend(paycheck_list);
     groups.retain(|group| match month {
         None => true,
         Some(month) => {
@@ -679,9 +685,10 @@ fn side_code(side: Side) -> &'static str {
 pub fn preview(
     kernel: &Kernel,
     hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     group: &ReviewGroup,
     category_id: Option<&str>,
+    overrides: &Choices,
 ) -> Result<Preview, AppError> {
     let name = |id: &str| -> Result<String, AppError> {
         Ok(kernel
@@ -722,8 +729,8 @@ pub fn preview(
         return Ok(Preview::Missing("blocked"));
     }
     if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
-        let set = match paycheck_set(kernel, hint_feed_ids, stubs, &instance) {
-            Ok(set) => set,
+        let set = match paycheck_set(kernel, hint_feed_ids, paychecks, &instance, overrides) {
+            Ok((set, _)) => set,
             Err(err) => return Ok(Preview::Missing(err.code)),
         };
         return planned_lines(kernel, &set).map(Preview::Lines);
@@ -782,81 +789,95 @@ fn free_observations(parts: &crate::worklist::WorklistParts) -> Vec<MatchObserva
 
 /// One Suggested paycheck group per stored stub that lands in this entity and
 /// has not been committed. A stub that cannot compile (unmapped label, missing
-/// categories) is still listed, flagged, so it blocks visibly.
+/// categories) is still listed, flagged, so it blocks visibly. Saved recipe
+/// defaults apply; overrides apply only on the detail page and at Commit.
 fn paycheck_groups(
     kernel: &Kernel,
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     free: &[MatchObservation],
 ) -> Result<Vec<ReviewGroup>, AppError> {
-    if stubs.is_empty() {
+    if paychecks.stubs.is_empty() {
         return Ok(Vec::new());
     }
     let accounts = paycheck::entity_accounts(kernel)?;
     let committed: BTreeSet<String> = recipe_instance_ids(kernel, PAYCHECK)?.into_iter().collect();
-    let by_id: BTreeMap<&str, &MatchObservation> =
-        free.iter().map(|row| (row.id.as_str(), row)).collect();
+    let none = Choices::new();
     let mut out = Vec::new();
-    for stub in stubs
+    for stub in paychecks
+        .stubs
         .iter()
         .filter(|stub| paycheck::belongs(stub, &accounts))
     {
-        let instance = paycheck::instance_id(&stub.identity);
-        if committed.contains(&instance) {
+        if committed.contains(&paycheck::instance_id(&stub.identity)) {
             continue;
         }
-        let mut group = ReviewGroup {
-            key: GroupKey::Paycheck(instance).format(),
-            kind: GroupKind::Suggested,
-            recipe_id: PAYCHECK.to_string(),
-            tier: Some(Tier::T3),
-            why: vec!["paystub"],
-            substate: None,
-            flags: Vec::new(),
-            members: Vec::new(),
-            expected_roles: Vec::new(),
-            occurred_date: stub.pay_date.clone(),
-        };
-        let compiled = match paycheck::compile_for(kernel, stub, free) {
-            Ok(set) => Ok(paycheck::claim(&set)),
-            Err("paycheck_setup") => {
-                group.flags.push("paycheck_setup");
-                paycheck::claim_before_setup(kernel, stub, free).ok_or("paycheck_setup")
-            }
-            Err(code) => Err(code),
-        };
-        match compiled {
-            Ok(claim) => {
-                if claim.net_matched {
-                    group.tier = Some(Tier::T2);
-                    group.why = vec!["paystub", "amount", "account_last4", "window"];
-                }
-                if !claim.expected.is_empty() {
-                    group.flags.push("expected_slot");
-                }
-                group.members = claim
-                    .members
-                    .iter()
-                    .filter_map(|id| by_id.get(id.as_str()).map(|row| member_of(row)))
-                    .collect();
-                group.expected_roles = claim.expected;
-            }
-            Err(code) => {
-                if !group.flags.contains(&code) {
-                    group.flags.push(code);
-                }
-            }
-        }
-        out.push(group);
+        let choices = paycheck::choices_for(kernel, stub, &paychecks.defaults, &none)?;
+        out.push(paycheck_group(kernel, stub, free, &choices));
     }
     Ok(out)
 }
 
-fn paycheck_set(
+fn paycheck_group(
     kernel: &Kernel,
-    hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    stub: &StubInput,
+    free: &[MatchObservation],
+    choices: &[SlotChoice],
+) -> ReviewGroup {
+    let by_id: BTreeMap<&str, &MatchObservation> =
+        free.iter().map(|row| (row.id.as_str(), row)).collect();
+    let mut group = ReviewGroup {
+        key: GroupKey::Paycheck(paycheck::instance_id(&stub.identity)).format(),
+        kind: GroupKind::Suggested,
+        recipe_id: PAYCHECK.to_string(),
+        tier: Some(Tier::T3),
+        why: vec!["paystub"],
+        substate: None,
+        flags: Vec::new(),
+        members: Vec::new(),
+        expected_roles: Vec::new(),
+        occurred_date: stub.pay_date.clone(),
+    };
+    if stub.blocker.is_none() && paycheck::account_unresolved(choices) {
+        group.flags.push("account_unresolved");
+    }
+    let compiled = match paycheck::compile_for(kernel, stub, free, choices) {
+        Ok(set) => Ok(paycheck::claim(&set)),
+        Err(code @ ("paycheck_setup" | "bad_override")) => {
+            group.flags.push(code);
+            paycheck::claim_before_setup(kernel, stub, free, choices).ok_or(code)
+        }
+        Err(code) => Err(code),
+    };
+    match compiled {
+        Ok(claim) => {
+            if claim.net_matched {
+                group.tier = Some(Tier::T2);
+                group.why = vec!["paystub", "amount", "account_last4", "window"];
+            }
+            if !claim.expected.is_empty() {
+                group.flags.push("expected_slot");
+            }
+            group.members = claim
+                .members
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()).map(|row| member_of(row)))
+                .collect();
+            group.expected_roles = claim.expected;
+        }
+        Err(code) => {
+            if !group.flags.contains(&code) {
+                group.flags.push(code);
+            }
+        }
+    }
+    group
+}
+
+fn paycheck_stub<'a>(
+    kernel: &Kernel,
+    paychecks: &'a Paychecks,
     instance: &str,
-) -> Result<ChangeSet, AppError> {
+) -> Result<&'a StubInput, AppError> {
     if recipe_instance_ids(kernel, PAYCHECK)?
         .iter()
         .any(|id| id == instance)
@@ -866,14 +887,80 @@ fn paycheck_set(
             "this paycheck is already committed",
         ));
     }
-    let stub = stubs
+    paychecks
+        .stubs
+        .iter()
+        .find(|stub| paycheck::instance_id(&stub.identity) == instance)
+        .ok_or_else(|| AppError::new("gone", "that paystub is no longer stored"))
+}
+
+fn paycheck_set(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    paychecks: &Paychecks,
+    instance: &str,
+    overrides: &Choices,
+) -> Result<(ChangeSet, Vec<SlotChoice>), AppError> {
+    let stub = paycheck_stub(kernel, paychecks, instance)?;
+    let choices = paycheck::choices_for(kernel, stub, &paychecks.defaults, overrides)?;
+    let parts = load_parts(kernel, hint_feed_ids, None)?;
+    let free = free_observations(&parts);
+    let set = paycheck::compile_for(kernel, stub, &free, &choices)
+        .map_err(|code| AppError::new(code, format!("code={code}")))?;
+    Ok((set, choices))
+}
+
+/// The paycheck detail view: the board group recomputed with the reviewer's
+/// overrides, and every resolution field with its source. None for other groups.
+pub fn paycheck_detail(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    paychecks: &Paychecks,
+    group: &ReviewGroup,
+    overrides: &Choices,
+) -> Result<Option<(ReviewGroup, Vec<SlotChoice>)>, AppError> {
+    let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) else {
+        return Ok(None);
+    };
+    let Ok(stub) = paycheck_stub(kernel, paychecks, &instance) else {
+        return Ok(None);
+    };
+    let choices = paycheck::choices_for(kernel, stub, &paychecks.defaults, overrides)?;
+    let parts = load_parts(kernel, hint_feed_ids, None)?;
+    let free = free_observations(&parts);
+    Ok(Some((
+        paycheck_group(kernel, stub, &free, &choices),
+        choices,
+    )))
+}
+
+/// Save (or update) the paycheck recipe defaults from the submitted fields of
+/// one paycheck: every field that resolves, so anticipated accounts are
+/// remembered too. A submitted id that is not a candidate refuses the save.
+pub fn save_paycheck_defaults(
+    kernel: &Kernel,
+    registry: &Registry,
+    entity_id: &str,
+    paychecks: &Paychecks,
+    key: &str,
+    submitted: &Choices,
+) -> Result<usize, AppError> {
+    let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(key) else {
+        return Err(AppError::new("gone", "not a paycheck group"));
+    };
+    let stub = paychecks
+        .stubs
         .iter()
         .find(|stub| paycheck::instance_id(&stub.identity) == instance)
         .ok_or_else(|| AppError::new("gone", "that paystub is no longer stored"))?;
-    let parts = load_parts(kernel, hint_feed_ids, None)?;
-    let free = free_observations(&parts);
-    paycheck::compile_for(kernel, stub, &free)
-        .map_err(|code| AppError::new(code, format!("code={code}")))
+    let choices = paycheck::choices_for(kernel, stub, &paychecks.defaults, submitted)?;
+    if choices.iter().any(|c| c.rejected_override) {
+        return Err(AppError::new(
+            "bad_override",
+            "pick an account from the list",
+        ));
+    }
+    registry.save_recipe_defaults(entity_id, PAYCHECK, &paycheck::defaults_to_save(&choices))
 }
 
 /// Create the paycheck categories (Wages, Payroll taxes, ...) that are missing.
@@ -891,12 +978,21 @@ fn kernel_err(err: Error) -> AppError {
     AppError::new(code, format!("code={}", err.code.as_str()))
 }
 
+/// What the reviewer chose for one Commit: the category, paycheck overrides,
+/// and where to save them as recipe defaults (registry, entity id), if asked.
+#[derive(Default, Clone, Copy)]
+pub struct CommitPicks<'a> {
+    pub category_id: Option<&'a str>,
+    pub overrides: Option<&'a Choices>,
+    pub remember: Option<(&'a Registry, &'a str)>,
+}
+
 fn commit_found(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     group: &ReviewGroup,
-    category_id: Option<&str>,
+    picks: &CommitPicks,
     expected_revision: i64,
 ) -> Result<(), AppError> {
     match group.kind {
@@ -909,11 +1005,20 @@ fn commit_found(
         GroupKind::Suggested => {}
     }
     if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
-        let set = paycheck_set(kernel, hint_feed_ids, stubs, &instance)?;
+        let none = Choices::new();
+        let overrides = picks.overrides.unwrap_or(&none);
+        let (set, choices) = paycheck_set(kernel, hint_feed_ids, paychecks, &instance, overrides)?;
         commit_recipe(kernel, expected_revision, &set).map_err(kernel_err)?;
+        if let Some((registry, entity_id)) = picks.remember {
+            registry.save_recipe_defaults(
+                entity_id,
+                PAYCHECK,
+                &paycheck::defaults_to_save(&choices),
+            )?;
+        }
         return Ok(());
     }
-    let category = category_account(kernel, &group.recipe_id, category_id)?;
+    let category = category_account(kernel, &group.recipe_id, picks.category_id)?;
     let legs = legs(kernel, hint_feed_ids, group)?;
     let set = change_set(&group.recipe_id, &legs, category.as_ref())?;
     if let Some(GroupKey::Draft(draft_id)) = GroupKey::parse(&group.key) {
@@ -933,12 +1038,12 @@ fn commit_found(
 pub fn commit_group(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     key: &str,
-    category_id: Option<&str>,
+    picks: &CommitPicks,
     expected_revision: i64,
 ) -> Result<(), AppError> {
-    let board = load(kernel, hint_feed_ids, stubs, None)?;
+    let board = load(kernel, hint_feed_ids, paychecks, None)?;
     if board.revision != expected_revision {
         return Err(AppError::new(
             "stale_revision",
@@ -951,9 +1056,9 @@ pub fn commit_group(
     commit_found(
         kernel,
         hint_feed_ids,
-        stubs,
+        paychecks,
         &group,
-        category_id,
+        picks,
         expected_revision,
     )
 }
@@ -962,7 +1067,7 @@ pub fn commit_group(
 pub fn clear_recipe(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     key: &str,
     expected_revision: i64,
 ) -> Result<(), AppError> {
@@ -972,7 +1077,7 @@ pub fn clear_recipe(
             "only an Interpreted draft can be cleared",
         ));
     };
-    let board = load(kernel, hint_feed_ids, stubs, None)?;
+    let board = load(kernel, hint_feed_ids, paychecks, None)?;
     if find(&board, key).is_none() {
         return Err(AppError::new(
             "gone",
@@ -1046,7 +1151,7 @@ pub struct RunOutcome {
 pub fn commit_run(
     kernel: &mut Kernel,
     hint_feed_ids: &[String],
-    stubs: &[StubInput],
+    paychecks: &Paychecks,
     keys: &[String],
     expected_revision: i64,
 ) -> Result<RunOutcome, AppError> {
@@ -1059,14 +1164,21 @@ pub fn commit_run(
     let mut committed = 0;
     let mut revision = expected_revision;
     for key in keys {
-        let board = load(kernel, hint_feed_ids, stubs, None)?;
+        let board = load(kernel, hint_feed_ids, paychecks, None)?;
         let refused = match find(&board, key) {
             None => Some("gone"),
             Some(group) => match run_exclusion(group) {
                 Some(reason) => Some(reason),
-                None => commit_found(kernel, hint_feed_ids, stubs, &group.clone(), None, revision)
-                    .err()
-                    .map(|err| err.code),
+                None => commit_found(
+                    kernel,
+                    hint_feed_ids,
+                    paychecks,
+                    &group.clone(),
+                    &CommitPicks::default(),
+                    revision,
+                )
+                .err()
+                .map(|err| err.code),
             },
         };
         if refused.is_some() {
