@@ -5126,3 +5126,80 @@ fn classify_worklist(kernel: &Kernel, hint: &str) -> StripCounts {
     assert!(counts.holds(places.len()), "{counts:?}");
     counts
 }
+
+#[test]
+fn review_command_facts_load_the_current_event_lines_and_group() {
+    let tmp = Tmp::new("u35-facts");
+    let mut kernel = open_import(&tmp.db());
+    let books = chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    let feed = tx
+        .ensure_feed(NewFeed {
+            id: Some(uid("FED9")),
+            kind: "manual".to_string(),
+            name: "Synthetic".to_string(),
+        })
+        .expect("feed");
+    let observation = tx
+        .import_observations(ImportBatch {
+            feed_id: feed,
+            importer_id: "synthetic".to_string(),
+            importer_version: "1".to_string(),
+            document_id: None,
+            rows: vec![sample_row(&books.card_fin, "RB35")],
+        })
+        .expect("import")
+        .observation_ids[0]
+        .clone();
+    let event_id = tx
+        .append_event_with(
+            purchase(&books, "PX01", "PX02", &books.groceries, MINOR, "USD"),
+            observation_links(vec![ObservationLink {
+                line_index: 1,
+                observation_id: observation.clone(),
+            }]),
+        )
+        .expect("event");
+    let lines = event_lines(tx.db(), &event_id);
+    let group = tx
+        .reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: Some(uid("GR35")),
+            recipe_id: "u17_probe".to_string(),
+            recipe_version: "1".to_string(),
+            recipe_instance_id: None,
+            posting_ids: lines,
+        })
+        .expect("group");
+    tx.commit().expect("commit");
+
+    let facts =
+        review_command_facts(&kernel, std::slice::from_ref(&observation), &[]).expect("facts");
+    assert_eq!(facts.observations.len(), 1);
+    assert!(!facts.observations[0].voided);
+    assert_eq!(
+        facts.observations[0].review_state.as_deref(),
+        Some("reconciled")
+    );
+    assert!(facts.drafts.is_empty());
+    assert_eq!(facts.events.len(), 1);
+    assert_eq!(facts.events[0].event_id, event_id);
+    assert!(!facts.events[0].is_reversal);
+    assert!(!facts.events[0].superseded);
+    assert_eq!(facts.events[0].lines.len(), 2);
+    assert_eq!(facts.events[0].observation_ids, vec![observation.clone()]);
+    assert_eq!(facts.events[0].group_ids, vec![group.clone()]);
+    assert_eq!(facts.groups.len(), 1);
+    assert_eq!(facts.groups[0].group_id, group);
+    assert_eq!(facts.groups[0].live_observation_ids, vec![observation]);
+    assert_eq!(facts.groups[0].event_ids, vec![event_id]);
+    assert!(facts.events[0]
+        .lines
+        .iter()
+        .any(|line| line.side == "credit" && line.amount_minor == MINOR));
+
+    let missing =
+        review_command_facts(&kernel, &["not-a-ulid".to_string()], &[uid("ZZ99")]).expect("none");
+    assert!(missing.observations.is_empty());
+    assert!(missing.events.is_empty());
+}

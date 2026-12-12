@@ -122,7 +122,7 @@ Household forgiving a claim on Doug. Household debits Household gift (non-deduct
 A rule a recipe declares to find candidate participants for its settlement group (amount, date window, party, memo pattern, max participants). Hints live on the recipe, not in a global matcher.
 
 **Commit** (correction commit):
-An atomic, append-only batch of journal entries (reversals plus replacements). Valid only if every transaction and settlement group it touches is valid afterward. _Avoid_: "edit" for anything in the journal.
+An atomic, append-only batch of journal entries (reversals plus replacements). Valid only if every transaction and settlement group it touches is valid afterward. A review Correct names the current events to reverse and one replacement group. The reversal uses the target's effective date. The replacement may use another date. Every reconciled group of those events is dissolved in the same commit, and each non-voided observation is linked on the replacement and joins the new reconciled group. A dependent event or group left out of that commit is rejected (INV-013). _Avoid_: "edit" for anything in the journal.
 
 **Append-only journal**:
 Journal entries are never updated or deleted; apparent edits in the UI are reversals plus new entries. The one exception is the Superseded flag (ADR 0002 amendment).
@@ -251,7 +251,7 @@ Two levels.
 Both run at least on open. Neither repairs anything; findings surface as flagged open items. See ADR 0004.
 
 **Void** (of an observation):
-Removing an erroneous or duplicate observation from the import context. Appears as a delete to the user; recorded as an append-only tombstone. Ends that observation's live links and does not reverse or correct the kernel event or its lines. The line becomes Expected unless another live observation still links to it.
+Removing an erroneous or duplicate observation from the import context. Appears as a delete to the user; recorded as an append-only tombstone. The reason is `duplicate`, `extraction_error`, or `other`. Ends that observation's live links and does not reverse or correct the kernel event or its lines. The line becomes Expected unless another live observation still links to it. The review command voids an Unreviewed or Interpreted observation and drops it from its draft. A draft with nothing left dissolves. A Reconciled observation uses Correct. Restore writes nothing until U42, and a voided identity stays voided on reimport.
 
 **Worklist**:
 The strip of every non-hint, non-corroborating observation, live and voided. Unassigned + Suggested + Interpreted + Reconciled + Voided equals that set. Interpreted equals Draft + Needs answer + Blocked + Ready. A second line counts settlement groups (Suggested, Interpreted, Reconciled), plus open partial groups and their expected slots. Group counts are not observation counts. The strip carries an as-of stamp: the latest commit, the import-run count, and the recipe rules version. A month filter keeps observations whose occurred date is in that month. A suggestion is computed on the full unreviewed set, so a cross-month pair still marks the in-month leg Suggested. A group counts in a month when any member's date is in that month. Hint-feed rows stay on the imported-transaction list so an import can be checked; they are not in the strip and not a to-do. Open is a to-do state, not an end state. Voided stays in the sum and is not a to-do.

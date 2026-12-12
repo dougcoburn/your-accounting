@@ -1,11 +1,12 @@
 //! Recipe contract, expansion, suggestions, and paycheck compilation (U25, U27, U30, U28).
 //!
 //! Domain rules in this module take plain values and return plain values.
-//! [`apply`] is the only part that writes, and it calls the kernel transaction.
-//! It does not read a feed file and it does not know which screen called it.
+//! [`apply`] and [`correct`] write through the kernel transaction.
+//! Neither reads a feed file, and neither knows which screen called it.
 
 mod apply;
 mod contract;
+mod correct;
 mod expand;
 mod model;
 mod participant;
@@ -19,6 +20,7 @@ pub use contract::{
     SlotKind, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, N_SUM_MAX, PAYCHECK,
     PAYCHECK_WINDOW_DAYS, RECURRING_BILL, REFUND, REFUND_LINK_WINDOW_DAYS, TRANSFER, VERSION,
 };
+pub use correct::{commit_correction, replacement_of, CorrectionCommit, CorrectionOutcome};
 pub use expand::{
     cohort_net, expand_card_payoff, expand_card_purchase, expand_dividend, expand_recurring_bill,
     expand_refund, expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount,
