@@ -49,7 +49,7 @@ The as-of stamp is the latest commit sequence and its recorded-at, the `import_r
 
 ## Out of scope
 
-The review page (U37), the `worklist_counts` MCP tool, saved questions, statement deltas (U32), and any write. `worklist_counts` (unreviewed, interpreted, reconciled) stays as it is. Suggested and Unassigned are a split of unreviewed, so that older count still holds.
+The review page (U37), the `worklist_counts` MCP tool, saved questions, statement deltas (U32), and any write. Correct and Void are U35 slice 6 commands in `ya-app` `correct.rs`. `worklist_counts` (unreviewed, interpreted, reconciled) stays as it is. Suggested and Unassigned are a split of unreviewed, so that older count still holds.
 
 ## Load
 

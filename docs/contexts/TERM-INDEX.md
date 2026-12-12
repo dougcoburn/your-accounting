@@ -42,7 +42,7 @@ Retired entries are kept so old references resolve.
 | Case | ui | UI only. |
 | Category | ledger-core |  |
 | ChangeSet | recipes | Plain commit value. Not a database row. |
-| Commit | shared |  |
+| Commit | shared | Correct is reversal plus replacement, then dissolve and regroup, in one commit. |
 | Context participant | ledger-core | The `stage` / `validate` hook (KIS §3.14). |
 | Contra-expense | ledger-core | The posting pattern. |
 | Counterpart entity id | cross-entity |  |
@@ -122,7 +122,7 @@ Retired entries are kept so old references resolve.
 | Unrealized gain/loss | ledger-core | Moved from FX 2026-11-28. |
 | Valuation snapshot | ledger-core |  |
 | Visibility | shell | Viewer-relative presentation (ADR 0003). |
-| Void | observation-import | Tombstone; no kernel reversal. |
+| Void | observation-import | Tombstone with reason. The review command voids Unreviewed or Interpreted and drops a draft member. Restore writes nothing until U42. |
 | Worklist | read-models | Hint-feed and corroborating observations are not rows. Voided rows stay so the strip sums. |
 | Write-off | settlement | Booking by direction is a cross-entity recipe shape. |
 

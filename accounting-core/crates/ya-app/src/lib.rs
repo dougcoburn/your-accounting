@@ -19,10 +19,13 @@
 //!
 //! - [`transactions`]: the read-only imported-transaction list in `ya serve`.
 //! - [`worklist`]: the review-state strip (U34), shared by the page and its JSON.
+//! - [`correct`]: Correct and Void (U35). Correct is reversal plus replacement.
+//!   Void writes a tombstone. Restore is disabled until U42.
 //!
 //! Nothing here logs statement or paystub text, descriptions, or amounts.
 
 pub mod accounts;
+pub mod correct;
 pub mod error;
 pub mod extractor_map;
 pub mod hints;

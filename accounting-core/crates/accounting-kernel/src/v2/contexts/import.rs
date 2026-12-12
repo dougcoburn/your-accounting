@@ -15,7 +15,7 @@
 //! no committed `evidence_objects` row is `OrphanEvidence`. A committed hash
 //! whose file is missing or does not hash back is `EvidenceHashMismatch`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection};
@@ -542,6 +542,340 @@ fn load_worklist_stamp(kernel: &Kernel) -> Result<WorklistStamp, Error> {
         recorded_at,
         import_runs,
     })
+}
+
+/// One observation a review command may void or correct. No description,
+/// external id, or payload. `review_state` is `None` when the observation is
+/// voided or is not on the review view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationStanding {
+    pub id: String,
+    pub voided: bool,
+    pub review_state: Option<String>,
+}
+
+/// One line of an event the correction plan reads. No memo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLineFact {
+    pub ledger_account_id: String,
+    pub currency: String,
+    pub side: String,
+    pub amount_minor: i64,
+}
+
+/// An event named by the caller, or the current interpretation of a named
+/// observation. `observation_ids` are live links only. `group_ids` are the
+/// reconciled groups that hold this event's postings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFact {
+    pub event_id: String,
+    pub is_reversal: bool,
+    pub superseded: bool,
+    pub effective_date: String,
+    pub lines: Vec<EventLineFact>,
+    pub observation_ids: Vec<String>,
+    pub group_ids: Vec<String>,
+}
+
+/// Live observations and current events of one reconciled group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLegFact {
+    pub group_id: String,
+    pub live_observation_ids: Vec<String>,
+    pub event_ids: Vec<String>,
+}
+
+/// One member of a current draft. `expected_json` is present only for an
+/// expected slot, and it is not copied into an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftMemberRow {
+    pub role: String,
+    pub observation_id: Option<String>,
+    pub expected: bool,
+    pub expected_json: Option<String>,
+}
+
+/// A current draft that names one of the requested observations, with every
+/// member so the caller can redraft without the voided one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftGroupFact {
+    pub group_id: String,
+    pub members: Vec<DraftMemberRow>,
+}
+
+/// Rows a Correct or Void command needs. This read writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommandFacts {
+    pub observations: Vec<ObservationStanding>,
+    pub events: Vec<EventFact>,
+    pub groups: Vec<GroupLegFact>,
+    pub drafts: Vec<DraftGroupFact>,
+}
+
+/// Load standings, current interpretations, reconciled groups, and drafts for
+/// a review command.
+///
+/// An id that is not a ULID is ignored. A named event that does not exist is
+/// omitted, so the planner can refuse it as not current. Observations the
+/// caller did not name are still included when they share a reconciled group
+/// with a loaded event: the group's live legs and current events come back
+/// with that group. No description, external id, or payload is selected.
+pub fn review_command_facts(
+    kernel: &Kernel,
+    observation_ids: &[String],
+    event_ids: &[String],
+) -> Result<ReviewCommandFacts, Error> {
+    let mut observations = Vec::new();
+    let mut seen_observations = BTreeSet::new();
+    let mut event_id_set = BTreeSet::new();
+    for id in observation_ids {
+        if !is_ulid(id) || !seen_observations.insert(id.clone()) {
+            continue;
+        }
+        if let Some(standing) = load_standing(kernel, id)? {
+            observations.push(standing);
+        }
+        for event_id in current_event_ids(kernel, id)? {
+            event_id_set.insert(event_id);
+        }
+    }
+    for id in event_ids {
+        if is_ulid(id) {
+            event_id_set.insert(id.clone());
+        }
+    }
+    let mut events = Vec::new();
+    let mut group_ids = BTreeSet::new();
+    for event_id in &event_id_set {
+        if let Some(event) = load_event_fact(kernel, event_id)? {
+            group_ids.extend(event.group_ids.iter().cloned());
+            events.push(event);
+        }
+    }
+    events.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    let mut groups = Vec::new();
+    for group_id in &group_ids {
+        groups.push(load_group_legs(kernel, group_id)?);
+    }
+    Ok(ReviewCommandFacts {
+        observations,
+        events,
+        groups,
+        drafts: load_drafts_for(kernel, observation_ids)?,
+    })
+}
+
+fn load_standing(kernel: &Kernel, id: &str) -> Result<Option<ObservationStanding>, Error> {
+    match kernel.connection().query_row(
+        "SELECT
+            CASE WHEN EXISTS (
+                SELECT 1 FROM observation_voids v WHERE v.observation_id = o.id
+            ) THEN 1 ELSE 0 END,
+            (SELECT s.review_state FROM observation_review_state s
+              WHERE s.observation_id = o.id)
+         FROM observations o WHERE o.id = ?1",
+        [id],
+        |row| {
+            let voided: i64 = row.get(0)?;
+            Ok(ObservationStanding {
+                id: id.to_string(),
+                voided: voided != 0,
+                review_state: row.get(1)?,
+            })
+        },
+    ) {
+        Ok(standing) => Ok(Some(standing)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(err) => Err(read_err(err)),
+    }
+}
+
+fn current_event_ids(kernel: &Kernel, observation_id: &str) -> Result<Vec<String>, Error> {
+    query_strings(
+        kernel,
+        "SELECT DISTINCT e.id
+         FROM posting_observations po
+         JOIN journal_postings p ON p.id = po.posting_id
+         JOIN accounting_events e ON e.id = p.event_id
+         WHERE po.observation_id = ?1
+           AND e.superseded_by IS NULL
+           AND e.reverses_id IS NULL
+         ORDER BY e.id",
+        observation_id,
+    )
+}
+
+fn load_event_fact(kernel: &Kernel, event_id: &str) -> Result<Option<EventFact>, Error> {
+    let header = match kernel.connection().query_row(
+        "SELECT reverses_id IS NOT NULL, superseded_by IS NOT NULL, effective_date
+         FROM accounting_events WHERE id = ?1",
+        [event_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    ) {
+        Ok(header) => header,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(err) => return Err(read_err(err)),
+    };
+    let mut stmt = kernel
+        .connection()
+        .prepare(
+            "SELECT ledger_account_id, currency, side, amount_minor
+             FROM journal_postings WHERE event_id = ?1 ORDER BY rowid",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([event_id], |row| {
+            Ok(EventLineFact {
+                ledger_account_id: row.get(0)?,
+                currency: row.get(1)?,
+                side: row.get(2)?,
+                amount_minor: row.get(3)?,
+            })
+        })
+        .map_err(read_err)?;
+    let mut lines = Vec::new();
+    for row in rows {
+        lines.push(row.map_err(read_err)?);
+    }
+    Ok(Some(EventFact {
+        event_id: event_id.to_string(),
+        is_reversal: header.0 != 0,
+        superseded: header.1 != 0,
+        effective_date: header.2,
+        lines,
+        observation_ids: query_strings(
+            kernel,
+            "SELECT DISTINCT po.observation_id
+             FROM journal_postings p
+             JOIN posting_observations po ON po.posting_id = p.id
+             WHERE p.event_id = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM observation_voids v WHERE v.observation_id = po.observation_id
+               )
+             ORDER BY po.observation_id",
+            event_id,
+        )?,
+        group_ids: query_strings(
+            kernel,
+            "SELECT DISTINCT sp.group_id
+             FROM journal_postings p
+             JOIN settlement_postings sp ON sp.posting_id = p.id
+             JOIN settlement_group_current g
+               ON g.group_id = sp.group_id AND g.state = 'reconciled'
+             WHERE p.event_id = ?1
+             ORDER BY sp.group_id",
+            event_id,
+        )?,
+    }))
+}
+
+fn load_group_legs(kernel: &Kernel, group_id: &str) -> Result<GroupLegFact, Error> {
+    Ok(GroupLegFact {
+        live_observation_ids: query_strings(
+            kernel,
+            "SELECT DISTINCT po.observation_id
+             FROM settlement_postings sp
+             JOIN posting_observations po ON po.posting_id = sp.posting_id
+             WHERE sp.group_id = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM observation_voids v WHERE v.observation_id = po.observation_id
+               )
+             ORDER BY po.observation_id",
+            group_id,
+        )?,
+        event_ids: query_strings(
+            kernel,
+            "SELECT DISTINCT p.event_id
+             FROM settlement_postings sp
+             JOIN journal_postings p ON p.id = sp.posting_id
+             JOIN accounting_events e ON e.id = p.event_id
+             WHERE sp.group_id = ?1
+               AND e.superseded_by IS NULL
+               AND e.reverses_id IS NULL
+             ORDER BY p.event_id",
+            group_id,
+        )?,
+        group_id: group_id.to_string(),
+    })
+}
+
+fn load_drafts_for(
+    kernel: &Kernel,
+    observation_ids: &[String],
+) -> Result<Vec<DraftGroupFact>, Error> {
+    let mut group_ids = BTreeSet::new();
+    for id in observation_ids {
+        if !is_ulid(id) {
+            continue;
+        }
+        let found = query_strings(
+            kernel,
+            "SELECT DISTINCT g.group_id
+             FROM settlement_group_current g
+             JOIN settlement_group_states s ON s.group_id = g.group_id AND s.seq = g.seq
+             JOIN settlement_draft_participants dp ON dp.group_state_id = s.id
+             WHERE g.state = 'draft' AND dp.observation_id = ?1
+             ORDER BY g.group_id",
+            id,
+        )?;
+        group_ids.extend(found);
+    }
+    let mut drafts = Vec::new();
+    for group_id in group_ids {
+        drafts.push(DraftGroupFact {
+            members: load_draft_members(kernel, &group_id)?,
+            group_id,
+        });
+    }
+    Ok(drafts)
+}
+
+fn load_draft_members(kernel: &Kernel, group_id: &str) -> Result<Vec<DraftMemberRow>, Error> {
+    let mut stmt = kernel
+        .connection()
+        .prepare(
+            "SELECT dp.role, dp.observation_id, dp.expected_json
+             FROM settlement_group_current g
+             JOIN settlement_group_states s ON s.group_id = g.group_id AND s.seq = g.seq
+             JOIN settlement_draft_participants dp ON dp.group_state_id = s.id
+             WHERE g.group_id = ?1 AND g.state = 'draft'
+             ORDER BY dp.role, dp.observation_id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([group_id], |row| {
+            let expected_json: Option<String> = row.get(2)?;
+            Ok(DraftMemberRow {
+                role: row.get(0)?,
+                observation_id: row.get(1)?,
+                expected: expected_json.is_some(),
+                expected_json,
+            })
+        })
+        .map_err(read_err)?;
+    let mut members = Vec::new();
+    for row in rows {
+        members.push(row.map_err(read_err)?);
+    }
+    Ok(members)
+}
+
+fn query_strings(kernel: &Kernel, sql: &str, id: &str) -> Result<Vec<String>, Error> {
+    let mut stmt = kernel.connection().prepare(sql).map_err(read_err)?;
+    let rows = stmt
+        .query_map([id], |row| row.get::<_, String>(0))
+        .map_err(read_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    Ok(out)
 }
 
 /// One live observation a recipe may match. No description and no payload.
