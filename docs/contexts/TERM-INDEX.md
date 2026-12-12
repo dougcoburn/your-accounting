@@ -125,6 +125,7 @@ Retired entries are kept so old references resolve.
 | Void | observation-import | Tombstone with reason. The review command voids Unreviewed or Interpreted and drops a draft member. Restore writes nothing until U42. |
 | Tier (T1-T4) | read-models | New (slice 7). Evidence level of a suggestion from declared Match hints and saved rules; the review page shows it. |
 | Commit run | read-models | New (slice 7). Select T1/T2 simple groups, read a summary, then Commit N; each group is its own commit. |
+| Review gate | read-models | New (slice 9). ya review-gate: G0 to G8 against a counts-only ya-review-key/1 key; prints counts, key group ids and failure classes only. |
 | Recipe default | recipes | New (slice 7c). Saved per-entity choice for a recipe resolution field, such as a paycheck deferral account. |
 | Resolution override | recipes | New (slice 7c). Review-page pick for an ambiguous resolution field before Commit; may be saved as the Recipe default. |
 | Saved rule | recipes | New (slice 8). Made from a committed group: recipe type, account, account + description regex or account-pair scope, category effect, hit count. Only pre-fills; never commits. When rules at the winning scope disagree the category picker lists their categories first (no pre-selection). |

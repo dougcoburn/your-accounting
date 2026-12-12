@@ -147,3 +147,16 @@ Errors name the file index and the account key. They do not include a descriptio
 ## Review page (slice 7)
 
 Open http://127.0.0.1:PORT/e/ENTITY/review?month=2025-10 (or /review?entity=ENTITY&month=2025-10). The page is links and forms only, with no JavaScript. Suggestions show a tier and a Why line. Nothing is written until you click Commit, Commit N in a Commit run, Clear recipe, Add category or Void. Back up local-data before the first real commit.
+
+## Review gate (slice 9)
+
+ya review-gate checks the books against a counts-only answer key (ya-review-key/1, [recipe-review-loop-plan section 8](design/recipe-review-loop-plan.md)). It reads every entity in the data directory and writes nothing to the books:
+
+```
+./accounting-core/target/debug/ya review-gate --key ../your-accounting-private/october-key.json
+./accounting-core/target/debug/ya review-gate --key KEY --json
+```
+
+Keep a real key outside this checkout. The output is counts, the key's group ids (such as g04) and a failure class per failing group; it never prints a row ref, amount, description, merchant or account number. Exit status is 0 when every gate passes, 1 when one fails (or on an error), and 2 when G6 or G8 had no baseline.
+
+G6 (idempotence) and G8 (append-only across months) need a baseline from an earlier run. Save one with --baseline-out FILE (counts, event digests and commit-log digests; keep it outside the checkout too). Re-import the same statements and CSV, then run with --after-reimport FILE for G6. Import the next month, then run with --after-next-month FILE for G8. CI runs the gate on the synthetic key in fixtures/review/aligned through cargo test.

@@ -17,4 +17,4 @@ October counts: monarch rows 12, statement lines 10, grouped 9, ungrouped 1, exp
 
 paystubs/mapped.txt is recipe-ready and has three deposit legs.
 paystubs/unmapped.txt has one unmapped deduction label, so it is not recipe-ready.
-g04 is an ambiguous tie the key does not accept. The gate that would fail it is a later slice.
+g04 is an ambiguous tie the key does not accept, so ya review-gate fails G0 for it.
