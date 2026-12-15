@@ -78,6 +78,9 @@ pub struct KeyGroup {
     pub deferred: bool,
     pub partial: Option<KeyPartial>,
     pub ambiguous_ok: bool,
+    /// Split hints the key declares: each is the row refs (two or more, all in
+    /// rows) that together are one statement line. Optional; absent is none.
+    pub splits: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +236,70 @@ fn parse_partial(object: &Map<String, Value>, at: &str) -> Result<Option<KeyPart
 
 /// Parse and check a ya-review-key/1 key. Errors name a field and an index,
 /// never a value from the key.
+/// A group's optional "splits": [[ref, ref, ...], ...]. Each split lists two or
+/// more of the group's row refs; no ref is in two splits. Absent or null is none,
+/// so keys written before split hints stay valid.
+fn parse_splits(
+    object: &Map<String, Value>,
+    rows: &[String],
+    at: &str,
+) -> Result<Vec<Vec<String>>, AppError> {
+    let list = match object.get("splits") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(bad(format!("{at}.splits must be an array"))),
+    };
+    let mut used = BTreeSet::new();
+    let mut splits = Vec::new();
+    for (index, split) in list.iter().enumerate() {
+        let refs = split
+            .as_array()
+            .ok_or_else(|| bad(format!("{at}.splits[{index}] must be an array of row refs")))?;
+        if refs.len() < 2 {
+            return Err(bad(format!(
+                "{at}.splits[{index}] needs two or more row refs"
+            )));
+        }
+        let mut split_refs = Vec::new();
+        for reference in refs {
+            let reference = reference
+                .as_str()
+                .filter(|r| is_ref(r) && rows.iter().any(|row| row == r))
+                .ok_or_else(|| bad(format!("{at}.splits[{index}] lists a ref not in rows")))?;
+            if !used.insert(reference.to_string()) {
+                return Err(bad(format!("{at}.splits[{index}] repeats a ref")));
+            }
+            split_refs.push(reference.to_string());
+        }
+        split_refs.sort();
+        splits.push(split_refs);
+    }
+    Ok(splits)
+}
+
+/// G0 split check. Pure. declared is (key group id, refs) per declared split;
+/// actual is the refs of each split hint the books matched. A split the books
+/// found that the key does not declare is undeclared_split (subject: the key
+/// group of its rows, or "-"); a declared split the books did not find is
+/// split_mismatch (subject: its key group).
+pub fn split_failures<'a>(
+    declared: &[(&'a str, Vec<String>)],
+    actual: &[(Option<&'a str>, Vec<String>)],
+) -> Vec<(&'a str, &'static str)> {
+    let mut out = Vec::new();
+    for (group, refs) in actual {
+        if !declared.iter().any(|(_, want)| want == refs) {
+            out.push((group.unwrap_or("-"), "undeclared_split"));
+        }
+    }
+    for (group, refs) in declared {
+        if !actual.iter().any(|(_, found)| found == refs) {
+            out.push((*group, "split_mismatch"));
+        }
+    }
+    out
+}
+
 pub fn parse_key(text: &str) -> Result<ReviewKey, AppError> {
     let value: Value = serde_json::from_str(text).map_err(|_| bad("the key is not JSON"))?;
     let root = value
@@ -300,6 +367,7 @@ pub fn parse_key(text: &str) -> Result<ReviewKey, AppError> {
         if rows.is_empty() {
             return Err(bad(format!("{at}.rows is empty")));
         }
+        let splits = parse_splits(object, &rows, &at)?;
         groups.push(KeyGroup {
             id: id.to_string(),
             recipe: recipe.to_string(),
@@ -308,6 +376,7 @@ pub fn parse_key(text: &str) -> Result<ReviewKey, AppError> {
             deferred: flag(object, "deferred", &at)?,
             partial: parse_partial(object, &at)?,
             ambiguous_ok: flag(object, "ambiguous_ok", &at)?,
+            splits,
         });
     }
     let mut expected_unmatched = BTreeMap::new();
@@ -435,6 +504,8 @@ pub struct EntityFacts {
     pub unhinted_statements: Vec<String>,
     /// (hint observation ids, statement observation ids) per tie.
     pub ties: Vec<(Vec<String>, Vec<String>)>,
+    /// (hint observation ids, statement observation id) per split hint.
+    pub splits: Vec<(Vec<String>, String)>,
     pub groups: Vec<GroupFact>,
     /// Doctor findings of severity bugcheck or import.
     pub doctor_failing: i64,
@@ -643,6 +714,11 @@ impl<'a> Index<'a> {
             for (hint, statement) in &entity.joined {
                 index.hint_joined.insert(hint, statement);
             }
+            for (hints, statement) in &entity.splits {
+                for hint in hints {
+                    index.hint_joined.insert(hint, statement);
+                }
+            }
             for (hints, statements) in &entity.ties {
                 for hint in hints {
                     index.tied_hints.insert(hint, statements);
@@ -825,8 +901,30 @@ fn g0_correspondence(
     let ref_of = |id: &str| hint_info.get(id).map(|(r, _)| *r).unwrap_or("");
     let (mut matched, mut unmatched_monarch, mut expected_unmatched) = (0, 0, 0);
     let (mut unmatched_statement, mut ambiguous, mut ambiguous_ok) = (0, 0, 0);
+    let (mut split_lines, mut split_rows) = (0, 0);
+    let mut actual_splits: Vec<(Option<&str>, Vec<String>)> = Vec::new();
     for entity in &input.entities {
         matched += entity.joined.iter().filter(|(h, _)| in_scope(h)).count();
+        // A split hint is one matched statement line, however many rows it has.
+        for (hints, statement) in &entity.splits {
+            if !hints.iter().any(|h| in_scope(h)) && !index.statement_in_month(statement) {
+                continue;
+            }
+            matched += 1;
+            split_lines += 1;
+            split_rows += hints.len();
+            let mut refs: Vec<String> = hints.iter().map(|h| ref_of(h).to_string()).collect();
+            refs.sort();
+            let groups: BTreeSet<&str> = refs
+                .iter()
+                .filter_map(|r| lookup.group_of_ref.get(r.as_str()).map(|g| g.id.as_str()))
+                .collect();
+            let group = match (groups.len(), groups.iter().next()) {
+                (1, Some(id)) => Some(*id),
+                _ => None,
+            };
+            actual_splits.push((group, refs));
+        }
         for hint in entity.unjoined_hints.iter().filter(|h| in_scope(h)) {
             let reference = ref_of(hint);
             if key.expected_unmatched.contains_key(reference)
@@ -883,6 +981,28 @@ fn g0_correspondence(
             }
         }
     }
+    let declared: Vec<(&str, Vec<String>)> = key
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.splits
+                .iter()
+                .map(move |refs| (g.id.as_str(), refs.clone()))
+        })
+        .filter(|(_, refs)| {
+            refs.iter().any(|r| {
+                index
+                    .hint_by_ref
+                    .get(r.as_str())
+                    .is_some_and(|h| in_month(&h.occurred_date, month))
+            })
+        })
+        .collect();
+    let mut split_mismatch = 0;
+    for (subject, class) in split_failures(&declared, &actual_splits) {
+        split_mismatch += 1;
+        gate.fail(subject, class);
+    }
     let mut mismatch = 0;
     for (group, placement) in placements {
         let class = match placement {
@@ -900,6 +1020,9 @@ fn g0_correspondence(
     gate.count("ambiguous", ambiguous);
     gate.count("ambiguous_ok", ambiguous_ok);
     gate.count("correspondence_mismatch", mismatch);
+    gate.count("split_lines", split_lines);
+    gate.count("split_rows", split_rows);
+    gate.count("split_mismatch", split_mismatch);
     gate.done()
 }
 
@@ -918,6 +1041,22 @@ fn g1_imported(key: &ReviewKey, input: &GateInput) -> GateResult {
     }
     let statement_lines = statements.get(month).copied().unwrap_or(0);
     let monarch_rows = hints.get(month).copied().unwrap_or(0);
+    // Rows of a split hint are imported rows like any other; this count says
+    // how many of the month's rows are split legs of one statement line.
+    let month_hints: BTreeSet<&str> = input
+        .entities
+        .iter()
+        .flat_map(|e| e.hints.iter())
+        .filter(|h| !h.voided && in_month(&h.occurred_date, month))
+        .map(|h| h.id.as_str())
+        .collect();
+    let split_rows = input
+        .entities
+        .iter()
+        .flat_map(|e| e.splits.iter().flat_map(|(hints, _)| hints.iter()))
+        .filter(|h| month_hints.contains(h.as_str()))
+        .count();
+    gate.count("split_rows", split_rows);
     gate.count("statement_lines", statement_lines);
     gate.set("expected_statement_lines", key.totals.statement_lines);
     gate.count("monarch_rows", monarch_rows);
@@ -1567,6 +1706,16 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
                 .collect(),
             unjoined_hints: join.unjoined_hint_ids.clone(),
             unhinted_statements: join.unhinted_statement_ids.clone(),
+            splits: join
+                .split
+                .iter()
+                .map(|s| {
+                    (
+                        s.hint_observation_ids.clone(),
+                        s.statement_observation_id.clone(),
+                    )
+                })
+                .collect(),
             ties: join
                 .ambiguous
                 .iter()
@@ -1713,8 +1862,12 @@ mod tests {
         );
         let parsed = parse_key(&std::fs::read_to_string(path).unwrap()).expect("key");
         assert!(parsed.synthetic);
-        assert_eq!(parsed.groups.len(), 7);
+        assert_eq!(parsed.groups.len(), 8);
         assert_eq!(parsed.expected_unmatched.len(), 3);
+        // g08 declares a split; the groups written before splits have none.
+        assert_eq!(parsed.groups[7].splits.len(), 1);
+        assert_eq!(parsed.groups[7].splits[0].len(), 3);
+        assert!(parsed.groups[..7].iter().all(|g| g.splits.is_empty()));
         assert_eq!(
             parsed.groups[0].partial,
             Some(KeyPartial {
@@ -1999,5 +2152,121 @@ mod tests {
             assert!(!text.contains(leak), "{leak}");
             assert!(!json.contains(leak), "{leak}");
         }
+    }
+
+    fn split_key(declare: bool) -> ReviewKey {
+        let mut group = json!({ "id": "g02", "recipe": "card_purchase", "division": "acme-corp",
+                                "rows": [R1, R2, R3] });
+        if declare {
+            group["splits"] = json!([[R3, R1, R2]]);
+        }
+        key(json!([group]), json!([]), json!([]))
+    }
+
+    fn split_input(split: bool) -> GateInput {
+        let hints = vec![
+            hint("h1", R1, "2025-10-10"),
+            hint("h2", R2, "2025-10-10"),
+            hint("h3", R3, "2025-10-10"),
+        ];
+        GateInput {
+            month: "2025-10".into(),
+            entities: vec![EntityFacts {
+                slug: "acme-corp".into(),
+                hints,
+                statements: vec![line("s1", "2025-10-11", "reconciled")],
+                splits: if split {
+                    vec![(vec!["h1".into(), "h2".into(), "h3".into()], "s1".into())]
+                } else {
+                    Vec::new()
+                },
+                unjoined_hints: if split {
+                    Vec::new()
+                } else {
+                    vec!["h1".into(), "h2".into(), "h3".into()]
+                },
+                unhinted_statements: if split { Vec::new() } else { vec!["s1".into()] },
+                groups: vec![group("x1", "card_purchase", true, 0, &["s1"])],
+                ..EntityFacts::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn old_keys_parse_with_no_splits_and_bad_splits_are_refused() {
+        assert!(transfer_key().groups[0].splits.is_empty());
+        assert_eq!(
+            split_key(true).groups[0].splits,
+            vec![vec![R1.to_string(), R2.to_string(), R3.to_string()]]
+        );
+        let parse = |splits: Value| {
+            let text = json!({
+                "schema": KEY_SCHEMA, "month": "2025-10",
+                "totals": { "monarch_rows": 3, "grouped_rows": 3, "ungrouped_rows": 0, "groups": 1,
+                            "expected_unmatched_rows": 0, "statement_lines": 1 },
+                "groups": [{ "id": "g02", "recipe": "card_purchase", "division": "acme-corp",
+                             "rows": [R1, R2, R3], "splits": splits }],
+                "rows": [], "ungrouped": [],
+            })
+            .to_string();
+            parse_key(&text)
+        };
+        assert!(parse(Value::Null).is_ok());
+        assert!(parse(json!([[R1, R2]])).is_ok());
+        for bad in [
+            json!([[R1]]),
+            json!([[R1, R4]]),
+            json!([[R1, R2], [R2, R3]]),
+            json!("x"),
+        ] {
+            assert_eq!(parse(bad).unwrap_err().code, "key");
+        }
+    }
+
+    #[test]
+    fn split_failures_compares_declared_and_found_splits() {
+        let refs = |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(split_failures(
+            &[("g02", refs(&[R1, R2]))],
+            &[(Some("g02"), refs(&[R1, R2]))]
+        )
+        .is_empty());
+        assert_eq!(
+            split_failures(&[], &[(Some("g02"), refs(&[R1, R2]))]),
+            vec![("g02", "undeclared_split")]
+        );
+        assert_eq!(
+            split_failures(&[("g02", refs(&[R1, R2]))], &[(None, refs(&[R1, R3]))]),
+            vec![("-", "undeclared_split"), ("g02", "split_mismatch")]
+        );
+    }
+
+    #[test]
+    fn g0_counts_a_split_as_one_matched_line() {
+        let report = evaluate(&split_key(true), &split_input(true), None, None);
+        let g0 = report.gate("G0");
+        assert_eq!(g0.status, Status::Pass, "{:?}", g0.failures);
+        assert_eq!(g0.count("matched"), 1);
+        assert_eq!(g0.count("split_lines"), 1);
+        assert_eq!(g0.count("split_rows"), 3);
+        assert_eq!(g0.count("unmatched_monarch"), 0);
+        assert_eq!(g0.count("unmatched_statement"), 0);
+        assert_eq!(
+            report.gate("G2").status,
+            Status::Pass,
+            "{:?}",
+            report.gate("G2").failures
+        );
+        assert_eq!(report.gate("G1").count("split_rows"), 3);
+        // The same books against a key that does not declare the split.
+        let undeclared = evaluate(&split_key(false), &split_input(true), None, None);
+        assert!(undeclared.gate("G0").fails("g02", "undeclared_split"));
+        // A declared split the books did not find: three unmatched rows, one line.
+        let missing = evaluate(&split_key(true), &split_input(false), None, None);
+        let g0 = missing.gate("G0");
+        assert!(g0.fails("g02", "split_mismatch"));
+        assert_eq!(g0.count("unmatched_monarch"), 3);
+        assert_eq!(g0.count("unmatched_statement"), 1);
+        assert_eq!(g0.count("split_mismatch"), 1);
     }
 }

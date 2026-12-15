@@ -2237,6 +2237,7 @@ fn review_commit(dir: &Path, slug: &str, key: &str, category: Option<&str>) {
             overrides: None,
             remember: None,
             rules: None,
+            split_categories: None,
         },
         rev,
     )

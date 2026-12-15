@@ -22,9 +22,10 @@ pub use contract::{
 };
 pub use correct::{commit_correction, replacement_of, CorrectionCommit, CorrectionOutcome};
 pub use expand::{
-    cohort_net, expand_card_payoff, expand_card_purchase, expand_dividend, expand_recurring_bill,
-    expand_refund, expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount,
-    Leg, RefundTarget,
+    cohort_net, expand_card_payoff, expand_card_purchase, expand_card_purchase_split,
+    expand_dividend, expand_recurring_bill, expand_recurring_bill_split, expand_refund,
+    expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount, Leg,
+    RefundTarget, SplitPart,
 };
 pub use model::{
     ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedMember, PlannedPosting, PlannedRefund,

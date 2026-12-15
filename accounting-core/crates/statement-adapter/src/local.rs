@@ -52,13 +52,30 @@ pub struct ImportConfig {
 /// A Monarch account bound to one entity. A last-4 row names a financial
 /// account. A payroll row names the Monarch account and is the payroll
 /// cross-check (not posted).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// An explicit row also carries monarch_account, the full Monarch account
+/// name (the Account column, e.g. "Cinder Visa (...5582)"), and optionally the
+/// institution and kind of the ya account it maps to. Explicit rows may share
+/// a last 4; each serves only its own Monarch account name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HintAccount {
     pub last4: Option<String>,
     pub name: Option<String>,
     pub financial_account_id: Option<String>,
     pub entity: Option<String>,
     pub payroll: bool,
+    pub monarch_account: Option<String>,
+    pub institution: Option<String>,
+    pub kind: Option<String>,
+}
+
+/// A Monarch account name compared for an explicit mapping: trimmed, single
+/// spaces, lowercase.
+pub fn monarch_account_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +150,9 @@ fn parse_config(text: &str) -> Result<ImportConfig, ()> {
                 "financial_account_id" => account.financial_account_id = Some(quoted(value)?),
                 "entity" => account.entity = Some(quoted(value)?),
                 "payroll" => account.payroll = bool_value(value)?,
+                "monarch_account" => account.monarch_account = Some(quoted(value)?),
+                "institution" => account.institution = Some(quoted(value)?),
+                "kind" => account.kind = Some(quoted(value)?),
                 _ => return Err(()),
             },
             None => match key {
@@ -178,18 +198,16 @@ fn flush_table(config: &mut ImportConfig, table: Option<OpenTable>) {
 }
 
 fn empty_hint() -> HintAccount {
-    HintAccount {
-        last4: None,
-        name: None,
-        financial_account_id: None,
-        entity: None,
-        payroll: false,
-    }
+    HintAccount::default()
 }
 
 /// Both hint-feed keys, or neither. A payroll row is a name only. Any other
 /// row is a 4-digit last 4, a financial account, and an entity. The same
-/// last 4 or the same name cannot be mapped twice.
+/// name cannot be mapped twice. A last 4 is mapped at most once by a row
+/// without monarch_account; explicit rows (with monarch_account) may share a
+/// last 4, and no two name the same Monarch account. institution and kind go
+/// only with monarch_account and, when the file has an [[account]] row for the
+/// same financial account, must equal its bank and kind.
 fn validate_hints(config: &ImportConfig) -> Result<(), ()> {
     match (&config.hint_feed_id, &config.hint_feed_name) {
         (None, None) if config.hint_account.is_empty() => return Ok(()),
@@ -198,7 +216,48 @@ fn validate_hints(config: &ImportConfig) -> Result<(), ()> {
     }
     let mut last4s = std::collections::BTreeSet::new();
     let mut names = std::collections::BTreeSet::new();
+    let mut monarch_names = std::collections::BTreeSet::new();
     for account in &config.hint_account {
+        let explicit = match account.monarch_account.as_deref() {
+            None => {
+                if account.institution.is_some() || account.kind.is_some() {
+                    return Err(());
+                }
+                false
+            }
+            Some(name) => {
+                let key = monarch_account_key(name);
+                if account.payroll
+                    || !plain_value(name)
+                    || key.is_empty()
+                    || !monarch_names.insert(key)
+                {
+                    return Err(());
+                }
+                if [&account.institution, &account.kind].iter().any(|value| {
+                    value
+                        .as_deref()
+                        .is_some_and(|v| !plain_value(v) || v.trim().is_empty())
+                }) {
+                    return Err(());
+                }
+                let statement_row = config.account.iter().find(|row| {
+                    Some(row.financial_account_id.as_str())
+                        == account.financial_account_id.as_deref()
+                });
+                if let Some(row) = statement_row {
+                    if account
+                        .institution
+                        .as_deref()
+                        .is_some_and(|v| v != row.bank)
+                        || account.kind.as_deref().is_some_and(|v| v != row.kind)
+                    {
+                        return Err(());
+                    }
+                }
+                true
+            }
+        };
         let entity = account.entity.as_deref().unwrap_or("");
         if !plain_value(entity) {
             return Err(());
@@ -219,7 +278,7 @@ fn validate_hints(config: &ImportConfig) -> Result<(), ()> {
                 || !last4.bytes().all(|byte| byte.is_ascii_digit())
                 || !plain_value(id)
                 || account.name.is_some()
-                || !last4s.insert(last4.to_string())
+                || (!explicit && !last4s.insert(last4.to_string()))
             {
                 return Err(());
             }
@@ -421,13 +480,24 @@ pub fn append_hint_account(path: &Path, row: &HintAccount) -> Result<(), ImportE
 }
 
 fn hint_values_plain(row: &HintAccount) -> bool {
-    row.last4.as_deref().is_none_or(plain_value)
+    row.monarch_account.as_deref().is_none_or(plain_value)
+        && row.institution.as_deref().is_none_or(plain_value)
+        && row.kind.as_deref().is_none_or(plain_value)
+        && row.last4.as_deref().is_none_or(plain_value)
         && row.name.as_deref().is_none_or(plain_value)
         && row.financial_account_id.as_deref().is_none_or(plain_value)
         && row.entity.as_deref().is_none_or(plain_value)
 }
 
 fn hint_conflicts(existing: &HintAccount, row: &HintAccount) -> bool {
+    match (&existing.monarch_account, &row.monarch_account) {
+        (Some(left), Some(right)) => {
+            return monarch_account_key(left) == monarch_account_key(right)
+        }
+        (None, None) => {}
+        // An explicit row and a last-4 row may share a last 4.
+        _ => return false,
+    }
     match (&existing.last4, &row.last4) {
         (Some(left), Some(right)) if left == right => return true,
         _ => {}
@@ -446,6 +516,15 @@ fn hint_block(row: &HintAccount) -> String {
     }
     if let Some(name) = &row.name {
         out.push_str(&format!("name = \"{name}\"\n"));
+    }
+    if let Some(name) = &row.monarch_account {
+        out.push_str(&format!("monarch_account = \"{name}\"\n"));
+    }
+    if let Some(institution) = &row.institution {
+        out.push_str(&format!("institution = \"{institution}\"\n"));
+    }
+    if let Some(kind) = &row.kind {
+        out.push_str(&format!("kind = \"{kind}\"\n"));
     }
     if let Some(id) = &row.financial_account_id {
         out.push_str(&format!("financial_account_id = \"{id}\"\n"));

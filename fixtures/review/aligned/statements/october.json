@@ -58,7 +58,7 @@
       },
       "summary": {
         "beginning_balance": "518.50",
-        "ending_balance": "169.68"
+        "ending_balance": "259.68"
       },
       "transactions": [
         {
@@ -164,6 +164,19 @@
           "section": "purchases",
           "transaction_date": "2025-10-18",
           "transaction_id": "0a0b0c0d0e0f2a9be1f2a3b4c5d6e7f8"
+        },
+        {
+          "amount": "90.00",
+          "date": "2025-10-24",
+          "description": "Tansy Outfitters (fictional)",
+          "description_lines": [
+            "Tansy Outfitters (fictional)"
+          ],
+          "direction": "debit",
+          "index": 8,
+          "section": "purchases",
+          "transaction_date": "2025-10-24",
+          "transaction_id": "0a0b0c0d0e0f3a0be1f2a3b4c5d6e7f8"
         }
       ]
     },

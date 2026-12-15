@@ -57,6 +57,8 @@ pub struct GroupForm {
     pub rev: i64,
     pub category: Option<String>,
     pub month: Option<String>,
+    /// Per-leg categories of a split hint group (split.<i>).
+    pub split: Vec<String>,
 }
 
 /// Commit and Clear recipe forms: key, rev, optional category and month.
@@ -66,6 +68,7 @@ pub fn parse_group_form(form: &Form) -> Result<GroupForm, &'static str> {
         rev: revision(form)?,
         category: clean_token(field(form, "category")),
         month: clean_month(field(form, "month")),
+        split: parse_split_picks(form),
     })
 }
 
@@ -338,6 +341,81 @@ pub fn back_query(month: Option<&str>, pairs: &[(&str, &str)]) -> String {
     }
 }
 
+/// Most split legs a form carries (split.0 .. split.N-1).
+pub const MAX_SPLIT_LEGS: usize = 32;
+
+/// Per-leg category picks: split.<i>=<category id>, in leg order. A missing or
+/// bad value is an empty pick (the leg keeps its pre-fill).
+pub fn parse_split_picks(form: &Form) -> Vec<String> {
+    let mut picks: Vec<String> = (0..MAX_SPLIT_LEGS)
+        .map(|index| clean_token(field(form, &format!("split.{index}"))).unwrap_or_default())
+        .collect();
+    while picks.last().is_some_and(String::is_empty) {
+        picks.pop();
+    }
+    picks
+}
+
+/// split.<i> query pairs for a redirect, skipping empty picks.
+pub fn split_pairs(picks: &[String]) -> Vec<(String, String)> {
+    picks
+        .iter()
+        .enumerate()
+        .filter(|(_, pick)| !pick.is_empty())
+        .map(|(index, pick)| (format!("split.{index}"), pick.clone()))
+        .collect()
+}
+
+fn split_hidden(picks: &[String]) -> String {
+    split_pairs(picks)
+        .iter()
+        .map(|(name, value)| hidden(name, value))
+        .collect()
+}
+
+/// The per-leg category picker of a split hint group.
+fn split_section(
+    slug: &str,
+    month: Option<&str>,
+    group: &ReviewGroup,
+    categories: &[(String, String)],
+    picks: &[String],
+) -> String {
+    let mut rows = String::new();
+    for (index, leg) in group.split_legs.iter().enumerate() {
+        let chosen = picks
+            .get(index)
+            .filter(|pick| !pick.is_empty())
+            .cloned()
+            .or_else(|| leg.category_id.clone());
+        let mut options = option("", "(pick one)", chosen.is_none());
+        for (id, name) in categories {
+            options.push_str(&option(id, name, chosen.as_deref() == Some(id.as_str())));
+        }
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td class=\"num\">{}</td><td><select name=\"split.{}\">{}</select></td></tr>",
+            index + 1,
+            esc(if leg.monarch_category.is_empty() {
+                "\u{2014}"
+            } else {
+                leg.monarch_category.as_str()
+            }),
+            esc(&amount_text(Some(leg.amount_minor), Some(&leg.currency))),
+            index,
+            options
+        ));
+    }
+    format!(
+        "<section><h2>Split categories (expense)</h2><p class=\"muted\">Monarch split this statement line into {} rows. Each row is one anticipated leg; the journal posts one category line per leg.</p>\
+<form method=\"get\" action=\"/e/{}/review/group\">{}{}<table><thead><tr><th>Leg</th><th>Monarch category</th><th class=\"num\">Amount</th><th>Category</th></tr></thead><tbody>{}</tbody></table><button>Use split categories</button></form>",
+        group.split_legs.len(),
+        esc(slug),
+        hidden("key", &group.key),
+        hidden("month", month.unwrap_or("")),
+        rows
+    )
+}
+
 /// Fixed text for a result code. Unknown codes get a generic line.
 pub fn notice_text(code: &str) -> &'static str {
     match code {
@@ -363,6 +441,7 @@ pub fn notice_text(code: &str) -> &'static str {
         "not_t1_t2" => "Only T1 or T2 groups run in a Commit run.",
         "not_simple" => "Only simple recipe types run in a Commit run.",
         "hint_tie" => "Monarch hints tie on this group; open it to check.",
+        "split_hint" => "Several Monarch rows split this statement line; pick a category per leg.",
         "void_reason" => "Pick a Void reason.",
         "nothing_selected" => "Select at least one group.",
         "paycheck_setup" => "Create the paycheck categories first (Wages, Payroll taxes, Benefit deductions, Employer-paid benefits).",
@@ -653,6 +732,7 @@ pub fn render_group(
     category: Option<&str>,
     slots: &[SlotChoice],
     rule_scopes: &[(&str, &str)],
+    split_picks: &[String],
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -768,7 +848,9 @@ pub fn render_group(
         body.push_str(&slots_form(slug, board, group, slots));
     }
 
-    if let (Some(wanted), true) = (
+    if !group.split_legs.is_empty() && group.kind != GroupKind::Reconciled {
+        body.push_str(&split_section(slug, month, group, categories, split_picks));
+    } else if let (Some(wanted), true) = (
         category_type(&group.recipe_id),
         group.kind != GroupKind::Reconciled,
     ) {
@@ -880,12 +962,13 @@ pub fn render_group(
                 picks.push_str("<label><input type=\"checkbox\" name=\"save_default\" value=\"1\"> Also save these accounts as defaults</label>");
             }
             body.push_str(&format!(
-                "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}{}<button>Commit</button></form>",
+                "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}{}{}<button>Commit</button></form>",
                 esc(slug),
                 hidden("key", &group.key),
                 hidden("rev", &board.revision.to_string()),
                 hidden("month", month.unwrap_or("")),
                 hidden("category", category.unwrap_or("")),
+                split_hidden(split_picks),
                 picks
             ));
         }

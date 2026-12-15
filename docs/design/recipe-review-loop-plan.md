@@ -65,7 +65,8 @@ Server-rendered, links and forms only, no JavaScript (default for this slice; JS
 1. Candidates: same mapped financial account, same direction, equal `amount_minor`, Occurred dates within ±3 days (default, reversible; set for posting lag, which MAP leaves undefined for Monarch Date).
 2. Order candidate pairs by (absolute day difference, Monarch row ref, statement Observation id) and assign one-to-one in that order. This is deterministic.
 3. A component is **ambiguous** when more than one assignment is possible for the same amount, direction and account within the window (two identical charges, for example). It is never guessed: the pair is reported as `ambiguous`, not `matched`. If every Monarch row in the tie set is in the same key group (or all ungrouped), the key's `ambiguous_ok` flag lets the gate accept it, because every assignment gives the same recipe and Division.
-4. Counts reported: matched, unmatched Monarch rows, statement lines with no Monarch row, ambiguous.
+4. **Split hints.** Monarch rows the one-to-one join left with no candidate, two or more on the same account, direction, Occurred date and payee (Merchant, lowercase, single spaces, compared in memory only), whose amounts sum exactly to one statement line with no Monarch candidate (same account and direction, inside the window), match that line as a split. Exact 1:1 wins because only leftovers are offered. All the rows of that account, date and payee are one candidate and no subset is tried, so a partial sum never matches. Components are assigned as in step 3: only a unique assignment matches, otherwise the split is an ambiguous tie. On review the line is one card purchase (or recurring bill) with one anticipated leg per row and a category pick per leg.
+5. Counts reported: matched (a split is one), unmatched Monarch rows, statement lines with no Monarch row, ambiguous, split lines.
 
 **How hints feed U30.** Hints add evidence; they do not set the tier alone. A Monarch category nominates a recipe type through a local mapping (the owner's real category names stay out of the repo; the synthetic key uses invented names) and pre-fills the Category on a card purchase. A tag that matches the account owner restates ownership; a differing tag marks a cross-entity purchase, which is deferred (section 11). Tiers follow the decided rule (UX H3): T1 saved rule and all hints, T2 all hints, T3 some hints, T4 none. A category alone is at most T3 unless a saved rule names it. Every group the app proposes still needs a Commit.
 
@@ -114,7 +115,8 @@ Final. The PM's scope and acceptance criteria are folded in and checked against 
               "statement_lines": 0 },
   "groups": [ { "id": "g01", "recipe": "card_payoff", "division": "<entity slug>",
                 "rows": ["<row ref>", ...], "deferred": false,
-                "partial": null, "ambiguous_ok": false } ],
+                "partial": null, "ambiguous_ok": false,
+                "splits": [["<row ref>", "<row ref>", ...]] } ],
   "rows":   [ { "ref": "<row ref>", "expected_unmatched": null } ],
   "ungrouped": [ { "ref": "<row ref>", "expect": "unassigned" } ] }
 ```
@@ -123,12 +125,13 @@ Final. The PM's scope and acceptance criteria are folded in and checked against 
 - `partial` is `null`, or `{ "direction": "prior" | "later" | "both", "slots": n }` for a group with members outside October.
 - `expect` for an ungrouped row is `unassigned` or `voided`.
 - `deferred: true` marks reimbursement, contribution and loan groups.
+- `splits` is optional (absent or `null` means none, so keys written before it stay valid). Each entry lists two or more of the group's own row refs that together are one statement line (a Split hint); no ref is in two entries.
 
 **Output is counts only.** The command prints counts, the key's group ids (ordinals such as `g17`) for failing groups, and a failure class. It never prints a row ref, amount, description or merchant (default, reversible).
 
 **Gate (all must pass; scoped to October-dated members):**
 
-- **G0 Correspondence.** Using the join in section 5: matched rows, unmatched Monarch rows, statement lines with no Monarch row, ambiguous. Pass: 0 unmatched in each direction except rows the key flags `expected_unmatched`, and 0 ambiguous except `ambiguous_ok`.
+- **G0 Correspondence.** Using the join in section 5: matched rows, unmatched Monarch rows, statement lines with no Monarch row, ambiguous. Pass: 0 unmatched in each direction except rows the key flags `expected_unmatched`, and 0 ambiguous except `ambiguous_ok`. A split hint is one matched statement line (`split_lines`; its Monarch rows are `split_rows`), and it must be declared under the group's `splits` with exactly the same rows: a split the books found that the key does not declare is `undeclared_split`, a declared one the books did not find is `split_mismatch` (both counted in `split_mismatch`). G1 also reports `split_rows`.
 - **G1 Imported.** Live October statement Observations equal the key's `statement_lines`, and imported October hint rows equal `monarch_rows`. Counts for the other window months are reported, not gated.
 - **G2 Groups committed.** A key group is **satisfied** when the statement lines matching its Monarch rows are exactly the October-dated members of one settlement group with the key's recipe type and Division, and that group is committed (or, for a `partial` group, committed or Interpreted and Blocked with exactly `slots` Expected movements). Required recipe types: transfer, card payoff, card purchase, refund, dividend/interest, recurring bill, **paycheck**. For a paycheck, the stub's deposit legs are members of one paycheck instance and every group the stub requires is committed, except expected-slot groups per section 6. Committed groups with no key match = 0. A key group whose rows split or merge differently against statement lines is a **correspondence mismatch** (reported under G0), not a recipe failure.
 - **G3 Every Observation placed.** Unassigned = 0. Each other October Observation is Reconciled, Voided (key-listed), or Interpreted in a deferred type or as a partial group. Deferred groups (reimbursement, contribution, loan) need only be **identified** with the key's recipe type, member set and Division, not committed. The deferred count equals the key's. The key's one ungrouped row reconciles with the Unassigned or Voided count it expects.

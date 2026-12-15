@@ -198,6 +198,10 @@ fn assert_counts_only(output: &str) {
         "4.75",
         "12.00",
         "18.50",
+        "47.31",
+        "29.19",
+        "13.50",
+        "90.00",
         "2210",
         "5582",
         "3340",
@@ -216,7 +220,7 @@ fn assert_counts_only(output: &str) {
             refs.push(row["ref"].as_str().expect("ref").to_string());
         }
     }
-    assert_eq!(refs.len(), 15);
+    assert_eq!(refs.len(), 18);
     for reference in refs {
         assert!(!output.contains(&reference), "output leaks a row ref");
     }
@@ -245,23 +249,28 @@ fn synthetic_key_gates_the_october_import() {
     );
     assert_eq!(g0.count("unmatched_monarch"), 0);
     assert_eq!(g0.count("unmatched_statement"), 0);
-    assert_eq!(g0.failures.len(), 1);
+    assert_eq!(g0.failures.len(), 1, "{:?}", g0.failures);
     assert!(g0.fails("g04", "ambiguous"));
+    // g08: three Monarch rows are one statement line, matched once.
+    assert_eq!(g0.count("split_lines"), 1);
+    assert_eq!(g0.count("split_rows"), 3);
+    assert_eq!(g0.count("split_mismatch"), 0);
 
     let g1 = report.gate("G1");
     assert_eq!(g1.status, Status::Pass);
-    assert_eq!(g1.count("statement_lines"), 10);
-    assert_eq!(g1.count("monarch_rows"), 12);
+    assert_eq!(g1.count("statement_lines"), 11);
+    assert_eq!(g1.count("monarch_rows"), 15);
+    assert_eq!(g1.count("split_rows"), 3);
     assert_eq!(g1.count("statement_lines.2025-09"), 3);
     assert_eq!(g1.count("monarch_rows.2025-11"), 1);
 
     let g2 = report.gate("G2");
     assert_eq!(g2.status, Status::Fail);
-    for id in ["g01", "g02", "g03", "g05", "g06"] {
+    for id in ["g01", "g02", "g03", "g05", "g06", "g08"] {
         assert!(g2.fails(id, "not_committed"), "{id}");
     }
     assert!(g2.fails("g04", "correspondence"));
-    assert_eq!(g2.count("key_groups"), 6);
+    assert_eq!(g2.count("key_groups"), 7);
     assert_eq!(g2.count("satisfied"), 0);
 
     let g3 = report.gate("G3");
@@ -270,7 +279,7 @@ fn synthetic_key_gates_the_october_import() {
         "no reimbursement recipe yet"
     );
     assert_eq!(g3.count("expected_unassigned"), 1);
-    assert_eq!(g3.count("unassigned"), 10);
+    assert_eq!(g3.count("unassigned"), 11);
 
     for id in ["G4", "G5", "G7"] {
         assert_eq!(report.gate(id).status, Status::Pass, "{id}");

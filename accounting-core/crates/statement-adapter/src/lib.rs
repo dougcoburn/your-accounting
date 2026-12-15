@@ -59,8 +59,9 @@ pub use crate::headings::{is_placeholder_key, UnmappedHeading};
 pub use crate::local::{
     append_config_account, append_hint_account, ensure_hint_feed, error_column,
     extract_statement_files, import_statement_files, import_statement_paths, load_config,
-    repoint_config_text, statement_accounts, write_config_text, ConfigAccount, ExtractedFile,
-    FileResult, FileStatus, HintAccount, ImportConfig, LocalOutcome, UnmappedAccount,
+    monarch_account_key, repoint_config_text, statement_accounts, write_config_text, ConfigAccount,
+    ExtractedFile, FileResult, FileStatus, HintAccount, ImportConfig, LocalOutcome,
+    UnmappedAccount,
 };
 pub use crate::system::{new_id, open_entity, open_entity_with, RandomIds, UtcClock};
 pub use crate::unsupported::UnsupportedDetail;

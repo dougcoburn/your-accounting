@@ -9,14 +9,15 @@ mod recipes;
 mod tags;
 
 pub use import::{
-    hint_join, match_observations, observation_descriptions, observation_links,
-    recipe_instance_ids, register_hint_feed_check, review_command_facts, review_gate_facts,
-    worklist_counts, worklist_facts, AmbiguousHintTie, DraftGroupFact, DraftMemberRow,
-    DraftParticipant, EventFact, EventLineFact, EvidenceRecord, EvidenceTarget, GateEventLine,
-    GateGroupRow, GateHintRow, GroupLegFact, HintFeedPostingCheck, HintJoin, HintJoinCounts,
-    ImportBatch, ImportOutcome, JoinedHint, MatchObservation, NewEvidence, NewFeed,
-    ObservationImport, ObservationInput, ObservationLink, ObservationStanding, ReconciledGroupRow,
-    ReconciledLink, ReviewCommandFacts, ReviewGateFacts, WorklistCounts, WorklistFacts,
+    hint_join, hint_leg_facts, match_observations, match_splits, normalize_payee,
+    observation_descriptions, observation_links, recipe_instance_ids, register_hint_feed_check,
+    review_command_facts, review_gate_facts, worklist_counts, worklist_facts, AmbiguousHintTie,
+    DraftGroupFact, DraftMemberRow, DraftParticipant, EventFact, EventLineFact, EvidenceRecord,
+    EvidenceTarget, GateEventLine, GateGroupRow, GateHintRow, GroupLegFact, HintFeedPostingCheck,
+    HintJoin, HintJoinCounts, HintLegFact, ImportBatch, ImportOutcome, JoinedHint,
+    MatchObservation, NewEvidence, NewFeed, ObservationImport, ObservationInput, ObservationLink,
+    ObservationStanding, ReconciledGroupRow, ReconciledLink, ReviewCommandFacts, ReviewGateFacts,
+    SplitHintMatch, SplitHintRow, SplitOutcome, SplitStatementRow, WorklistCounts, WorklistFacts,
     WorklistObservation, WorklistStamp, CHECK_DOUBLE_CONSUMED, CHECK_EVIDENCE_HASH,
     CHECK_HINT_FEED_POSTED, CHECK_ORPHAN_EVIDENCE, CHECK_UNSEALED, HINT_JOIN_WINDOW_DAYS,
     PARTICIPANT_ID as OBSERVATION_IMPORT_ID,

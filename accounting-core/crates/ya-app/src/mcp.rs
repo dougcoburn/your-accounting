@@ -534,6 +534,7 @@ impl Server {
                 "still_voided": preview.still_voided,
                 "accounts": preview.accounts.iter().map(|account| json!({
                     "last4": account.last4,
+                    "monarch_account": account.monarch_account,
                     "entity": account.entity,
                     "payroll": account.payroll,
                     "rows": account.rows,
