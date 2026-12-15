@@ -7,7 +7,8 @@ use accounting_kernel::v2::is_ulid;
 
 use crate::html::{esc, hidden, option};
 use crate::mortgage::{
-    edit_legs, LegEdit, LegProblem, LegRole, LegSource, MortgageDetail, Stored, MAX_LEGS,
+    edit_legs, DisbursementStatus, LegEdit, LegProblem, LegRole, LegSource, MortgageDetail, Stored,
+    MAX_LEGS,
 };
 use crate::paycheck::{valid_slot, Choices, SlotChoice};
 use crate::review::{
@@ -473,6 +474,8 @@ pub fn notice_text(code: &str) -> &'static str {
         "account_unresolved" => "A line has no account yet. Pick one under the accounts section.",
         "legs_unresolved" => "These legs are not from a servicer statement (anticipated or a Monarch split). Check them, then Preview these legs to accept them as your edits.",
         "late_fee_unresolved" => "The statement has a late fee and no late-fee expense is set. Pick one under Mortgage accounts.",
+        "disbursement_no_escrow_asset" => "The statement lists payments made out of escrow, but the escrow account is not an escrow asset. Pick the loan's escrow asset under Mortgage accounts (or add it as an Other asset account), or nothing posts.",
+        "disbursement_account" => "The statement lists property tax or hazard insurance paid out of escrow and an expense account for it is not set. Pick one under Mortgage accounts.",
         "leg_sum" => "The legs do not add up to the payment. Nothing was written.",
         "leg_account" => "Every leg needs an account from the list.",
         "leg_amount" => "Every leg needs a positive amount such as 123.45.",
@@ -1304,6 +1307,27 @@ fn mortgage_section(
             .collect();
         body.push_str(&items.join(", "));
         body.push_str("</p>");
+    }
+    if !detail.disbursements.is_empty() {
+        body.push_str("<h3>Paid out of escrow</h3><p class=\"muted\">These are not part of the payment. Commit posts each as its own entry: the expense is debited and the escrow asset credited.</p><table><thead><tr><th>Date</th><th>Item</th><th class=\"num\">Amount</th><th>Expense</th><th>Status</th></tr></thead><tbody>");
+        for item in &detail.disbursements {
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{} ({})</td><td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&item.date),
+                esc(&item.label),
+                esc(item.kind.label()),
+                esc(&amount_text(Some(item.amount_minor), currency)),
+                esc(account_name(&detail.leg_accounts, item.account_id.as_deref())),
+                match item.status {
+                    DisbursementStatus::Post => "will post with the payment",
+                    DisbursementStatus::AlreadyPosted => "already posted (an earlier statement); skipped",
+                }
+            ));
+        }
+        body.push_str("</tbody></table>");
+        if let Some(code) = detail.disbursement_block() {
+            body.push_str(&format!("<p class=\"warn\">{}</p>", esc(notice_text(code))));
+        }
     }
     match detail.monarch_agrees {
         Some(true) => body.push_str("<p class=\"muted\">The Monarch split agrees with the statement legs.</p>"),

@@ -16,7 +16,7 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 | source-evidence | 8 | no |
 | doctor | 1 | no |
 | settlement and reconciliation | 7 | no |
-| recipes and matching | 22 | no |
+| recipes and matching | 24 | no |
 | cross-entity recipes | 5 | no |
 | FX | 9 | no |
 | application shell | 3 | no |
@@ -133,6 +133,8 @@ Retired entries are kept so old references resolve.
 | Mortgage statement | observation-import | New (slice 11). Evidence (media type application/vnd.ya.mortgage-statement) linked to one bank debit; parsed by ya_app::mortgage. |
 | Leg (mortgage payment) | recipes | New (slice 11). One debit line of mortgage_payment; legs sum exactly to the debit. |
 | Leg source | recipes | New (slice 11). override, evidence, monarch_hint, anticipated, in rank order. |
+| Escrow disbursement | recipes | New (slice 11b). Paid out of escrow per the statement; its own balanced entry (expense debit, escrow asset credit) committed with the payment; marker evidence makes it post once. |
+| Escrow asset account | recipes | New (slice 11b). The loan's Other asset account named for escrow: the default for the escrow leg and the disbursement credit. |
 | Anticipated leg | recipes | New (slice 11). From the loan's last statement, the remainder on principal; unresolved, never commits as is. |
 | Saved rule | recipes | New (slice 8). Made from a committed group: recipe type, account, account + description regex or account-pair scope, category effect, hit count. Only pre-fills; never commits. When rules at the winning scope disagree the category picker lists their categories first (no pre-selection). |
 | Description regex | recipes | New (slice 8b). Optional condition of a Saved rule: a validated, case-insensitive, linear-time regex matched in memory against the normalized description. Only the pattern is stored; never the text. |

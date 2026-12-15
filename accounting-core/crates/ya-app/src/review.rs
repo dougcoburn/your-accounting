@@ -32,15 +32,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use accounting_kernel::v2::{
     hint_join, hint_leg_facts, is_ulid, match_observations, normalize_payee,
     observation_descriptions, recipe_instance_ids, review_command_facts, substate, AccountType,
-    Code, Error, Kernel, LedgerKind, MatchObservation, NewLedgerAccount, Side,
-    HINT_JOIN_WINDOW_DAYS,
+    Code, Error, EvidenceTarget, Kernel, LedgerKind, MatchObservation, NewEvidence,
+    NewLedgerAccount, Side, HINT_JOIN_WINDOW_DAYS,
 };
 use accounting_recipes::v2::{
-    commit_recipe, contract, expand_card_payoff, expand_card_purchase, expand_card_purchase_split,
-    expand_dividend, expand_mortgage_payment, expand_recurring_bill, expand_recurring_bill_split,
-    expand_refund, expand_transfer, stage_changeset, CategoryAccount, ChangeSet, Leg, MortgagePart,
-    RecipeFault, SlotKind, SplitPart, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST,
-    MORTGAGE_PAYMENT, PAYCHECK, RECURRING_BILL, REFUND, TRANSFER,
+    add_escrow_disbursements, commit_recipe, contract, expand_card_payoff, expand_card_purchase,
+    expand_card_purchase_split, expand_dividend, expand_mortgage_payment, expand_recurring_bill,
+    expand_recurring_bill_split, expand_refund, expand_transfer, stage_changeset, CategoryAccount,
+    ChangeSet, Leg, MortgagePart, RecipeFault, SlotKind, SplitPart, CARD_PAYOFF, CARD_PURCHASE,
+    DIVIDEND_INTEREST, MORTGAGE_PAYMENT, PAYCHECK, RECURRING_BILL, REFUND, TRANSFER,
 };
 
 use crate::error::AppError;
@@ -1336,7 +1336,7 @@ fn commit_found(
             picks.legs,
         )?;
         let set = mortgage_set(kernel, hint_feed_ids, group, &detail)?;
-        commit_recipe(kernel, expected_revision, &set).map_err(kernel_err)?;
+        commit_mortgage(kernel, expected_revision, &set, &observation_id, &detail)?;
         if let Some((registry, entity_id)) = picks.remember {
             registry.save_recipe_defaults(
                 entity_id,
@@ -1399,6 +1399,42 @@ fn commit_found(
             }
         }
     }
+    Ok(())
+}
+
+/// Commit a mortgage payment with its escrow disbursements in one transaction.
+/// Each disbursement that posts also writes a marker, linked to the debit, so
+/// a later statement that lists the same disbursement skips it.
+fn commit_mortgage(
+    kernel: &mut Kernel,
+    expected_revision: i64,
+    set: &ChangeSet,
+    observation_id: &str,
+    detail: &mortgage::MortgageDetail,
+) -> Result<(), AppError> {
+    let mut tx = kernel
+        .begin_transaction(Some(expected_revision))
+        .map_err(kernel_err)?;
+    stage_changeset(&mut tx, set).map_err(kernel_err)?;
+    for plan in detail
+        .disbursements
+        .iter()
+        .filter(|plan| plan.status == mortgage::DisbursementStatus::Post)
+    {
+        let record = tx
+            .put_evidence(NewEvidence {
+                bytes: plan.marker.clone(),
+                filename: Some("escrow-disbursement".to_string()),
+                media_type: Some(mortgage::DISBURSEMENT_MEDIA_TYPE.to_string()),
+            })
+            .map_err(kernel_err)?;
+        tx.link_evidence(
+            &record.document_id,
+            EvidenceTarget::Observation(observation_id.to_string()),
+        )
+        .map_err(kernel_err)?;
+    }
+    tx.commit().map_err(kernel_err)?;
     Ok(())
 }
 
@@ -1573,6 +1609,8 @@ struct MortgageBooks {
     proposals: Vec<mortgage::Proposal>,
     expense: Vec<(String, String)>,
     escrow_assets: Vec<(String, String)>,
+    /// sha256 of each posted escrow-disbursement marker.
+    posted_markers: BTreeSet<String>,
 }
 
 fn mortgage_books(
@@ -1591,6 +1629,7 @@ fn mortgage_books(
         proposals: mortgage::proposals(&stored, &loans, &mortgage::debits(matched), &free_ids),
         expense: categories(kernel, "expense")?,
         escrow_assets: mortgage::escrow_assets(&accounts),
+        posted_markers: mortgage::posted_markers(kernel)?,
     })
 }
 
@@ -1631,6 +1670,7 @@ fn mortgage_detail_of(
         monarch_rows: monarch,
         expense: &books.expense,
         escrow_assets: &books.escrow_assets,
+        posted_markers: &books.posted_markers,
         defaults,
         overrides,
         edits,
@@ -1763,7 +1803,10 @@ fn mortgage_set(
             amount_minor,
         })
         .collect();
-    expand_mortgage_payment(leg, &parts).map_err(fault)
+    let set = expand_mortgage_payment(leg, &parts).map_err(fault)?;
+    let disbursements = mortgage::escrow_parts(detail)
+        .map_err(|code| AppError::new(code, format!("code={code}")))?;
+    add_escrow_disbursements(set, &disbursements).map_err(fault)
 }
 
 /// The mortgage view of a group: its detail (with the reviewer's overrides

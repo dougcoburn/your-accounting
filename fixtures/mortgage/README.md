@@ -12,6 +12,13 @@ The format is ya-mortgage-statement/1 (see docs/MORTGAGE_STATEMENTS.md):
   Received On:", a "Payment Breakdown" block with a late charge, an "Escrow
   Breakdown" block).
 - juniper-2025-11.json: the JSON form for the next Juniper payment.
+- layout-a-juniper-2025-12-escrow.txt: layout A with an "Escrow
+  Disbursements" block (a property tax and a hazard insurance payment made out
+  of escrow).
+- juniper-2026-01-escrow.json: the next payment, listing the same two
+  disbursements again plus a new one, to show a repeated disbursement posts
+  once.
 
 In each, principal + interest + escrow + late fee equals the total, and the
-escrow detail equals escrow, in integer cents.
+escrow detail equals escrow, in integer cents. Escrow disbursements are paid
+out of the escrow balance and are not part of the payment sum.

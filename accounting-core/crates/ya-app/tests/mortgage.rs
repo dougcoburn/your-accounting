@@ -930,3 +930,325 @@ fn the_cli_imports_a_statement_and_prints_no_amounts() {
         "{stderr}"
     );
 }
+
+// ----- escrow default and disbursements (slice 11b) ------------------------
+
+/// (ledger account id, side) to the sum of its postings, read directly.
+fn sums(dir: &Path) -> std::collections::BTreeMap<(String, String), i64> {
+    let conn = rusqlite::Connection::open(dir.join("db").join("household.sqlite")).expect("open");
+    let mut stmt = conn
+        .prepare(
+            "SELECT ledger_account_id, side, SUM(amount_minor) FROM journal_postings GROUP BY 1, 2",
+        )
+        .expect("prepare");
+    let rows = stmt
+        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
+        .expect("query");
+    rows.map(|r| r.expect("row")).collect()
+}
+
+fn count(dir: &Path, sql: &str) -> i64 {
+    let conn = rusqlite::Connection::open(dir.join("db").join("household.sqlite")).expect("open");
+    conn.query_row(sql, [], |r| r.get(0)).expect("count")
+}
+
+fn side(map: &std::collections::BTreeMap<(String, String), i64>, account: &str, side: &str) -> i64 {
+    map.get(&(account.to_string(), side.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn markers(dir: &Path) -> usize {
+    mortgage::posted_markers(&kernel(dir))
+        .expect("markers")
+        .len()
+}
+
+#[test]
+fn escrow_defaults_to_the_asset_and_disbursements_post_as_their_own_entries() {
+    let tmp = Tmp::new("escrow-post");
+    let h = household(&tmp.0);
+    // An expense that is also called Escrow must not win over the asset.
+    let expense_escrow = category(&tmp.0, "Escrow");
+    let tax = category(&tmp.0, "Property tax");
+    let hazard = category(&tmp.0, "Hazard insurance");
+    let escrow_ledger = ledger_of(&tmp.0, &h.escrow);
+    let loan_ledger = ledger_of(&tmp.0, &h.loan);
+    let interest_ledger = h.interest.clone();
+    let ids = import_rows(
+        &tmp.0,
+        vec![row(
+            &h.checking,
+            "dec",
+            245_000,
+            "2025-12-02",
+            "JUNIPER PMT",
+        )],
+    );
+    assert_eq!(
+        import(&tmp.0, "layout-a-juniper-2025-12-escrow.txt").outcome,
+        "linked"
+    );
+    let group = group_for(&board(&tmp.0), &ids[0]);
+    assert!(group.flags.is_empty(), "{:?}", group.flags);
+
+    let app = App::new(&tmp.0, PORT);
+    let page = get(
+        &app,
+        &format!("/e/household/review/group?key={}", group.key),
+    );
+    for needle in [
+        "Paid out of escrow",
+        "will post with the payment",
+        "1205.00 USD",
+        "842.00 USD",
+        "Property tax paid from escrow (expense)",
+        "Hazard insurance paid from escrow (expense)",
+        "The legs add up to the payment.",
+    ] {
+        assert!(page.contains(needle), "{needle}");
+    }
+    assert!(!page.contains("<script"));
+
+    let before = count(&tmp.0, "SELECT count(*) FROM journal_postings");
+    let committed = post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &group.key), ("rev", &rev(&tmp.0))],
+    );
+    assert!(location(&committed).contains("done=committed"));
+    let after = sums(&tmp.0);
+    // The payment: principal, interest, and escrow to the ASSET, not the expense.
+    assert_eq!(side(&after, &loan_ledger, "debit"), 61_899);
+    assert_eq!(side(&after, &interest_ledger, "debit"), 138_151);
+    assert_eq!(side(&after, &expense_escrow, "debit"), 0);
+    assert_eq!(side(&after, &escrow_ledger, "debit"), 44_950);
+    // The disbursements: their own expenses, credited to the escrow asset.
+    assert_eq!(side(&after, &tax, "debit"), 120_500);
+    assert_eq!(side(&after, &hazard, "debit"), 84_200);
+    assert_eq!(side(&after, &escrow_ledger, "credit"), 204_700);
+    // 4 payment postings plus 2 per disbursement.
+    assert_eq!(
+        count(&tmp.0, "SELECT count(*) FROM journal_postings"),
+        before + 8
+    );
+    assert_eq!(
+        count(
+            &tmp.0,
+            "SELECT count(*) FROM accounting_events WHERE description = 'escrow_disbursement'"
+        ),
+        2
+    );
+    assert_eq!(markers(&tmp.0), 2);
+    // The payment's own legs are unchanged: debits sum to the bank debit.
+    assert_eq!(
+        posted_debits(&tmp.0, &ids[0])
+            .iter()
+            .map(|(_, amount)| *amount)
+            .take(3)
+            .sum::<i64>(),
+        245_000
+    );
+
+    // Committing again changes nothing: the group is gone, nothing doubles.
+    let again = post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &group.key), ("rev", &rev(&tmp.0))],
+    );
+    assert!(!location(&again).contains("done=committed"));
+    assert_eq!(sums(&tmp.0), after);
+    assert_eq!(markers(&tmp.0), 2);
+    // The books stay healthy and the board still loads.
+    let report = kernel(&tmp.0).doctor(None).expect("doctor");
+    assert_eq!(report.exit_status, 0, "{:?}", report.findings.len());
+    let _ = board(&tmp.0);
+    let _ = (&tax, &hazard);
+}
+
+#[test]
+fn a_later_statement_listing_the_same_disbursement_posts_it_once() {
+    let tmp = Tmp::new("escrow-twice");
+    let h = household(&tmp.0);
+    let tax = category(&tmp.0, "Property tax");
+    let hazard = category(&tmp.0, "Hazard insurance");
+    let escrow_ledger = ledger_of(&tmp.0, &h.escrow);
+    let ids = import_rows(
+        &tmp.0,
+        vec![
+            row(&h.checking, "dec", 245_000, "2025-12-02", "JUNIPER PMT"),
+            row(&h.checking, "jan", 245_000, "2026-01-02", "JUNIPER PMT"),
+        ],
+    );
+    import(&tmp.0, "layout-a-juniper-2025-12-escrow.txt");
+    import(&tmp.0, "juniper-2026-01-escrow.json");
+    let app = App::new(&tmp.0, PORT);
+    // Before December is committed, January would post all three.
+    let jan_url = format!("/e/household/review/group?key=m.{}", ids[1]);
+    let page = get(&app, &jan_url);
+    assert_eq!(page.matches("will post with the payment").count(), 3);
+
+    let dec = group_for(&board(&tmp.0), &ids[0]);
+    assert!(location(&post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &dec.key), ("rev", &rev(&tmp.0))],
+    ))
+    .contains("done=committed"));
+    let page = get(&app, &jan_url);
+    assert_eq!(
+        page.matches("already posted (an earlier statement); skipped")
+            .count(),
+        2
+    );
+    assert_eq!(page.matches("will post with the payment").count(), 1);
+    let jan = group_for(&board(&tmp.0), &ids[1]);
+    assert!(jan.flags.is_empty(), "{:?}", jan.flags);
+    assert!(location(&post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &jan.key), ("rev", &rev(&tmp.0))],
+    ))
+    .contains("done=committed"));
+    let books = sums(&tmp.0);
+    // The December tax and policy are posted once; only the rider is new.
+    assert_eq!(side(&books, &tax, "debit"), 120_500);
+    assert_eq!(side(&books, &hazard, "debit"), 84_200 + 9_000);
+    assert_eq!(side(&books, &escrow_ledger, "credit"), 204_700 + 9_000);
+    assert_eq!(markers(&tmp.0), 3);
+}
+
+#[test]
+fn missing_accounts_refuse_disbursements_and_per_loan_overrides_save() {
+    let tmp = Tmp::new("escrow-missing");
+    let h = household(&tmp.0);
+    let loan = h.loan.clone();
+    let ids = import_rows(
+        &tmp.0,
+        vec![row(
+            &h.checking,
+            "dec",
+            245_000,
+            "2025-12-02",
+            "JUNIPER PMT",
+        )],
+    );
+    import(&tmp.0, "layout-a-juniper-2025-12-escrow.txt");
+    let app = App::new(&tmp.0, PORT);
+    // No property tax or hazard insurance expense exists: flagged and refused.
+    let group = group_for(&board(&tmp.0), &ids[0]);
+    assert!(
+        group.flags.contains(&"disbursement_account"),
+        "{:?}",
+        group.flags
+    );
+    let page = get(
+        &app,
+        &format!("/e/household/review/group?key={}", group.key),
+    );
+    assert!(page.contains("an expense account for it is not set"));
+    let before = rev(&tmp.0);
+    let refused = post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &group.key), ("rev", &before)],
+    );
+    assert!(location(&refused).contains("done=disbursement_account"));
+    assert_eq!(rev(&tmp.0), before, "nothing was written");
+
+    // Names that do not match the defaults: pick them, save for this loan.
+    let levy = category(&tmp.0, "Levies");
+    let cover = category(&tmp.0, "Cover");
+    let before = rev(&tmp.0);
+    let group = group_for(&board(&tmp.0), &ids[0]);
+    // An escrow override to an expense leaves no escrow asset to credit.
+    let refused = post(
+        &app,
+        "/e/household/review/commit",
+        &[
+            ("key", &group.key),
+            ("rev", &rev(&tmp.0)),
+            ("o.escrow", &levy),
+            ("o.property_tax", &levy),
+            ("o.hazard_insurance", &cover),
+        ],
+    );
+    assert!(location(&refused).contains("done=disbursement_no_escrow_asset"));
+    assert_eq!(rev(&tmp.0), before);
+
+    let done = post(
+        &app,
+        "/e/household/review/commit",
+        &[
+            ("key", &group.key),
+            ("rev", &rev(&tmp.0)),
+            ("o.property_tax", &levy),
+            ("o.hazard_insurance", &cover),
+            ("save_default", "1"),
+        ],
+    );
+    assert!(location(&done).contains("done=committed"));
+    let books = sums(&tmp.0);
+    assert_eq!(side(&books, &levy, "debit"), 120_500);
+    assert_eq!(side(&books, &cover, "debit"), 84_200);
+    let saved = inputs(&tmp.0).mortgage_defaults;
+    assert_eq!(
+        saved
+            .get(&format!("property_tax.{loan}"))
+            .map(String::as_str),
+        Some(levy.as_str())
+    );
+    assert_eq!(
+        saved
+            .get(&format!("hazard_insurance.{loan}"))
+            .map(String::as_str),
+        Some(cover.as_str())
+    );
+    assert_eq!(
+        saved.get(&format!("escrow.{loan}")).map(String::as_str),
+        Some(ledger_of(&tmp.0, &h.escrow).as_str())
+    );
+}
+
+#[test]
+fn the_gate_still_compares_the_payment_legs_when_disbursements_posted_with_it() {
+    let tmp = Tmp::new("escrow-gate");
+    let h = household(&tmp.0);
+    category(&tmp.0, "Property tax");
+    category(&tmp.0, "Hazard insurance");
+    let books = Books::new(tmp.0.clone());
+    hints::save_mapping(&books, "household", "last4", &h.checking, "").expect("mapping");
+    let debit = import_rows(
+        &tmp.0,
+        vec![row(
+            &h.checking,
+            "dec",
+            245_000,
+            "2025-12-02",
+            "JUNIPER PMT",
+        )],
+    )
+    .remove(0);
+    let csv = monarch_csv(&[
+        ("Mortgage Principal", "-618.99", "2025-12-02"),
+        ("Mortgage Interest", "-1381.51", "2025-12-02"),
+        ("Escrow", "-449.50", "2025-12-02"),
+    ]);
+    hints::import_csv(&books, &csv, false).expect("hints");
+    import(&tmp.0, "layout-a-juniper-2025-12-escrow.txt");
+    let group = group_for(&board(&tmp.0), &debit);
+    assert_eq!(group.recipe_id, "mortgage_payment");
+    let app = App::new(&tmp.0, PORT);
+    let done = post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &group.key), ("rev", &rev(&tmp.0))],
+    );
+    assert!(location(&done).contains("done=committed"));
+    assert_eq!(markers(&tmp.0), 2);
+    let gate = collect(&Books::new(tmp.0.clone()), "2025-12").expect("collect");
+    assert_eq!(
+        gate.entities[0].split_recipe,
+        vec![(debit, SplitRecipe::Agrees)]
+    );
+}

@@ -30,7 +30,7 @@ use accounting_kernel::v2::{
     days_apart, evidence_bytes, evidence_documents, match_observations, normalize_payee,
     EvidenceTarget, Kernel, MatchObservation, NewEvidence,
 };
-use accounting_recipes::v2::{within_window, MORTGAGE_WINDOW_DAYS};
+use accounting_recipes::v2::{within_window, EscrowDisbursementPart, MORTGAGE_WINDOW_DAYS};
 use serde_json::Value;
 
 use crate::error::AppError;
@@ -46,6 +46,10 @@ pub const MAX_BYTES: usize = 64 * 1024;
 pub const MAX_LEGS: usize = 12;
 /// Anticipation looks at the next monthly debit after the last statement.
 pub const ANTICIPATE_DAYS: (i64, i64) = (20, 40);
+/// Media type of the marker that records one escrow disbursement as posted.
+pub const DISBURSEMENT_MEDIA_TYPE: &str = "application/vnd.ya.escrow-disbursement";
+/// At most this many disbursements on one statement.
+pub const MAX_DISBURSEMENTS: usize = 12;
 
 // ---------------------------------------------------------------- statement
 
@@ -53,6 +57,55 @@ pub const ANTICIPATE_DAYS: (i64, i64) = (20, 40);
 pub struct EscrowItem {
     pub label: String,
     pub amount_minor: i64,
+}
+
+/// What a disbursement paid out of escrow was for. Decided from its label;
+/// a label that fits neither (or both) is refused, never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DisbursementKind {
+    PropertyTax,
+    HazardInsurance,
+}
+
+impl DisbursementKind {
+    pub const ALL: [DisbursementKind; 2] = [Self::PropertyTax, Self::HazardInsurance];
+
+    /// Also the per-loan slot name.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::PropertyTax => "property_tax",
+            Self::HazardInsurance => "hazard_insurance",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PropertyTax => "Property tax",
+            Self::HazardInsurance => "Hazard insurance",
+        }
+    }
+
+    pub fn of_label(label: &str) -> Option<Self> {
+        let lower = label.to_ascii_lowercase();
+        let tax = lower.contains("tax");
+        let insurance = lower.contains("insurance") || lower.contains("hazard");
+        match (tax, insurance) {
+            (true, false) => Some(Self::PropertyTax),
+            (false, true) => Some(Self::HazardInsurance),
+            _ => None,
+        }
+    }
+}
+
+/// One payment the servicer made out of escrow (to the county, an insurer).
+/// It is not part of the borrower's payment legs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscrowDisbursement {
+    /// YYYY-MM-DD.
+    pub date: String,
+    pub label: String,
+    pub amount_minor: i64,
+    pub kind: DisbursementKind,
 }
 
 /// One servicer statement's payment, normalized. Integer cents.
@@ -68,6 +121,8 @@ pub struct MortgageStatement {
     pub escrow_minor: i64,
     pub escrow_detail: Vec<EscrowItem>,
     pub late_fee_minor: Option<i64>,
+    /// Payments the servicer made out of escrow, if the statement lists any.
+    pub escrow_disbursements: Vec<EscrowDisbursement>,
 }
 
 /// Why a statement does not parse. code and column only, never a value.
@@ -249,6 +304,24 @@ fn parse_json(text: &str) -> Result<MortgageStatement, StatementError> {
         }
         Some(_) => return Err(StatementError::new("type", "escrow_detail")),
     }
+    let mut disbursements = Vec::new();
+    match object.get("escrow_disbursements") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let field = |name: &str| item.get(name).and_then(Value::as_str);
+                let date = field("date")
+                    .ok_or_else(|| StatementError::new("missing", "escrow_disbursements"))?;
+                let label = field("label")
+                    .ok_or_else(|| StatementError::new("missing", "escrow_disbursements"))?;
+                let amount = field("amount")
+                    .and_then(parse_money)
+                    .ok_or_else(|| StatementError::new("amount", "escrow_disbursements"))?;
+                disbursements.push(make_disbursement(date, label, amount)?);
+            }
+        }
+        Some(_) => return Err(StatementError::new("type", "escrow_disbursements")),
+    }
     finish(MortgageStatement {
         loan_last4: last4.to_string(),
         payment_date: date,
@@ -259,6 +332,28 @@ fn parse_json(text: &str) -> Result<MortgageStatement, StatementError> {
         escrow_minor: money("escrow")?.unwrap_or(0),
         escrow_detail: detail,
         late_fee_minor: money("late_fee")?,
+        escrow_disbursements: disbursements,
+    })
+}
+
+fn make_disbursement(
+    date: &str,
+    label: &str,
+    amount: i64,
+) -> Result<EscrowDisbursement, StatementError> {
+    let date =
+        parse_date(date).ok_or_else(|| StatementError::new("date", "escrow_disbursements"))?;
+    let label = label.trim();
+    if label.is_empty() || label.len() > 80 || amount <= 0 {
+        return Err(StatementError::new("amount", "escrow_disbursements"));
+    }
+    let kind = DisbursementKind::of_label(label)
+        .ok_or_else(|| StatementError::new("disbursement_kind", "escrow_disbursements"))?;
+    Ok(EscrowDisbursement {
+        date,
+        label: label.to_string(),
+        amount_minor: amount,
+        kind,
     })
 }
 
@@ -280,6 +375,7 @@ enum Section {
     Header,
     Payment,
     Escrow,
+    Disbursement,
 }
 
 fn set_once(
@@ -300,6 +396,7 @@ fn parse_text(lines: &[&str]) -> Result<MortgageStatement, StatementError> {
     let (mut total, mut principal, mut interest, mut escrow, mut fee) =
         (None, None, None, None, None);
     let mut detail = Vec::new();
+    let mut disbursements = Vec::new();
     for raw in lines {
         let line = raw.trim();
         if line.is_empty() {
@@ -323,7 +420,10 @@ fn parse_text(lines: &[&str]) -> Result<MortgageStatement, StatementError> {
             continue;
         }
         let Some((label, amount)) = split_amount(line) else {
-            if lower.contains("escrow") && (lower.contains("detail") || lower.contains("breakdown"))
+            if lower.contains("escrow") && lower.contains("disbursement") {
+                section = Section::Disbursement;
+            } else if lower.contains("escrow")
+                && (lower.contains("detail") || lower.contains("breakdown"))
             {
                 section = Section::Escrow;
             } else if lower.contains("payment")
@@ -336,6 +436,12 @@ fn parse_text(lines: &[&str]) -> Result<MortgageStatement, StatementError> {
         let label_lower = label.to_ascii_lowercase();
         match section {
             Section::Header => {}
+            Section::Disbursement => {
+                let (date, rest) = label
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| StatementError::new("date", "escrow_disbursements"))?;
+                disbursements.push(make_disbursement(date, rest, amount)?);
+            }
             Section::Escrow => detail.push(EscrowItem {
                 label: label.chars().take(80).collect(),
                 amount_minor: amount,
@@ -367,6 +473,7 @@ fn parse_text(lines: &[&str]) -> Result<MortgageStatement, StatementError> {
         escrow_minor: escrow.unwrap_or(0),
         escrow_detail: detail,
         late_fee_minor: fee,
+        escrow_disbursements: disbursements,
     })
 }
 
@@ -388,6 +495,9 @@ fn finish(mut s: MortgageStatement) -> Result<MortgageStatement, StatementError>
     .ok_or_else(|| StatementError::new("amount", "total"))?;
     if sum != s.total_minor {
         return Err(StatementError::new("sum", "total"));
+    }
+    if s.escrow_disbursements.len() > MAX_DISBURSEMENTS {
+        return Err(StatementError::new("too_many", "escrow_disbursements"));
     }
     if !s.escrow_detail.is_empty() {
         let detail = s
@@ -805,17 +915,27 @@ pub fn legs_from_edits(edits: &[LegEdit]) -> Vec<ProposedLeg> {
 // ---------------------------------------------------------------- per-loan slots
 
 /// Per-loan resolution slots: (slot, label).
-pub const SLOTS: [(&str, &str); 3] = [
+pub const SLOTS: [(&str, &str); 5] = [
     ("interest", "Mortgage interest (expense)"),
-    ("escrow", "Escrow (asset or expense)"),
+    ("escrow", "Escrow (the loan's escrow asset, or an expense)"),
     ("late_fee", "Late fee (expense)"),
+    ("property_tax", "Property tax paid from escrow (expense)"),
+    (
+        "hazard_insurance",
+        "Hazard insurance paid from escrow (expense)",
+    ),
 ];
 
-/// Names that anticipate a slot's account when exactly one candidate has it.
-const ANTICIPATED_NAMES: [(&str, &str); 3] = [
+/// Slots that appear only when the payment needs them.
+const CONDITIONAL_SLOTS: [&str; 3] = ["late_fee", "property_tax", "hazard_insurance"];
+
+/// Names that anticipate an expense slot's account when exactly one candidate
+/// has it. Escrow has no name rule: see escrow_default.
+const ANTICIPATED_NAMES: [(&str, &str); 4] = [
     ("interest", "Mortgage interest"),
-    ("escrow", "Escrow"),
     ("late_fee", "Late fees"),
+    ("property_tax", "Property tax"),
+    ("hazard_insurance", "Hazard insurance"),
 ];
 
 pub fn valid_slot(slot: &str) -> bool {
@@ -846,20 +966,60 @@ fn named(candidates: &[(String, String)], name: &str) -> Option<String> {
     hits.next().is_none().then(|| first.0.clone())
 }
 
-/// Resolve interest, escrow and (when the payment has one) late fee for one
-/// loan: override, else the loan's saved default, else the one account with
-/// the anticipated name, else unresolved. expense is every expense leaf;
-/// escrow_assets the ledger accounts that may hold escrow. Pure.
+const GENERIC_LOAN_WORDS: [&str; 5] = ["mortgage", "loan", "home", "house", "escrow"];
+
+/// The loan's escrow asset account, found deterministically: among the asset
+/// accounts whose name has the word "escrow", the only one, else the only one
+/// whose name also has the loan's last 4 or the loan's own name words (the
+/// name without generic words such as mortgage or loan). Otherwise None: the
+/// reviewer picks, and may save the pick for the loan. An expense account
+/// never wins here, whatever its name. Pure.
+pub fn escrow_default(escrow_assets: &[(String, String)], loan: &Loan) -> Option<String> {
+    let escrow_named: Vec<&(String, String)> = escrow_assets
+        .iter()
+        .filter(|(_, name)| name.to_ascii_lowercase().contains("escrow"))
+        .collect();
+    if let [only] = escrow_named.as_slice() {
+        return Some(only.0.clone());
+    }
+    let key: Vec<String> = loan
+        .name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty() && !GENERIC_LOAN_WORDS.contains(w))
+        .map(str::to_string)
+        .collect();
+    let narrowed: Vec<&&(String, String)> = escrow_named
+        .iter()
+        .filter(|(_, name)| {
+            let lower = name.to_ascii_lowercase();
+            loan.last4.as_deref().is_some_and(|l4| lower.contains(l4))
+                || (!key.is_empty() && key.iter().all(|w| lower.contains(w.as_str())))
+        })
+        .collect();
+    match narrowed.as_slice() {
+        [one] => Some(one.0.clone()),
+        _ => None,
+    }
+}
+
+/// Resolve interest and escrow, plus each slot named in extras (late_fee,
+/// property_tax, hazard_insurance) for one loan: override, else the loan's
+/// saved default, else the default (escrow: escrow_default, the loan's escrow
+/// asset; an expense: the one account with the anticipated name), else
+/// unresolved. expense is every expense leaf; escrow_assets the ledger
+/// accounts that may hold escrow. Pure.
 pub fn slot_choices(
     expense: &[(String, String)],
     escrow_assets: &[(String, String)],
-    late_fee: bool,
+    extras: &[&str],
+    escrow_default: Option<&str>,
     defaults: &Choices,
     overrides: &Choices,
 ) -> Vec<SlotChoice> {
     let mut out = Vec::new();
     for (slot, label) in SLOTS {
-        if slot == "late_fee" && !late_fee {
+        if CONDITIONAL_SLOTS.contains(&slot) && !extras.contains(&slot) {
             continue;
         }
         let candidates: Vec<(String, String)> = if slot == "escrow" {
@@ -867,10 +1027,14 @@ pub fn slot_choices(
         } else {
             expense.to_vec()
         };
-        let anticipated = ANTICIPATED_NAMES
-            .iter()
-            .find(|(s, _)| *s == slot)
-            .and_then(|(_, name)| named(&candidates, name));
+        let anticipated = if slot == "escrow" {
+            escrow_default.map(str::to_string)
+        } else {
+            ANTICIPATED_NAMES
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .and_then(|(_, name)| named(&candidates, name))
+        };
         let resolved = resolve(
             &candidates,
             overrides.get(slot).map(String::as_str),
@@ -913,6 +1077,91 @@ pub fn defaults_to_save(loan_id: &str, slots: &[SlotChoice]) -> Choices {
         .iter()
         .filter_map(|c| c.value.clone().map(|v| (default_slot(&c.slot, loan_id), v)))
         .collect()
+}
+
+// ---------------------------------------------------------------- escrow disbursements
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisbursementStatus {
+    /// Will post with the payment.
+    Post,
+    /// A marker says this disbursement is already posted (an earlier
+    /// statement listed it too); it is skipped.
+    AlreadyPosted,
+}
+
+/// One statement disbursement and what Commit would do with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisbursementPlan {
+    pub date: String,
+    pub label: String,
+    pub kind: DisbursementKind,
+    pub amount_minor: i64,
+    /// The expense account it debits (resolved per loan), if any.
+    pub account_id: Option<String>,
+    pub status: DisbursementStatus,
+    /// The marker document bytes written with it. Deterministic: loan, date,
+    /// kind, cents and the nth identical item on the statement.
+    pub marker: Vec<u8>,
+}
+
+/// The marker that records one disbursement as posted for one loan. Pure.
+pub fn marker_bytes(loan_id: &str, item: &EscrowDisbursement, nth: usize) -> Vec<u8> {
+    format!(
+        "ya-escrow-disbursement/1 loan={loan_id} date={} kind={} cents={} nth={nth}",
+        item.date,
+        item.kind.code(),
+        item.amount_minor
+    )
+    .into_bytes()
+}
+
+/// What each disbursement of a statement would do: post, or skip because its
+/// marker is among the posted ones (the sha256 of marker bytes). Pure.
+pub fn plan_disbursements(
+    loan_id: &str,
+    items: &[EscrowDisbursement],
+    posted: &BTreeSet<String>,
+) -> Vec<DisbursementPlan> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let nth = items[..index]
+                .iter()
+                .filter(|other| {
+                    other.date == item.date
+                        && other.kind == item.kind
+                        && other.amount_minor == item.amount_minor
+                })
+                .count();
+            let marker = marker_bytes(loan_id, item, nth);
+            let status = if posted.contains(&sha256_hex(&marker)) {
+                DisbursementStatus::AlreadyPosted
+            } else {
+                DisbursementStatus::Post
+            };
+            DisbursementPlan {
+                date: item.date.clone(),
+                label: item.label.clone(),
+                kind: item.kind,
+                amount_minor: item.amount_minor,
+                account_id: None,
+                status,
+                marker,
+            }
+        })
+        .collect()
+}
+
+/// The sha256 of every disbursement marker that is linked to a committed
+/// debit. A read of the evidence store.
+pub fn posted_markers(kernel: &Kernel) -> Result<BTreeSet<String>, AppError> {
+    Ok(evidence_documents(kernel, DISBURSEMENT_MEDIA_TYPE)?
+        .into_iter()
+        .filter(|doc| !doc.observation_ids.is_empty())
+        .map(|doc| doc.sha256)
+        .collect())
 }
 
 // ---------------------------------------------------------------- books
@@ -1241,15 +1490,43 @@ pub struct MortgageDetail {
     /// came from evidence.
     pub monarch_agrees: Option<bool>,
     pub escrow_detail: Vec<EscrowItem>,
+    /// Disbursements paid out of escrow on the linked statement, each with
+    /// the expense it would debit. They post as their own journal entries
+    /// when the payment commits and never change the payment's legs.
+    pub disbursements: Vec<DisbursementPlan>,
+    /// The escrow asset the disbursements credit: the escrow slot's account
+    /// when it is an escrow asset, else None.
+    pub escrow_credit: Option<String>,
 }
 
 impl MortgageDetail {
+    /// Why the disbursements cannot post, or None (also None when there is
+    /// nothing to post).
+    pub fn disbursement_block(&self) -> Option<&'static str> {
+        let mut posting = self
+            .disbursements
+            .iter()
+            .filter(|d| d.status == DisbursementStatus::Post)
+            .peekable();
+        posting.peek()?;
+        if self.escrow_credit.is_none() {
+            return Some("disbursement_no_escrow_asset");
+        }
+        if posting.any(|d| d.account_id.is_none()) {
+            return Some("disbursement_account");
+        }
+        None
+    }
+
     /// Why Commit refuses, or None.
     pub fn commit_block(&self) -> Option<&'static str> {
         if self.edits.is_none() && self.base_source != LegSource::Evidence {
             return Some("legs_unresolved");
         }
-        self.check.err().map(LegProblem::code)
+        self.check
+            .err()
+            .map(LegProblem::code)
+            .or_else(|| self.disbursement_block())
     }
 
     /// Board flags: legs_unresolved, late_fee_unresolved, account_unresolved,
@@ -1277,6 +1554,9 @@ impl MortgageDetail {
         if self.monarch_agrees == Some(false) {
             flags.push("monarch_split_differs");
         }
+        if let Some(code) = self.disbursement_block() {
+            flags.push(code);
+        }
         flags
     }
 }
@@ -1290,6 +1570,8 @@ pub struct DetailInputs<'a> {
     pub monarch_rows: &'a [(String, i64)],
     pub expense: &'a [(String, String)],
     pub escrow_assets: &'a [(String, String)],
+    /// sha256 of the marker of every disbursement already posted.
+    pub posted_markers: &'a BTreeSet<String>,
     /// Every saved default of the entity's mortgage_payment recipe.
     pub defaults: &'a Choices,
     pub overrides: &'a Choices,
@@ -1305,13 +1587,47 @@ pub fn detail(input: &DetailInputs) -> MortgageDetail {
         || input
             .edits
             .is_some_and(|edits| edits.iter().any(|e| e.role == LegRole::LateFee));
+    let mut plans = if proposal.evidence {
+        plan_disbursements(
+            &proposal.loan.id,
+            &statement.escrow_disbursements,
+            input.posted_markers,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut extras: Vec<&str> = Vec::new();
+    if late_fee {
+        extras.push("late_fee");
+    }
+    for kind in DisbursementKind::ALL {
+        if plans
+            .iter()
+            .any(|p| p.kind == kind && p.status == DisbursementStatus::Post)
+        {
+            extras.push(kind.code());
+        }
+    }
+    let escrow_account = escrow_default(input.escrow_assets, &proposal.loan);
     let slots = slot_choices(
         input.expense,
         input.escrow_assets,
-        late_fee,
+        &extras,
+        escrow_account.as_deref(),
         &defaults,
         input.overrides,
     );
+    let slot_value = |name: &str| {
+        slots
+            .iter()
+            .find(|c| c.slot == name)
+            .and_then(|c| c.value.clone())
+    };
+    for plan in &mut plans {
+        plan.account_id = slot_value(plan.kind.code());
+    }
+    let escrow_credit =
+        slot_value("escrow").filter(|id| input.escrow_assets.iter().any(|(asset, _)| asset == id));
     let accounts = role_accounts(proposal.loan.ledger_account_id.as_deref(), &slots);
     let evidence = proposal
         .evidence
@@ -1372,7 +1688,35 @@ pub fn detail(input: &DetailInputs) -> MortgageDetail {
         } else {
             Vec::new()
         },
+        disbursements: plans,
+        escrow_credit,
     }
+}
+
+/// The journal entries for the disbursements that will post: debit the
+/// expense, credit the escrow asset. Refuses with the block code when an
+/// account is missing. Pure.
+pub fn escrow_parts(detail: &MortgageDetail) -> Result<Vec<EscrowDisbursementPart>, &'static str> {
+    if let Some(code) = detail.disbursement_block() {
+        return Err(code);
+    }
+    let Some(escrow) = &detail.escrow_credit else {
+        return Ok(Vec::new());
+    };
+    Ok(detail
+        .disbursements
+        .iter()
+        .filter(|d| d.status == DisbursementStatus::Post)
+        .filter_map(|d| {
+            Some(EscrowDisbursementPart {
+                date: d.date.clone(),
+                expense_account_id: d.account_id.clone()?,
+                escrow_account_id: escrow.clone(),
+                currency: detail.currency.clone(),
+                amount_minor: d.amount_minor,
+            })
+        })
+        .collect())
 }
 
 /// Every edit account must be one the page offers. Pure.
@@ -1413,6 +1757,7 @@ mod tests {
             escrow_minor: escrow,
             escrow_detail: Vec::new(),
             late_fee_minor: None,
+            escrow_disbursements: Vec::new(),
         }
     }
 
@@ -1691,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn slots_resolve_per_loan_from_defaults_overrides_and_names() {
+    fn slots_resolve_per_loan_from_defaults_overrides_and_the_escrow_asset() {
         let expense = vec![
             (INTEREST.to_string(), "Mortgage interest".to_string()),
             (TAXES.to_string(), "Property taxes".to_string()),
@@ -1699,7 +2044,9 @@ mod tests {
         ];
         let assets = vec![(ESCROW.to_string(), "Escrow".to_string())];
         let none = Choices::new();
-        let slots = slot_choices(&expense, &assets, false, &none, &none);
+        let l1 = loan(L1, "7310");
+        let esc = escrow_default(&assets, &l1);
+        let slots = slot_choices(&expense, &assets, &[], esc.as_deref(), &none, &none);
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].value.as_deref(), Some(INTEREST));
         assert_eq!(slots[1].value.as_deref(), Some(ESCROW));
@@ -1708,8 +2055,23 @@ mod tests {
         // Loan 1 saved escrow as an expense; loan 2 keeps the asset.
         let mut saved = Choices::new();
         saved.insert(default_slot("escrow", L1), TAXES.to_string());
-        let one = slot_choices(&expense, &assets, true, &loan_defaults(&saved, L1), &none);
-        let two = slot_choices(&expense, &assets, true, &loan_defaults(&saved, L2), &none);
+        let late = ["late_fee"];
+        let one = slot_choices(
+            &expense,
+            &assets,
+            &late,
+            esc.as_deref(),
+            &loan_defaults(&saved, L1),
+            &none,
+        );
+        let two = slot_choices(
+            &expense,
+            &assets,
+            &late,
+            esc.as_deref(),
+            &loan_defaults(&saved, L2),
+            &none,
+        );
         assert_eq!(one[1].value.as_deref(), Some(TAXES));
         assert_eq!(one[1].source, crate::paycheck::Source::Default);
         assert_eq!(two[1].value.as_deref(), Some(ESCROW));
@@ -1719,21 +2081,269 @@ mod tests {
         // An override wins; one that is not a candidate is rejected.
         let mut pick = Choices::new();
         pick.insert("escrow".into(), ESCROW.into());
-        let over = slot_choices(&expense, &assets, false, &loan_defaults(&saved, L1), &pick);
+        let over = slot_choices(
+            &expense,
+            &assets,
+            &[],
+            esc.as_deref(),
+            &loan_defaults(&saved, L1),
+            &pick,
+        );
         assert_eq!(over[1].value.as_deref(), Some(ESCROW));
-        // The pick equals the anticipated name, so it reports that source.
+        // The pick equals the default, so it reports that source.
         assert_eq!(over[1].source, crate::paycheck::Source::Anticipated);
         pick.insert("escrow".into(), TAXES.into());
-        let taxes = slot_choices(&expense, &assets, false, &none, &pick);
+        let taxes = slot_choices(&expense, &assets, &[], esc.as_deref(), &none, &pick);
         assert_eq!(taxes[1].source, crate::paycheck::Source::Override);
         pick.insert("interest".into(), LOAN_LEDGER.into());
-        let bad = slot_choices(&expense, &assets, false, &none, &pick);
+        let bad = slot_choices(&expense, &assets, &[], esc.as_deref(), &none, &pick);
         assert!(bad[0].rejected_override);
         let to_save = defaults_to_save(L1, &over);
         assert_eq!(
             to_save.get(&format!("escrow.{L1}")).map(String::as_str),
             Some(ESCROW)
         );
+    }
+
+    #[test]
+    fn the_escrow_asset_is_the_default_and_an_expense_named_escrow_never_wins() {
+        let asset = |id: &str, name: &str| (id.to_string(), name.to_string());
+        let l1 = loan(L1, "7310");
+        // The only escrow asset wins, and an expense called Escrow is not
+        // even a default candidate.
+        let expense = vec![asset(TAXES, "Escrow")];
+        let assets = vec![asset(ESCROW, "Escrow account")];
+        let none = Choices::new();
+        let esc = escrow_default(&assets, &l1);
+        assert_eq!(esc.as_deref(), Some(ESCROW));
+        let slots = slot_choices(&expense, &assets, &[], esc.as_deref(), &none, &none);
+        assert_eq!(slots[1].value.as_deref(), Some(ESCROW));
+        // With no escrow asset the expense is not chosen either: unresolved.
+        let no_assets: Vec<(String, String)> = Vec::new();
+        assert_eq!(escrow_default(&no_assets, &l1), None);
+        let slots = slot_choices(&expense, &no_assets, &[], None, &none, &none);
+        assert_eq!(slots[1].value, None);
+        // An asset that is not called escrow is not guessed.
+        assert_eq!(escrow_default(&[asset(ESCROW, "Reserve fund")], &l1), None);
+        // Two escrow assets: the loan's last 4 or name words narrow it.
+        let two = vec![
+            asset("A", "Juniper escrow"),
+            asset("B", "Bramble escrow 5562"),
+        ];
+        assert_eq!(escrow_default(&two, &l1).as_deref(), Some("A"));
+        let mut other = loan(L2, "5562");
+        other.name = "Second loan".into();
+        assert_eq!(escrow_default(&two, &other).as_deref(), Some("B"));
+        // Two that cannot be told apart are unresolved, never a coin flip.
+        let tie = vec![asset("A", "Escrow one"), asset("B", "Escrow two")];
+        assert_eq!(escrow_default(&tie, &l1), None);
+        // A saved per-loan default (the registry) outranks the default, and
+        // an override outranks both.
+        let mut saved = Choices::new();
+        saved.insert("escrow".to_string(), TAXES.to_string());
+        let got = slot_choices(&expense, &assets, &[], Some(ESCROW), &saved, &none);
+        assert_eq!(got[1].value.as_deref(), Some(TAXES));
+        let mut pick = Choices::new();
+        pick.insert("escrow".to_string(), ESCROW.to_string());
+        let got = slot_choices(&expense, &assets, &[], Some(ESCROW), &saved, &pick);
+        assert_eq!(got[1].value.as_deref(), Some(ESCROW));
+    }
+
+    const DISBURSE_TEXT: &str = "Loan Number: ******7310
+Payment Date: 10/01/2025
+Explanation of Payment Received
+  Principal   $612.40
+  Interest  $1,388.10
+  Escrow   $449.50
+  Total Payment Received  $2,450.00
+Escrow Disbursements
+  10/15/2025  County Property Taxes   $1,200.00
+  10/20/2025  Homeowners Insurance   $800.00
+";
+
+    #[test]
+    fn escrow_disbursements_parse_from_text_and_json_and_refuse_unknown_kinds() {
+        let s = parse_statement(DISBURSE_TEXT.as_bytes()).expect("text");
+        assert_eq!(s.escrow_disbursements.len(), 2);
+        assert_eq!(s.escrow_disbursements[0].date, "2025-10-15");
+        assert_eq!(
+            s.escrow_disbursements[0].kind,
+            DisbursementKind::PropertyTax
+        );
+        assert_eq!(s.escrow_disbursements[0].amount_minor, 120_000);
+        assert_eq!(
+            s.escrow_disbursements[1].kind,
+            DisbursementKind::HazardInsurance
+        );
+        // The payment legs are unchanged by disbursements.
+        assert_eq!(s.total_minor, 245_000);
+        assert_eq!(
+            evidence_legs(&s, &accounts())
+                .iter()
+                .map(|l| l.amount_minor)
+                .sum::<i64>(),
+            245_000
+        );
+        let json = r#"{"format":"ya-mortgage-statement/1","loan_last4":"7310","payment_date":"2025-11-01","total":"100.00","principal":"60.00","interest":"40.00","escrow_disbursements":[{"date":"2025-11-05","label":"Hazard policy","amount":"10.00"}]}"#;
+        let j = parse_statement(json.as_bytes()).expect("json");
+        assert_eq!(
+            j.escrow_disbursements[0].kind,
+            DisbursementKind::HazardInsurance
+        );
+        for (needle, replacement, code) in [
+            (
+                "County Property Taxes",
+                "Miscellaneous",
+                "disbursement_kind",
+            ),
+            (
+                "County Property Taxes",
+                "Tax and insurance bundle",
+                "disbursement_kind",
+            ),
+            ("10/15/2025", "soon", "date"),
+            ("$800.00", "$0.00", "amount"),
+        ] {
+            let bad = DISBURSE_TEXT.replace(needle, replacement);
+            let err = parse_statement(bad.as_bytes()).unwrap_err();
+            assert_eq!(
+                (err.code, err.column),
+                (code, "escrow_disbursements"),
+                "{needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn disbursements_post_once_per_marker_and_never_touch_the_payment_legs() {
+        let s = parse_statement(DISBURSE_TEXT.as_bytes()).unwrap();
+        let none_posted = BTreeSet::new();
+        let plans = plan_disbursements(L1, &s.escrow_disbursements, &none_posted);
+        assert!(plans.iter().all(|p| p.status == DisbursementStatus::Post));
+        assert_ne!(plans[0].marker, plans[1].marker);
+        // The marker is deterministic, so a second statement that lists the
+        // same disbursement for the same loan is recognised.
+        let again = plan_disbursements(L1, &s.escrow_disbursements, &none_posted);
+        assert_eq!(plans, again);
+        let posted: BTreeSet<String> = [sha256_hex(&plans[0].marker)].into();
+        let after = plan_disbursements(L1, &s.escrow_disbursements, &posted);
+        assert_eq!(after[0].status, DisbursementStatus::AlreadyPosted);
+        assert_eq!(after[1].status, DisbursementStatus::Post);
+        // Another loan's identical disbursement is not the same one.
+        let other = plan_disbursements(L2, &s.escrow_disbursements, &posted);
+        assert_eq!(other[0].status, DisbursementStatus::Post);
+        // Two identical items on one statement are two disbursements.
+        let twin = vec![s.escrow_disbursements[0].clone(); 2];
+        let twins = plan_disbursements(L1, &twin, &none_posted);
+        assert_ne!(twins[0].marker, twins[1].marker);
+
+        let expense = vec![
+            (INTEREST.to_string(), "Mortgage interest".to_string()),
+            (TAXES.to_string(), "Property tax".to_string()),
+            (
+                "01ARZ3NDEKTSV4RRFFQ69G5H01".to_string(),
+                "Hazard insurance".to_string(),
+            ),
+        ];
+        let assets = vec![(ESCROW.to_string(), "Escrow".to_string())];
+        let none = Choices::new();
+        let proposal = Proposal {
+            observation_id: "oct".into(),
+            loan: loan(L1, "7310"),
+            statement: s,
+            evidence: true,
+        };
+        let input = DetailInputs {
+            proposal: &proposal,
+            payment_minor: 245_000,
+            currency: "USD",
+            monarch_rows: &[],
+            expense: &expense,
+            escrow_assets: &assets,
+            posted_markers: &none_posted,
+            defaults: &none,
+            overrides: &none,
+            edits: None,
+        };
+        let d = detail(&input);
+        assert_eq!(d.escrow_credit.as_deref(), Some(ESCROW));
+        assert_eq!(d.disbursement_block(), None);
+        assert_eq!(d.commit_block(), None);
+        assert_eq!(d.legs_minor, 245_000);
+        let parts = escrow_parts(&d).expect("parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].expense_account_id, TAXES);
+        assert_eq!(parts[0].escrow_account_id, ESCROW);
+        assert_eq!(parts[0].amount_minor, 120_000);
+        assert_eq!(parts[1].amount_minor, 80_000);
+        // The payment's legs still sum to the payment, disbursements aside.
+        assert!(d.check.is_ok());
+
+        // Already posted: nothing to post, nothing blocks, no expense needed.
+        let all: BTreeSet<String> = plans.iter().map(|p| sha256_hex(&p.marker)).collect();
+        let no_expense = vec![(INTEREST.to_string(), "Mortgage interest".to_string())];
+        let d = detail(&DetailInputs {
+            posted_markers: &all,
+            expense: &no_expense,
+            ..input
+        });
+        assert!(escrow_parts(&d).unwrap().is_empty());
+        assert_eq!(d.commit_block(), None);
+
+        // A missing expense account refuses clearly, and flags the group.
+        let d = detail(&DetailInputs {
+            expense: &no_expense,
+            ..input
+        });
+        assert_eq!(d.disbursement_block(), Some("disbursement_account"));
+        assert_eq!(d.commit_block(), Some("disbursement_account"));
+        assert_eq!(escrow_parts(&d).unwrap_err(), "disbursement_account");
+        assert!(d.flags().contains(&"disbursement_account"));
+        // So does an escrow slot that is an expense, not an escrow asset.
+        let mut pick = Choices::new();
+        pick.insert("escrow".into(), TAXES.into());
+        let d = detail(&DetailInputs {
+            overrides: &pick,
+            ..input
+        });
+        assert_eq!(d.escrow_credit, None);
+        assert_eq!(d.disbursement_block(), Some("disbursement_no_escrow_asset"));
+        assert_eq!(
+            escrow_parts(&d).unwrap_err(),
+            "disbursement_no_escrow_asset"
+        );
+        // A per-loan saved default for the tax expense and an override both apply.
+        let mut saved = Choices::new();
+        saved.insert(
+            default_slot("property_tax", L1),
+            "01ARZ3NDEKTSV4RRFFQ69G5H01".to_string(),
+        );
+        let d = detail(&DetailInputs {
+            defaults: &saved,
+            ..input
+        });
+        assert_eq!(
+            d.disbursements[0].account_id.as_deref(),
+            Some("01ARZ3NDEKTSV4RRFFQ69G5H01")
+        );
+        let mut over = Choices::new();
+        over.insert("property_tax".into(), INTEREST.into());
+        let d = detail(&DetailInputs {
+            defaults: &saved,
+            overrides: &over,
+            ..input
+        });
+        assert_eq!(d.disbursements[0].account_id.as_deref(), Some(INTEREST));
+        // No statement, no disbursements: anticipated legs post none.
+        let anticipated = Proposal {
+            evidence: false,
+            ..proposal.clone()
+        };
+        let d = detail(&DetailInputs {
+            proposal: &anticipated,
+            ..input
+        });
+        assert!(d.disbursements.is_empty());
     }
 
     #[test]
@@ -1792,6 +2402,7 @@ mod tests {
             monarch_rows: &monarch,
             expense: &expense,
             escrow_assets: &assets,
+            posted_markers: &BTreeSet::new(),
             defaults: &none,
             overrides: &none,
             edits: None,

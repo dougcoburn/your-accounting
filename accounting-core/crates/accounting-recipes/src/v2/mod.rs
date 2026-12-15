@@ -23,10 +23,11 @@ pub use contract::{
 };
 pub use correct::{commit_correction, replacement_of, CorrectionCommit, CorrectionOutcome};
 pub use expand::{
-    cohort_net, expand_card_payoff, expand_card_purchase, expand_card_purchase_split,
-    expand_dividend, expand_mortgage_payment, expand_recurring_bill, expand_recurring_bill_split,
-    expand_refund, expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount,
-    Leg, MortgagePart, RefundTarget, SplitPart,
+    add_escrow_disbursements, cohort_net, expand_card_payoff, expand_card_purchase,
+    expand_card_purchase_split, expand_dividend, expand_mortgage_payment, expand_recurring_bill,
+    expand_recurring_bill_split, expand_refund, expand_transfer, period_nets, refund_within_cap,
+    CategoryAccount, DatedAmount, EscrowDisbursementPart, Leg, MortgagePart, RefundTarget,
+    SplitPart, ESCROW_DISBURSEMENT_ROLE,
 };
 pub use model::{
     ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedMember, PlannedPosting, PlannedRefund,
