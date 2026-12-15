@@ -30,15 +30,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use accounting_kernel::v2::{
-    hint_join, is_ulid, match_observations, observation_descriptions, recipe_instance_ids,
-    review_command_facts, substate, AccountType, Code, Error, Kernel, LedgerKind, MatchObservation,
-    NewLedgerAccount, Side, HINT_JOIN_WINDOW_DAYS,
+    hint_join, hint_leg_facts, is_ulid, match_observations, normalize_payee,
+    observation_descriptions, recipe_instance_ids, review_command_facts, substate, AccountType,
+    Code, Error, Kernel, LedgerKind, MatchObservation, NewLedgerAccount, Side,
+    HINT_JOIN_WINDOW_DAYS,
 };
 use accounting_recipes::v2::{
-    commit_recipe, contract, expand_card_payoff, expand_card_purchase, expand_dividend,
-    expand_recurring_bill, expand_refund, expand_transfer, stage_changeset, CategoryAccount,
-    ChangeSet, Leg, RecipeFault, SlotKind, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, PAYCHECK,
-    RECURRING_BILL, REFUND, TRANSFER,
+    commit_recipe, contract, expand_card_payoff, expand_card_purchase, expand_card_purchase_split,
+    expand_dividend, expand_recurring_bill, expand_recurring_bill_split, expand_refund,
+    expand_transfer, stage_changeset, CategoryAccount, ChangeSet, Leg, RecipeFault, SlotKind,
+    SplitPart, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, PAYCHECK, RECURRING_BILL, REFUND,
+    TRANSFER,
 };
 
 use crate::error::AppError;
@@ -172,6 +174,9 @@ pub struct ReviewGroup {
     /// Categories the matching rules name when they disagree (rule_conflict):
     /// the category picker lists them first and pre-selects none.
     pub preferred_categories: Vec<String>,
+    /// Split hint legs (a card purchase or bill matched by several Monarch
+    /// rows): one category pick per leg. Empty otherwise.
+    pub split_legs: Vec<SplitLeg>,
 }
 
 impl ReviewGroup {
@@ -370,7 +375,41 @@ pub fn load(
         .joined
         .iter()
         .map(|row| row.statement_observation_id.as_str())
+        .chain(
+            join.split
+                .iter()
+                .map(|row| row.statement_observation_id.as_str()),
+        )
         .collect();
+    let split_of: BTreeMap<&str, &[String]> = join
+        .split
+        .iter()
+        .map(|row| {
+            (
+                row.statement_observation_id.as_str(),
+                row.hint_observation_ids.as_slice(),
+            )
+        })
+        .collect();
+    let split_facts: BTreeMap<String, accounting_kernel::v2::HintLegFact> = if join.split.is_empty()
+    {
+        BTreeMap::new()
+    } else {
+        let ids: Vec<String> = join
+            .split
+            .iter()
+            .flat_map(|row| row.hint_observation_ids.iter().cloned())
+            .collect();
+        hint_leg_facts(kernel, &ids)?
+            .into_iter()
+            .map(|fact| (fact.id.clone(), fact))
+            .collect()
+    };
+    let expense_leaves = if join.split.is_empty() {
+        Vec::new()
+    } else {
+        categories(kernel, "expense")?
+    };
     let tied: BTreeSet<&str> = join
         .ambiguous
         .iter()
@@ -399,6 +438,9 @@ pub fn load(
         let mut flags = Vec::new();
         if ids.iter().any(|id| tied.contains(id.as_str())) {
             flags.push("hint_tie");
+        }
+        if ids.iter().any(|id| split_of.contains_key(id.as_str())) {
+            flags.push("split_hint");
         }
         if ids.iter().any(|id| {
             by_id
@@ -455,6 +497,16 @@ pub fn load(
         let mut flags = evidence_flags(&suggestion.observation_ids, suggestion.recipe_id);
         let (mut rule_ids, mut category_id, mut saved_rule) = (Vec::new(), None, false);
         let mut preferred_categories = Vec::new();
+        let split_legs = match (suggestion.recipe_id, suggestion.observation_ids.as_slice()) {
+            (CARD_PURCHASE | RECURRING_BILL, [only]) => split_of
+                .get(only.as_str())
+                .map(|hint_ids| split_legs_of(hint_ids, &split_facts, &expense_leaves))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if !split_legs.is_empty() && split_legs.iter().all(|leg| leg.category_id.is_some()) {
+            flags.retain(|flag| *flag != "needs_category");
+        }
         match rule_set.evaluate(suggestion.recipe_id, &rule_members(&members, &descriptions)) {
             RuleHit::None => {}
             RuleHit::One {
@@ -497,6 +549,7 @@ pub fn load(
             rule_ids,
             category_id,
             preferred_categories,
+            split_legs,
         });
     }
     for draft in &parts.drafts {
@@ -526,6 +579,7 @@ pub fn load(
             rule_ids: Vec::new(),
             category_id: None,
             preferred_categories: Vec::new(),
+            split_legs: Vec::new(),
         });
     }
     let mut links: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -554,6 +608,7 @@ pub fn load(
             rule_ids: Vec::new(),
             category_id: None,
             preferred_categories: Vec::new(),
+            split_legs: Vec::new(),
         });
     }
     groups.extend(paycheck_list);
@@ -603,6 +658,29 @@ pub fn load(
         voided,
         accounts,
     })
+}
+
+fn split_legs_of(
+    hint_ids: &[String],
+    facts: &BTreeMap<String, accounting_kernel::v2::HintLegFact>,
+    leaves: &[(String, String)],
+) -> Vec<SplitLeg> {
+    let legs: Vec<SplitLeg> = hint_ids
+        .iter()
+        .filter_map(|id| facts.get(id))
+        .map(|fact| SplitLeg {
+            hint_observation_id: fact.id.clone(),
+            amount_minor: fact.amount_minor,
+            currency: fact.currency.clone(),
+            category_id: prefill_split_category(&fact.category, leaves),
+            monarch_category: fact.category.clone(),
+        })
+        .collect();
+    if legs.len() == hint_ids.len() {
+        legs
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn find<'a>(board: &'a ReviewBoard, key: &str) -> Option<&'a ReviewGroup> {
@@ -661,6 +739,132 @@ fn category_account(
         ledger_account_id: id.to_string(),
         account_type: wanted.to_string(),
     }))
+}
+
+/// One anticipated leg of a split hint: one Monarch row's share of a
+/// statement line. The page shows it; nothing logs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitLeg {
+    pub hint_observation_id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    /// The category the row carries in Monarch (page only).
+    pub monarch_category: String,
+    /// The leaf category whose name equals the Monarch category, when exactly one does.
+    pub category_id: Option<String>,
+}
+
+/// The leaf category named like a Monarch category (case and spacing ignored),
+/// when exactly one leaf has that name. Pure.
+pub fn prefill_split_category(monarch: &str, leaves: &[(String, String)]) -> Option<String> {
+    let wanted = normalize_payee(monarch);
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut hits = leaves
+        .iter()
+        .filter(|(_, name)| normalize_payee(name) == wanted);
+    let first = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(first.0.clone())
+}
+
+/// The category id and amount of every split leg: the reviewer's pick for leg
+/// i when given, else the pre-fill. Refuses needs_category when any leg has
+/// neither. Pure.
+pub fn split_choices(legs: &[SplitLeg], picks: &[String]) -> Result<Vec<(String, i64)>, AppError> {
+    legs.iter()
+        .enumerate()
+        .map(|(index, leg)| {
+            picks
+                .get(index)
+                .map(|pick| pick.trim())
+                .filter(|pick| !pick.is_empty())
+                .map(str::to_string)
+                .or_else(|| leg.category_id.clone())
+                .map(|id| (id, leg.amount_minor))
+                .ok_or_else(|| {
+                    AppError::new("needs_category", "pick a category for every split leg")
+                })
+        })
+        .collect()
+}
+
+fn split_parts(
+    kernel: &Kernel,
+    group: &ReviewGroup,
+    picks: &[String],
+) -> Result<Vec<SplitPart>, AppError> {
+    let Some(wanted) = category_type(&group.recipe_id) else {
+        return Err(AppError::new("not_on_page", "this recipe takes no split"));
+    };
+    let chosen = split_choices(&group.split_legs, picks)?;
+    let leaves = categories(kernel, wanted)?;
+    chosen
+        .into_iter()
+        .map(|(id, amount_minor)| {
+            if !leaves.iter().any(|(candidate, _)| *candidate == id) {
+                return Err(AppError::new(
+                    "category",
+                    "that category is not a leaf of the right type",
+                ));
+            }
+            Ok(SplitPart {
+                category: CategoryAccount {
+                    ledger_account_id: id,
+                    account_type: wanted.to_string(),
+                },
+                amount_minor,
+            })
+        })
+        .collect()
+}
+
+/// Build a split group's change set: one category debit per split leg.
+pub fn split_change_set(
+    recipe_id: &str,
+    legs: &[Leg],
+    split: &[SplitLeg],
+    parts: &[SplitPart],
+) -> Result<ChangeSet, AppError> {
+    let [leg] = legs else {
+        return Err(AppError::new("shape", "code=shape"));
+    };
+    if split.iter().any(|row| row.currency != leg.currency) {
+        return Err(AppError::new("shape", "code=shape"));
+    }
+    match recipe_id {
+        CARD_PURCHASE => expand_card_purchase_split(leg, parts).map_err(fault),
+        RECURRING_BILL => expand_recurring_bill_split(leg, parts).map_err(fault),
+        _ => Err(AppError::new(
+            "not_on_page",
+            "this recipe does not commit a split from the review page yet",
+        )),
+    }
+}
+
+/// The change set Commit writes for a non-paycheck group.
+fn group_change_set(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    group: &ReviewGroup,
+    category_id: Option<&str>,
+    split_picks: &[String],
+) -> Result<(ChangeSet, Option<CategoryAccount>), AppError> {
+    if !group.split_legs.is_empty() {
+        let parts = split_parts(kernel, group, split_picks)?;
+        let legs = legs(kernel, hint_feed_ids, group)?;
+        return Ok((
+            split_change_set(&group.recipe_id, &legs, &group.split_legs, &parts)?,
+            None,
+        ));
+    }
+    let category = category_account(kernel, &group.recipe_id, category_id)?;
+    let legs = legs(kernel, hint_feed_ids, group)?;
+    let set = change_set(&group.recipe_id, &legs, category.as_ref())?;
+    Ok((set, category))
 }
 
 fn legs(
@@ -749,6 +953,7 @@ pub fn preview(
     paychecks: &ReviewInputs,
     group: &ReviewGroup,
     category_id: Option<&str>,
+    split_picks: &[String],
     overrides: &Choices,
 ) -> Result<Preview, AppError> {
     let category_id = category_id
@@ -799,16 +1004,8 @@ pub fn preview(
         };
         return planned_lines(kernel, &set).map(Preview::Lines);
     }
-    let category = match category_account(kernel, &group.recipe_id, category_id) {
-        Ok(category) => category,
-        Err(err) => return Ok(Preview::Missing(err.code)),
-    };
-    let legs = match legs(kernel, hint_feed_ids, group) {
-        Ok(legs) => legs,
-        Err(err) => return Ok(Preview::Missing(err.code)),
-    };
-    let set = match change_set(&group.recipe_id, &legs, category.as_ref()) {
-        Ok(set) => set,
+    let set = match group_change_set(kernel, hint_feed_ids, group, category_id, split_picks) {
+        Ok((set, _)) => set,
         Err(err) => return Ok(Preview::Missing(err.code)),
     };
     planned_lines(kernel, &set).map(Preview::Lines)
@@ -902,6 +1099,7 @@ fn paycheck_group(
         rule_ids: Vec::new(),
         category_id: None,
         preferred_categories: Vec::new(),
+        split_legs: Vec::new(),
         occurred_date: stub.pay_date.clone(),
     };
     if stub.blocker.is_none() && paycheck::account_unresolved(choices) {
@@ -1054,6 +1252,8 @@ pub struct CommitPicks<'a> {
     pub remember: Option<(&'a Registry, &'a str)>,
     /// Where to count saved-rule hits (registry, entity id).
     pub rules: Option<(&'a Registry, &'a str)>,
+    /// One category id per split leg, in leg order; empty keeps the pre-fill.
+    pub split_categories: Option<&'a [String]>,
 }
 
 fn commit_found(
@@ -1091,9 +1291,13 @@ fn commit_found(
         .category_id
         .filter(|id| !id.is_empty())
         .or(group.category_id.as_deref());
-    let category = category_account(kernel, &group.recipe_id, category_id)?;
-    let legs = legs(kernel, hint_feed_ids, group)?;
-    let set = change_set(&group.recipe_id, &legs, category.as_ref())?;
+    let (set, category) = group_change_set(
+        kernel,
+        hint_feed_ids,
+        group,
+        category_id,
+        picks.split_categories.unwrap_or_default(),
+    )?;
     if let Some(GroupKey::Draft(draft_id)) = GroupKey::parse(&group.key) {
         let mut tx = kernel
             .begin_transaction(Some(expected_revision))
@@ -1353,6 +1557,7 @@ mod tests {
             rule_ids: Vec::new(),
             category_id: None,
             preferred_categories: Vec::new(),
+            split_legs: Vec::new(),
             occurred_date: "2025-10-01".into(),
         }
     }
@@ -1470,6 +1675,57 @@ mod tests {
         assert!(category_name("").is_err());
         assert!(category_name("a\nb").is_err());
         assert!(category_name(&"x".repeat(81)).is_err());
+    }
+
+    fn split_leg(amount_minor: i64, monarch: &str, category_id: Option<&str>) -> SplitLeg {
+        SplitLeg {
+            hint_observation_id: format!("h{amount_minor}"),
+            amount_minor,
+            currency: "USD".into(),
+            monarch_category: monarch.into(),
+            category_id: category_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn split_category_prefill_needs_one_leaf_with_that_name() {
+        let leaves = vec![
+            ("C1".to_string(), "Clothing".to_string()),
+            ("C2".to_string(), "Gifts".to_string()),
+            ("C3".to_string(), "gifts".to_string()),
+        ];
+        assert_eq!(
+            prefill_split_category("  clothing ", &leaves),
+            Some("C1".into())
+        );
+        assert_eq!(prefill_split_category("Gifts", &leaves), None);
+        assert_eq!(prefill_split_category("Household", &leaves), None);
+        assert_eq!(prefill_split_category("", &leaves), None);
+    }
+
+    #[test]
+    fn split_choices_take_the_pick_then_the_prefill() {
+        let legs = [
+            split_leg(5_000, "Clothing", Some("C1")),
+            split_leg(2_500, "Gifts", None),
+            split_leg(1_500, "Household", None),
+        ];
+        assert_eq!(
+            split_choices(&legs, &[]).unwrap_err().code,
+            "needs_category"
+        );
+        assert_eq!(
+            split_choices(&legs, &["".into(), "C2".into(), "C4".into()]).expect("all picked"),
+            vec![
+                ("C1".into(), 5_000),
+                ("C2".into(), 2_500),
+                ("C4".into(), 1_500)
+            ]
+        );
+        assert_eq!(
+            split_choices(&legs, &["C9".into(), "C2".into(), "C4".into()]).expect("override")[0],
+            ("C9".to_string(), 5_000)
+        );
     }
 }
 

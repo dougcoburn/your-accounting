@@ -87,6 +87,26 @@
       "rows": [
         "c5ae2658f0493b2d"
       ]
+    },
+    {
+      "ambiguous_ok": false,
+      "deferred": false,
+      "division": "household",
+      "id": "g08",
+      "partial": null,
+      "recipe": "card_purchase",
+      "rows": [
+        "c048e9cf8d8fda29",
+        "e1adf0ee898ff513",
+        "f94b1df286f491c4"
+      ],
+      "splits": [
+        [
+          "c048e9cf8d8fda29",
+          "e1adf0ee898ff513",
+          "f94b1df286f491c4"
+        ]
+      ]
     }
   ],
   "month": "2025-10",
@@ -107,10 +127,10 @@
   "schema": "ya-review-key/1",
   "totals": {
     "expected_unmatched_rows": 3,
-    "grouped_rows": 9,
-    "groups": 7,
-    "monarch_rows": 12,
-    "statement_lines": 10,
+    "grouped_rows": 12,
+    "groups": 8,
+    "monarch_rows": 15,
+    "statement_lines": 11,
     "ungrouped_rows": 1
   },
   "ungrouped": [

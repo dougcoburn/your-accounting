@@ -1037,8 +1037,12 @@ pub struct HintJoin {
     pub unjoined_hint_ids: Vec<String>,
     /// Statement observations with no hint candidate.
     pub unhinted_statement_ids: Vec<String>,
-    /// Ties. Each row in a tie is in none of the other three lists.
+    /// Ties, from the 1:1 join or from split candidates. Each row in a tie is
+    /// in none of the other lists.
     pub ambiguous: Vec<AmbiguousHintTie>,
+    /// Split hints: several hint rows that together are one statement line
+    /// (see [match_splits]). Their rows are in none of the other lists.
+    pub split: Vec<SplitHintMatch>,
 }
 
 /// Counts from a [`HintJoin`]. `ambiguous` is the number of ties, not rows.
@@ -1048,6 +1052,8 @@ pub struct HintJoinCounts {
     pub unjoined: i64,
     pub unhinted: i64,
     pub ambiguous: i64,
+    /// Statement lines matched by a split hint.
+    pub split: i64,
 }
 
 impl HintJoin {
@@ -1057,6 +1063,7 @@ impl HintJoin {
             unjoined: i64::try_from(self.unjoined_hint_ids.len()).unwrap_or(i64::MAX),
             unhinted: i64::try_from(self.unhinted_statement_ids.len()).unwrap_or(i64::MAX),
             ambiguous: i64::try_from(self.ambiguous.len()).unwrap_or(i64::MAX),
+            split: i64::try_from(self.split.len()).unwrap_or(i64::MAX),
         }
     }
 }
@@ -1074,6 +1081,11 @@ impl HintJoin {
 /// component is an ambiguous tie and none of its rows are joined. An id that
 /// is not a ULID is ignored. An empty list joins nothing: every financial-account
 /// observation is unhinted.
+///
+/// After the 1:1 join, hint rows with no 1:1 candidate and statement rows with
+/// no hint candidate are offered to [match_splits]: several hint rows with the
+/// same account, direction, date and payee whose amounts sum exactly to one
+/// statement line are a split hint. The payee is compared in memory only.
 pub fn hint_join(
     kernel: &Kernel,
     hint_feed_ids: &[String],
@@ -1111,6 +1123,11 @@ pub fn hint_join(
             day,
             direction: row.direction,
             amount_minor: row.amount_minor,
+            payee: if hint {
+                normalize_payee(row.description.as_deref().unwrap_or_default())
+            } else {
+                String::new()
+            },
         };
         if hint {
             hints.push(side);
@@ -1175,13 +1192,64 @@ pub fn hint_join(
             ComponentAssignment::Ambiguous(tie) => ambiguous.push(tie),
         }
     }
+    let split_hints: Vec<SplitHintRow> = hints
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !seen_hints[*index])
+        .map(|(_, h)| SplitHintRow {
+            id: h.id.clone(),
+            external_id: h.external_id.clone(),
+            account_id: h.account_id.clone(),
+            day: h.day,
+            direction: h.direction.clone(),
+            amount_minor: h.amount_minor,
+            payee: h.payee.clone(),
+        })
+        .collect();
+    let split_statements: Vec<SplitStatementRow> = statements
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !seen_statements[*index])
+        .map(|(_, s)| SplitStatementRow {
+            id: s.id.clone(),
+            account_id: s.account_id.clone(),
+            day: s.day,
+            direction: s.direction.clone(),
+            amount_minor: s.amount_minor,
+        })
+        .collect();
+    let splits = match_splits(&split_hints, &split_statements, window_days);
+    let mut in_split: HashSet<String> = HashSet::new();
+    for found in &splits.matched {
+        in_split.extend(found.hint_observation_ids.iter().cloned());
+        in_split.insert(found.statement_observation_id.clone());
+    }
+    for tie in &splits.ties {
+        in_split.extend(tie.hint_observation_ids.iter().cloned());
+        in_split.extend(tie.statement_observation_ids.iter().cloned());
+        let first_external = hints
+            .iter()
+            .filter(|h| tie.hint_observation_ids.contains(&h.id))
+            .map(|h| h.external_id.clone())
+            .min()
+            .unwrap_or_default();
+        let first_statement = tie
+            .statement_observation_ids
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        ambiguous.push(TieDraft {
+            sort_key: (first_external, first_statement),
+            tie: tie.clone(),
+        });
+    }
     for (index, hint) in hints.iter().enumerate() {
-        if !seen_hints[index] {
+        if !seen_hints[index] && !in_split.contains(&hint.id) {
             unjoined.push((hint.external_id.clone(), hint.id.clone()));
         }
     }
     for (index, statement) in statements.iter().enumerate() {
-        if !seen_statements[index] {
+        if !seen_statements[index] && !in_split.contains(&statement.id) {
             unhinted.push(statement.id.clone());
         }
     }
@@ -1206,7 +1274,250 @@ pub fn hint_join(
         unjoined_hint_ids: unjoined.into_iter().map(|(_, id)| id).collect(),
         unhinted_statement_ids: unhinted,
         ambiguous: ambiguous.into_iter().map(|tie| tie.tie).collect(),
+        split: splits.matched,
     })
+}
+
+// ---------------------------------------------------------------- split hints
+
+/// One hint row offered to [match_splits]. The payee is normalized
+/// (lowercase, single spaces) and is only compared, never returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitHintRow {
+    pub id: String,
+    pub external_id: String,
+    pub account_id: String,
+    pub day: i64,
+    pub direction: String,
+    pub amount_minor: i64,
+    pub payee: String,
+}
+
+/// One statement row offered to [match_splits].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitStatementRow {
+    pub id: String,
+    pub account_id: String,
+    pub day: i64,
+    pub direction: String,
+    pub amount_minor: i64,
+}
+
+/// A split hint: several hint rows that together are one statement line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitHintMatch {
+    /// Hint observation ids, ordered by external id, then id.
+    pub hint_observation_ids: Vec<String>,
+    pub statement_observation_id: String,
+    /// Absolute Occurred-date difference, in calendar days.
+    pub day_difference: i64,
+}
+
+/// What [match_splits] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitOutcome {
+    pub matched: Vec<SplitHintMatch>,
+    /// Split candidates that compete for the same statement lines. Never guessed.
+    pub ties: Vec<AmbiguousHintTie>,
+}
+
+/// Normalized payee text: lowercase, whitespace collapsed, trimmed.
+pub fn normalize_payee(raw: &str) -> String {
+    raw.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Match split hints to statement lines. Pure; no SQLite.
+///
+/// The caller passes only rows the 1:1 join left over, so an exact 1:1 match
+/// always wins. A split candidate is every offered hint row with the same
+/// account, direction, Occurred date and non-empty payee, at least two rows,
+/// each amount positive. Its rows sum (in integer minor units) to its amount;
+/// a subset is never tried, so a partial sum never matches. A candidate
+/// corresponds to a statement row on the same account and direction with
+/// exactly that amount, within window_days. As in the 1:1 join, a connected
+/// component is matched only when its maximum assignment is unique; otherwise
+/// it is a tie and nothing in it matches.
+pub fn match_splits(
+    hints: &[SplitHintRow],
+    statements: &[SplitStatementRow],
+    window_days: i64,
+) -> SplitOutcome {
+    type BucketKey<'a> = (&'a str, &'a str, i64, &'a str);
+    let mut buckets: std::collections::BTreeMap<BucketKey<'_>, Vec<&SplitHintRow>> =
+        std::collections::BTreeMap::new();
+    for hint in hints.iter().filter(|h| !h.payee.is_empty()) {
+        buckets
+            .entry((
+                hint.account_id.as_str(),
+                hint.direction.as_str(),
+                hint.day,
+                hint.payee.as_str(),
+            ))
+            .or_default()
+            .push(hint);
+    }
+    let mut candidates: Vec<(Vec<&SplitHintRow>, i64)> = Vec::new();
+    for (_, mut rows) in buckets {
+        if rows.len() < 2 || rows.iter().any(|row| row.amount_minor <= 0) {
+            continue;
+        }
+        let Some(total) = rows
+            .iter()
+            .try_fold(0i64, |sum, row| sum.checked_add(row.amount_minor))
+        else {
+            continue;
+        };
+        rows.sort_by(|a, b| {
+            a.external_id
+                .cmp(&b.external_id)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        candidates.push((rows, total));
+    }
+    candidates
+        .sort_by(|a, b| (&a.0[0].external_id, &a.0[0].id).cmp(&(&b.0[0].external_id, &b.0[0].id)));
+    let mut order: Vec<&SplitStatementRow> = statements.iter().collect();
+    order.sort_by(|a, b| a.id.cmp(&b.id));
+    let adjacent: Vec<Vec<usize>> = candidates
+        .iter()
+        .map(|(rows, total)| {
+            let first = rows[0];
+            order
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.account_id == first.account_id
+                        && s.direction == first.direction
+                        && s.amount_minor == *total
+                        && (s.day - first.day).abs() <= window_days
+                })
+                .map(|(index, _)| index)
+                .collect()
+        })
+        .collect();
+    let mut outcome = SplitOutcome::default();
+    let mut seen_left = vec![false; candidates.len()];
+    let mut seen_right = vec![false; order.len()];
+    for start in 0..candidates.len() {
+        if seen_left[start] || adjacent[start].is_empty() {
+            continue;
+        }
+        // Connected component over candidates and statement rows.
+        let (mut lefts, mut rights) = (vec![start], Vec::new());
+        seen_left[start] = true;
+        let mut cursor = 0;
+        while cursor < lefts.len() {
+            let left = lefts[cursor];
+            cursor += 1;
+            for &right in &adjacent[left] {
+                if !seen_right[right] {
+                    seen_right[right] = true;
+                    rights.push(right);
+                    for (other, list) in adjacent.iter().enumerate() {
+                        if !seen_left[other] && list.contains(&right) {
+                            seen_left[other] = true;
+                            lefts.push(other);
+                        }
+                    }
+                }
+            }
+        }
+        lefts.sort_unstable();
+        rights.sort_unstable();
+        let local: Vec<Vec<usize>> = lefts
+            .iter()
+            .map(|&left| {
+                adjacent[left]
+                    .iter()
+                    .filter_map(|right| rights.iter().position(|r| r == right))
+                    .collect()
+            })
+            .collect();
+        match unique_maximum_matching(&local, rights.len()) {
+            Some(pairs) => {
+                for (left, right) in pairs {
+                    let (rows, _) = &candidates[lefts[left]];
+                    let statement = order[rights[right]];
+                    outcome.matched.push(SplitHintMatch {
+                        hint_observation_ids: rows.iter().map(|row| row.id.clone()).collect(),
+                        statement_observation_id: statement.id.clone(),
+                        day_difference: (statement.day - rows[0].day).abs(),
+                    });
+                }
+            }
+            None => {
+                let mut hint_ids: Vec<(String, String)> = lefts
+                    .iter()
+                    .flat_map(|&left| {
+                        candidates[left]
+                            .0
+                            .iter()
+                            .map(|row| (row.external_id.clone(), row.id.clone()))
+                    })
+                    .collect();
+                hint_ids.sort();
+                outcome.ties.push(AmbiguousHintTie {
+                    hint_observation_ids: hint_ids.into_iter().map(|(_, id)| id).collect(),
+                    statement_observation_ids: rights
+                        .iter()
+                        .map(|&right| order[right].id.clone())
+                        .collect(),
+                });
+            }
+        }
+    }
+    outcome.matched.sort_by(|a, b| {
+        a.day_difference
+            .cmp(&b.day_difference)
+            .then_with(|| a.statement_observation_id.cmp(&b.statement_observation_id))
+    });
+    outcome
+}
+
+/// One hint row's amount and Monarch category, for a split's anticipated legs.
+/// The category is the hint text the owner saw in Monarch; no description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintLegFact {
+    pub id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub category: String,
+}
+
+/// Amount, currency and Monarch category of hint observations, in the order
+/// asked. Non-ULID and unknown ids are skipped. Reads no description.
+pub fn hint_leg_facts(
+    kernel: &Kernel,
+    observation_ids: &[String],
+) -> Result<Vec<HintLegFact>, Error> {
+    let mut out = Vec::new();
+    let mut statement = kernel
+        .connection()
+        .prepare(
+            "SELECT id, amount_minor, currency,
+                    COALESCE(json_extract(payload_json, '$.columns.Category'), '')
+             FROM observation_current WHERE id = ?1",
+        )
+        .map_err(read_err)?;
+    for id in observation_ids.iter().filter(|id| is_ulid(id)) {
+        let mut rows = statement
+            .query_map([id], |row| {
+                Ok(HintLegFact {
+                    id: row.get(0)?,
+                    amount_minor: row.get(1)?,
+                    currency: row.get(2)?,
+                    category: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                })
+            })
+            .map_err(read_err)?;
+        if let Some(row) = rows.next() {
+            out.push(row.map_err(read_err)?);
+        }
+    }
+    Ok(out)
 }
 
 struct LiveJoinRow {
@@ -1217,6 +1528,8 @@ struct LiveJoinRow {
     occurred_date: String,
     direction: String,
     amount_minor: i64,
+    /// In memory only, to compare split payees. Never returned or logged.
+    description: Option<String>,
 }
 
 struct JoinSide {
@@ -1226,6 +1539,7 @@ struct JoinSide {
     day: i64,
     direction: String,
     amount_minor: i64,
+    payee: String,
 }
 
 struct Candidate {
@@ -1255,7 +1569,7 @@ fn load_live_join_rows(kernel: &Kernel) -> Result<Vec<LiveJoinRow>, Error> {
     let mut statement = connection
         .prepare(
             "SELECT c.id, c.feed_id, c.external_id, c.financial_account_id,
-                    c.occurred_date, c.direction, c.amount_minor
+                    c.occurred_date, c.direction, c.amount_minor, c.description
              FROM observation_current c
              JOIN observations o ON o.id = c.id
              WHERE o.corroborates_id IS NULL
@@ -1274,6 +1588,7 @@ fn load_live_join_rows(kernel: &Kernel) -> Result<Vec<LiveJoinRow>, Error> {
                 occurred_date: row.get(4)?,
                 direction: row.get(5)?,
                 amount_minor: row.get(6)?,
+                description: row.get(7)?,
             })
         })
         .map_err(read_err)?;
@@ -4108,6 +4423,7 @@ mod tests {
                 unjoined: 5,
                 unhinted: 5,
                 ambiguous: 0,
+                split: 0,
             }
         );
         let again =
@@ -4648,5 +4964,158 @@ mod tests {
         assert_eq!(voided.unjoined_hint_ids, vec![uid("HV01")]);
         assert!(voided.unhinted_statement_ids.is_empty());
         assert!(!voided.unjoined_hint_ids.contains(&uid("SV01")));
+    }
+
+    fn split_hint(id: &str, day: i64, amount_minor: i64, payee: &str) -> SplitHintRow {
+        SplitHintRow {
+            id: id.to_string(),
+            external_id: format!("x-{id}"),
+            account_id: "card".to_string(),
+            day,
+            direction: "outflow".to_string(),
+            amount_minor,
+            payee: normalize_payee(payee),
+        }
+    }
+
+    fn split_statement(id: &str, day: i64, amount_minor: i64) -> SplitStatementRow {
+        SplitStatementRow {
+            id: id.to_string(),
+            account_id: "card".to_string(),
+            day,
+            direction: "outflow".to_string(),
+            amount_minor,
+        }
+    }
+
+    #[test]
+    fn match_splits_joins_rows_that_sum_exactly_to_one_line() {
+        let hints = vec![
+            split_hint("h2", 10, 2_500, "Tansy  Outfitters"),
+            split_hint("h1", 10, 5_000, "tansy outfitters"),
+            split_hint("h3", 10, 1_500, "TANSY OUTFITTERS"),
+        ];
+        let statements = vec![
+            split_statement("s1", 11, 9_000),
+            split_statement("s2", 11, 8_000),
+        ];
+        let outcome = match_splits(&hints, &statements, HINT_JOIN_WINDOW_DAYS);
+        assert!(outcome.ties.is_empty());
+        assert_eq!(
+            outcome.matched,
+            vec![SplitHintMatch {
+                hint_observation_ids: vec!["h1".into(), "h2".into(), "h3".into()],
+                statement_observation_id: "s1".into(),
+                day_difference: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn match_splits_never_matches_a_partial_sum() {
+        let hints = vec![
+            split_hint("h1", 10, 5_000, "Tansy"),
+            split_hint("h2", 10, 2_500, "Tansy"),
+            split_hint("h3", 10, 1_500, "Tansy"),
+        ];
+        // 7_500 is h1 + h2 only; the whole group sums to 9_000.
+        let statements = vec![split_statement("s1", 10, 7_500)];
+        assert_eq!(
+            match_splits(&hints, &statements, 3),
+            SplitOutcome::default()
+        );
+    }
+
+    #[test]
+    fn match_splits_needs_same_payee_day_account_direction_and_window() {
+        let mut other_account = split_hint("h4", 10, 1_000, "Tansy");
+        other_account.account_id = "checking".into();
+        let mut inflow = split_hint("h5", 10, 1_000, "Tansy");
+        inflow.direction = "inflow".into();
+        let hints = vec![
+            split_hint("h1", 10, 1_000, "Tansy"),
+            split_hint("h2", 10, 1_000, "Thistle"),
+            split_hint("h3", 11, 1_000, "Tansy"),
+            other_account,
+            inflow,
+        ];
+        let statements = vec![split_statement("s1", 10, 2_000)];
+        assert_eq!(
+            match_splits(&hints, &statements, 3),
+            SplitOutcome::default()
+        );
+        // Same payee and day, but the statement line is out of the window.
+        let hints = vec![
+            split_hint("h1", 10, 1_000, "Tansy"),
+            split_hint("h2", 10, 1_000, "Tansy"),
+        ];
+        let far = vec![split_statement("s1", 14, 2_000)];
+        assert_eq!(match_splits(&hints, &far, 3), SplitOutcome::default());
+        // An empty payee never forms a split.
+        let blank = vec![
+            split_hint("h1", 10, 1_000, " "),
+            split_hint("h2", 10, 1_000, ""),
+        ];
+        let line = vec![split_statement("s1", 10, 2_000)];
+        assert_eq!(match_splits(&blank, &line, 3), SplitOutcome::default());
+    }
+
+    #[test]
+    fn match_splits_reports_a_tie_and_guesses_nothing() {
+        let hints = vec![
+            split_hint("h1", 10, 1_000, "Tansy"),
+            split_hint("h2", 10, 1_000, "Tansy"),
+        ];
+        let statements = vec![
+            split_statement("s2", 11, 2_000),
+            split_statement("s1", 9, 2_000),
+        ];
+        let outcome = match_splits(&hints, &statements, 3);
+        assert!(outcome.matched.is_empty());
+        assert_eq!(
+            outcome.ties,
+            vec![AmbiguousHintTie {
+                hint_observation_ids: vec!["h1".into(), "h2".into()],
+                statement_observation_ids: vec!["s1".into(), "s2".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn match_splits_is_deterministic_under_input_order() {
+        let hints = vec![
+            split_hint("a1", 10, 700, "Tansy"),
+            split_hint("a2", 10, 300, "Tansy"),
+            split_hint("b1", 12, 400, "Wren Cafe"),
+            split_hint("b2", 12, 400, "Wren Cafe"),
+        ];
+        let statements = vec![
+            split_statement("s1", 10, 1_000),
+            split_statement("s2", 13, 800),
+        ];
+        let first = match_splits(&hints, &statements, 3);
+        let mut reversed_hints = hints.clone();
+        reversed_hints.reverse();
+        let mut reversed_statements = statements.clone();
+        reversed_statements.reverse();
+        assert_eq!(
+            match_splits(&reversed_hints, &reversed_statements, 3),
+            first
+        );
+        assert_eq!(first.matched.len(), 2);
+        assert_eq!(first.matched[0].statement_observation_id, "s1");
+        assert_eq!(
+            first.matched[1].hint_observation_ids,
+            vec!["b1".to_string(), "b2".to_string()]
+        );
+    }
+
+    #[test]
+    fn normalize_payee_collapses_case_and_space() {
+        assert_eq!(
+            normalize_payee("  Tansy\tOutfitters  CO "),
+            "tansy outfitters co"
+        );
+        assert_eq!(normalize_payee("   "), "");
     }
 }

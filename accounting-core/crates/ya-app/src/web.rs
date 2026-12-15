@@ -578,12 +578,14 @@ business. Each entity gets its own database. You can add more entities later.</p
             None => (group, &[][..]),
         };
         let category = category.or_else(|| group.category_id.clone());
+        let split_picks = review_page::parse_split_picks(&q);
         let preview = review::preview(
             &kernel,
             &self.hint_feed_ids(),
             &paychecks,
             group,
             category.as_deref(),
+            &split_picks,
             &overrides,
         )?;
         let categories = match review::category_type(&group.recipe_id) {
@@ -608,6 +610,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                     category.as_deref(),
                     slots,
                     &rule_scopes,
+                    &split_picks,
                     done.as_deref(),
                 ),
             ),
@@ -657,6 +660,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                 overrides: Some(&overrides),
                 remember,
                 rules: Some((&registry, entity.entity_id.as_str())),
+                split_categories: Some(&parsed.split),
             },
             parsed.rev,
         ) {
@@ -668,15 +672,16 @@ business. Each entity gets its own database. You can add more entities later.</p
             Err(err) if err.code == "gone" => {
                 Ok(Self::review_back(&entity.slug, month, &[("done", "gone")]))
             }
-            Err(err) => Ok(Self::review_back_group(
-                &entity.slug,
-                month,
-                &[
-                    ("key", &parsed.key),
-                    ("category", &category),
-                    ("done", err.code),
-                ],
-            )),
+            Err(err) => {
+                let split = review_page::split_pairs(&parsed.split);
+                let mut pairs = vec![
+                    ("key", parsed.key.as_str()),
+                    ("category", category.as_str()),
+                ];
+                pairs.extend(split.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                pairs.push(("done", err.code));
+                Ok(Self::review_back_group(&entity.slug, month, &pairs))
+            }
         }
     }
 
@@ -1645,10 +1650,7 @@ fn hint_mapping_form(slug: &str, accounts: &[AccountListing], mapped: &[HintAcco
                     esc(row.name.as_deref().unwrap_or(""))
                 ));
             } else {
-                listed.push_str(&format!(
-                    "<li>Last 4 {}</li>",
-                    esc(row.last4.as_deref().unwrap_or(""))
-                ));
+                listed.push_str(&format!("<li>{}</li>", esc(&hints::mapping_label(row))));
             }
         }
         listed.push_str("</ul>");
@@ -1678,8 +1680,8 @@ fn hint_mapping_list(rows: &[HintAccount]) -> String {
             out.push_str(&format!("<li>Payroll name → {entity}</li>"));
         } else {
             out.push_str(&format!(
-                "<li>Last 4 {} → {entity}</li>",
-                esc(row.last4.as_deref().unwrap_or(""))
+                "<li>{} → {entity}</li>",
+                esc(&hints::mapping_label(row))
             ));
         }
     }

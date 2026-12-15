@@ -12,8 +12,9 @@ The October key is counts and group ids. It names no merchant, amount or account
 | g05 | refund | earlier-month purchase stays outside this group |
 | g06 | transfer | partial later, one slot |
 | g07 | reimbursement | deferred |
+| g08 | card_purchase | split hint: three Monarch rows, one statement line |
 
-October counts: monarch rows 12, statement lines 10, grouped 9, ungrouped 1, expected unmatched 3, groups 7.
+October counts: monarch rows 15, statement lines 11, grouped 12, ungrouped 1, expected unmatched 3, groups 8.
 
 paystubs/mapped.txt is recipe-ready and has three deposit legs.
 paystubs/unmapped.txt has one unmapped deduction label, so it is not recipe-ready.

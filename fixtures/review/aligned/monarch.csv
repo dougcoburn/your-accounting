@@ -14,5 +14,8 @@ Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags,Owner,Review
 2025-10-15,Lantern Diner (fictional),Restaurants,Cinder Visa (...5582),ACH MEMO,,-9.40,e-household,Casey Sample,,,,true,m-oct-pendinga
 2025-10-18,Nettle Workshop (fictional),Shopping,Cinder Visa (...5582),ACH MEMO,,-22.00,e-acme,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-reimbursea
 2025-10-21,Aster Press (fictional),Charity,Pebble Checking (...2210),ACH MEMO,,-6.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-ungroupeda
+2025-10-24,Tansy Outfitters (fictional),Clothing,Cinder Visa (...5582),ACH MEMO,,-47.31,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-split-a
+2025-10-24,Tansy Outfitters (fictional),Gifts,Cinder Visa (...5582),ACH MEMO,,-29.19,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-split-b
+2025-10-24,Tansy Outfitters (fictional),Home Improvement,Cinder Visa (...5582),ACH MEMO,,-13.50,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-split-c
 2025-10-28,Savings Transfer (fictional),Transfer,Pebble Checking (...2210),ACH MEMO,,-100.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-oct-transfer
 2025-11-02,Savings Transfer (fictional),Transfer,Harbor Savings (...3340),ACH MEMO,,100.00,e-household,Casey Sample,Reviewed,2025-10-16 09:00:00,Rowan Checker,false,m-nov-transfera

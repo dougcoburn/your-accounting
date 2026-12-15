@@ -64,6 +64,8 @@ Retired entries are kept so old references resolve.
 | Feed | observation-import | The `feeds` row. A feed adapter or document reader is not this term. |
 | Hint feed | observation-import | New. Role is `hint_feed_id` in `accounts.toml`, not a kernel column. |
 | Hint join | observation-import | Computed on read in `v2/contexts/import.rs`. Not stored. |
+| Split hint | observation-import | New. Computed on read with the Hint join (`match_splits` in `v2/contexts/import.rs`). Not stored. The review gate key declares one under a group's `"splits"`. |
+| Explicit hint mapping | observation-import | New. `monarch_account` (with optional institution and kind) on a `[[hint_account]]` row in `accounts.toml`; resolved in `ya_app::hints` before the last 4. |
 | Fixed asset | ledger-core | Ledger kind. |
 | FX Clearing account | fx |  |
 | FX group | fx |  |

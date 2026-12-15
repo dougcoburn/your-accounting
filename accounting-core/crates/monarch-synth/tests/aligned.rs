@@ -31,27 +31,37 @@ fn aligned_files_match_the_generator_and_the_key_schema() {
         assert_eq!(reference.len(), 16);
         assert!(reference.chars().all(|ch| ch.is_ascii_hexdigit()));
     }
-    assert_eq!(ids.len(), 16);
+    assert_eq!(ids.len(), 19);
 
     let key: Value =
         serde_json::from_str(&fs::read_to_string(dir.join("key.json")).unwrap()).unwrap();
     assert_eq!(key["_synthetic"], true);
     assert_eq!(key["schema"], "ya-review-key/1");
     assert_eq!(key["month"], "2025-10");
-    assert_eq!(key["totals"]["monarch_rows"], 12);
-    assert_eq!(key["totals"]["grouped_rows"], 9);
+    assert_eq!(key["totals"]["monarch_rows"], 15);
+    assert_eq!(key["totals"]["grouped_rows"], 12);
     assert_eq!(key["totals"]["ungrouped_rows"], 1);
-    assert_eq!(key["totals"]["groups"], 7);
+    assert_eq!(key["totals"]["groups"], 8);
     assert_eq!(key["totals"]["expected_unmatched_rows"], 3);
-    assert_eq!(key["totals"]["statement_lines"], 10);
+    assert_eq!(key["totals"]["statement_lines"], 11);
     let groups = key["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 7);
+    assert_eq!(groups.len(), 8);
     assert_eq!(groups[2]["ambiguous_ok"], true);
     assert_eq!(groups[3]["ambiguous_ok"], false);
     assert_eq!(groups[0]["partial"]["direction"], "prior");
     assert_eq!(groups[5]["partial"]["direction"], "later");
     assert_eq!(groups[6]["deferred"], true);
     assert_eq!(groups[6]["recipe"], "reimbursement");
+    // g08 declares its three rows as one split hint; the others omit splits.
+    assert_eq!(groups[7]["recipe"], "card_purchase");
+    assert_eq!(
+        groups[7]["splits"],
+        Value::Array(vec![groups[7]["rows"].clone()])
+    );
+    assert_eq!(groups[7]["rows"].as_array().unwrap().len(), 3);
+    assert!(groups[..7]
+        .iter()
+        .all(|group| group.get("splits").is_none()));
 
     let mut refs = Vec::new();
     for group in groups {

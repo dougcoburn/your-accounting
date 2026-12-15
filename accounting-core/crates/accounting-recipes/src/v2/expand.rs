@@ -185,6 +185,73 @@ pub fn expand_refund(
     single(REFUND, leg, postings, 0, refund)
 }
 
+/// One category share of a split outflow. Shares sum to the leg exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitPart {
+    pub category: CategoryAccount,
+    pub amount_minor: i64,
+}
+
+/// A card purchase split across categories: one debit per part, one card credit.
+pub fn expand_card_purchase_split(
+    leg: &Leg,
+    parts: &[SplitPart],
+) -> Result<ChangeSet, RecipeFault> {
+    split_outflow(CARD_PURCHASE, leg, parts, "credit_card")
+}
+
+/// A recurring bill split across categories: one debit per part, one cash credit.
+pub fn expand_recurring_bill_split(
+    leg: &Leg,
+    parts: &[SplitPart],
+) -> Result<ChangeSet, RecipeFault> {
+    if !cash_like(&leg.account_kind) {
+        return Err(fault("shape"));
+    }
+    split_outflow(RECURRING_BILL, leg, parts, &leg.account_kind)
+}
+
+fn split_outflow(
+    code: &'static str,
+    leg: &Leg,
+    parts: &[SplitPart],
+    kind: &str,
+) -> Result<ChangeSet, RecipeFault> {
+    if leg.direction != "outflow" || leg.account_kind != kind || !transparent(leg) {
+        return Err(fault("shape"));
+    }
+    if parts.len() < 2
+        || parts
+            .iter()
+            .any(|part| part.category.account_type != "expense")
+    {
+        return Err(fault("shape"));
+    }
+    let total = parts
+        .iter()
+        .try_fold(0i64, |sum, part| sum.checked_add(part.amount_minor))
+        .ok_or_else(|| fault("shape"))?;
+    if total != leg.amount_minor {
+        return Err(fault("unbalanced"));
+    }
+    let mut postings = Vec::with_capacity(parts.len() + 1);
+    for part in parts {
+        postings.push(posting(
+            &part.category.ledger_account_id,
+            &leg.currency,
+            Side::Debit,
+            part.amount_minor,
+        )?);
+    }
+    postings.push(posting(
+        &leg.ledger_account_id,
+        &leg.currency,
+        Side::Credit,
+        leg.amount_minor,
+    )?);
+    single(code, leg, postings, parts.len(), None)
+}
+
 fn expense_outflow(
     code: &'static str,
     leg: &Leg,
@@ -545,5 +612,82 @@ mod tests {
         assert_eq!(postings[0].ledger_account_id, "groceries");
         assert_eq!(postings[1].side, Side::Credit);
         assert_eq!(set.groups[0].links[0].line_index, 1);
+    }
+
+    fn part(account: &str, amount_minor: i64) -> SplitPart {
+        SplitPart {
+            category: CategoryAccount {
+                ledger_account_id: account.to_string(),
+                account_type: "expense".to_string(),
+            },
+            amount_minor,
+        }
+    }
+
+    #[test]
+    fn split_card_purchase_posts_one_debit_per_part_and_links_the_card_line() {
+        let card = leg(
+            "obs-card",
+            "card",
+            "credit_card",
+            "outflow",
+            9_000,
+            "2025-10-10",
+        );
+        let parts = [
+            part("apparel", 5_000),
+            part("gifts", 2_500),
+            part("household", 1_500),
+        ];
+        let set = expand_card_purchase_split(&card, &parts).expect("split");
+        let group = &set.groups[0];
+        assert_eq!(group.role, CARD_PURCHASE);
+        assert_eq!(group.postings.len(), 4);
+        assert_eq!(group.postings[0].ledger_account_id, "apparel");
+        assert_eq!(group.postings[2].amount_minor, 1_500);
+        assert_eq!(group.postings[3].side, Side::Credit);
+        assert_eq!(group.postings[3].amount_minor, 9_000);
+        assert_eq!(group.links[0].line_index, 3);
+        assert_eq!(group.links[0].observation_id, "obs-card");
+    }
+
+    #[test]
+    fn split_refuses_a_partial_sum_one_part_or_a_non_expense() {
+        let card = leg(
+            "obs-card",
+            "card",
+            "credit_card",
+            "outflow",
+            9_000,
+            "2025-10-10",
+        );
+        let short = [part("apparel", 5_000), part("gifts", 2_500)];
+        assert_eq!(
+            expand_card_purchase_split(&card, &short).unwrap_err(),
+            fault("unbalanced")
+        );
+        assert_eq!(
+            expand_card_purchase_split(&card, &[part("apparel", 9_000)]).unwrap_err(),
+            fault("shape")
+        );
+        let mut income = part("salary", 4_000);
+        income.category.account_type = "income".into();
+        assert_eq!(
+            expand_card_purchase_split(&card, &[part("apparel", 5_000), income]).unwrap_err(),
+            fault("shape")
+        );
+        let cash = leg(
+            "obs-cash",
+            "chk",
+            "checking",
+            "outflow",
+            9_000,
+            "2025-10-10",
+        );
+        assert!(expand_recurring_bill_split(&cash, &[part("a", 4_000), part("b", 5_000)]).is_ok());
+        assert_eq!(
+            expand_card_purchase_split(&cash, &[part("a", 4_000), part("b", 5_000)]).unwrap_err(),
+            fault("shape")
+        );
     }
 }

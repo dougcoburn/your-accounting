@@ -28,6 +28,23 @@ entity = "example-household"
 # last4 = "2210"
 # financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GACCT"
 # entity = "example-household"
+# Two Monarch accounts that share a last 4 each need an explicit row:
+# monarch_account is the full Monarch Account cell. institution and kind are
+# optional and must match this file's [[account]] bank and kind for the same
+# financial account. An explicit row wins; a plain last 4 maps only when no
+# other Monarch account in the file or explicit row shares it.
+# [[hint_account]]
+# last4 = "5582"
+# monarch_account = "Cinder Visa (...5582)"
+# institution = "example"
+# kind = "card"
+# financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GCRD1"
+# entity = "example-household"
+# [[hint_account]]
+# last4 = "5582"
+# monarch_account = "Ember Rewards (...5582)"
+# financial_account_id = "01ARZ3NDEKTSV4RRFFQ69GCRD2"
+# entity = "example-household"
 # [[hint_account]]
 # name = "Payroll Tracking"
 # payroll = true

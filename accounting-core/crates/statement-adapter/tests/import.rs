@@ -1050,6 +1050,7 @@ fn hint_feed_config_round_trips_and_repoint_moves_only_account_hint_rows() {
             financial_account_id: Some("01ARZ3NDEKTSV4RRFFQ69GACCT".to_string()),
             entity: Some("example-household".to_string()),
             payroll: false,
+            ..Default::default()
         },
     )
     .expect("last4");
@@ -1061,6 +1062,7 @@ fn hint_feed_config_round_trips_and_repoint_moves_only_account_hint_rows() {
             financial_account_id: None,
             entity: Some("example-household".to_string()),
             payroll: true,
+            ..Default::default()
         },
     )
     .expect("payroll");
@@ -1072,6 +1074,7 @@ fn hint_feed_config_round_trips_and_repoint_moves_only_account_hint_rows() {
             financial_account_id: Some("01ARZ3NDEKTSV4RRFFQ69GACCT".to_string()),
             entity: Some("other".to_string()),
             payroll: false,
+            ..Default::default()
         },
     );
     assert!(duplicate.is_err());
@@ -1792,4 +1795,73 @@ fn a_preview_leaves_a_voided_row_alone_like_the_import() {
         (preview.new, preview.revised, preview.unchanged)
     );
     assert_eq!(kernel.observation_count().expect("count"), 1);
+}
+
+#[test]
+fn explicit_hint_rows_share_a_last_4_and_refuse_a_repeated_monarch_account() {
+    let dir = std::env::temp_dir().join(format!("ya-explicit-hints-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("accounts.toml");
+    std::fs::write(
+        &path,
+        "feed_id = \"01ARZ3NDEKTSV4RRFFQ69GFEED\"\nfeed_name = \"Bank statements\"\n\n[[account]]\nbank = \"cinder\"\nkind = \"card\"\nkey = \"5582\"\nfinancial_account_id = \"01ARZ3NDEKTSV4RRFFQ69GCRD1\"\n",
+    )
+    .expect("write");
+    statement_adapter::ensure_hint_feed(&path, "01ARZ3NDEKTSV4RRFFQ69GFE02").expect("hint feed");
+    let explicit = |name: &str, id: &str| statement_adapter::HintAccount {
+        last4: Some("5582".to_string()),
+        financial_account_id: Some(id.to_string()),
+        entity: Some("example-household".to_string()),
+        monarch_account: Some(name.to_string()),
+        ..Default::default()
+    };
+    let mut first = explicit("Cinder Visa (...5582)", "01ARZ3NDEKTSV4RRFFQ69GCRD1");
+    first.institution = Some("cinder".to_string());
+    first.kind = Some("card".to_string());
+    statement_adapter::append_hint_account(&path, &first).expect("first explicit");
+    statement_adapter::append_hint_account(
+        &path,
+        &explicit("Ember Rewards (...5582)", "01ARZ3NDEKTSV4RRFFQ69GCRD2"),
+    )
+    .expect("second explicit shares the last 4");
+    // A plain last-4 row may sit beside explicit rows; a second one may not.
+    statement_adapter::append_hint_account(
+        &path,
+        &statement_adapter::HintAccount {
+            last4: Some("5582".to_string()),
+            financial_account_id: Some("01ARZ3NDEKTSV4RRFFQ69GCRD3".to_string()),
+            entity: Some("example-household".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("plain last 4");
+    let repeated = statement_adapter::append_hint_account(
+        &path,
+        &explicit("  cinder visa   (...5582) ", "01ARZ3NDEKTSV4RRFFQ69GCRD2"),
+    );
+    assert_eq!(repeated.unwrap_err().to_string(), "column=duplicate");
+    let config = statement_adapter::load_config(&path).expect("load");
+    assert_eq!(config.hint_account.len(), 3);
+    assert_eq!(
+        config.hint_account[0].monarch_account.as_deref(),
+        Some("Cinder Visa (...5582)")
+    );
+    assert_eq!(
+        config.hint_account[0].institution.as_deref(),
+        Some("cinder")
+    );
+    // institution or kind that disagree with the [[account]] row are refused.
+    let text = std::fs::read_to_string(&path).expect("read");
+    let wrong = text.replace("institution = \"cinder\"", "institution = \"harbor\"");
+    std::fs::write(&path, wrong).expect("write wrong");
+    assert!(statement_adapter::load_config(&path).is_err());
+    // institution without monarch_account is refused.
+    std::fs::write(
+        &path,
+        format!("{text}\n[[hint_account]]\nlast4 = \"3340\"\nfinancial_account_id = \"01ARZ3NDEKTSV4RRFFQ69GSAV1\"\ninstitution = \"harbor\"\nentity = \"example-household\"\n"),
+    )
+    .expect("write");
+    assert!(statement_adapter::load_config(&path).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

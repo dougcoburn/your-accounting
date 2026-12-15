@@ -312,6 +312,63 @@ fn ledger() -> Vec<Event> {
             None,
             Some("no_statement"),
         ),
+        // g08: Monarch split one card line into three category rows (split hint).
+        row(
+            "m-oct-split-a",
+            "2025-10-24",
+            "Tansy Outfitters (fictional)",
+            "Clothing",
+            Account::Card,
+            -4_731,
+            "e-household",
+            false,
+            true,
+            false,
+            Some("g08"),
+            None,
+        ),
+        row(
+            "m-oct-split-b",
+            "2025-10-24",
+            "Tansy Outfitters (fictional)",
+            "Gifts",
+            Account::Card,
+            -2_919,
+            "e-household",
+            false,
+            true,
+            false,
+            Some("g08"),
+            None,
+        ),
+        row(
+            "m-oct-split-c",
+            "2025-10-24",
+            "Tansy Outfitters (fictional)",
+            "Home Improvement",
+            Account::Card,
+            -1_350,
+            "e-household",
+            false,
+            true,
+            false,
+            Some("g08"),
+            None,
+        ),
+        row(
+            "s-oct-split",
+            "2025-10-24",
+            "Tansy Outfitters (fictional)",
+            "Shopping",
+            Account::Card,
+            -9_000,
+            "",
+            false,
+            false,
+            true,
+            None,
+            None,
+        ),
         row(
             "m-nov-transfer",
             "2025-11-02",
@@ -438,11 +495,11 @@ fn check_counts(events: &[Event]) {
         .iter()
         .filter(|event| event.statement && october(event))
         .count();
-    assert_eq!(monarch_rows, 12);
-    assert_eq!(grouped, 9);
+    assert_eq!(monarch_rows, 15);
+    assert_eq!(grouped, 12);
     assert_eq!(ungrouped, 1);
     assert_eq!(unmatched, 3);
-    assert_eq!(statement_lines, 10);
+    assert_eq!(statement_lines, 11);
 }
 
 fn safe_id(base: &str) -> String {
@@ -537,7 +594,7 @@ fn statement_json(events: &[Event], month: &str) -> String {
     let (start, end, openings) = match month {
         "2025-09" => ("2025-09-01", "2025-09-30", (100_000, 50_000, 20_000)),
         "2025-10" => ("2025-10-01", "2025-10-31", (53_000, 51_850, 20_000)),
-        "2025-11" => ("2025-11-01", "2025-11-30", (42_400, 16_968, 20_000)),
+        "2025-11" => ("2025-11-01", "2025-11-30", (42_400, 25_968, 20_000)),
         _ => panic!("month"),
     };
     let accounts = [
@@ -636,10 +693,10 @@ fn expected_closing(month: &str, last4: &str) -> i64 {
         ("2025-09", "5582") => 51_850,
         ("2025-09", "3340") => 20_000,
         ("2025-10", "2210") => 42_400,
-        ("2025-10", "5582") => 16_968,
+        ("2025-10", "5582") => 25_968,
         ("2025-10", "3340") => 20_000,
         ("2025-11", "2210") => 41_900,
-        ("2025-11", "5582") => 16_968,
+        ("2025-11", "5582") => 25_968,
         ("2025-11", "3340") => 30_000,
         _ => panic!("closing"),
     }
@@ -680,6 +737,7 @@ fn key_json(events: &[Event]) -> String {
             false,
         ),
         ("g07", "reimbursement", true, Value::Null, false),
+        ("g08", "card_purchase", false, Value::Null, false),
     ];
     let mut group_values = Vec::new();
     for (id, recipe, deferred, partial, ambiguous_ok) in groups {
@@ -689,7 +747,7 @@ fn key_json(events: &[Event]) -> String {
             .map(|event| row_ref(&event.id))
             .collect();
         refs.sort();
-        group_values.push(json!({
+        let mut group = json!({
             "id": id,
             "recipe": recipe,
             "division": "household",
@@ -697,7 +755,13 @@ fn key_json(events: &[Event]) -> String {
             "deferred": deferred,
             "partial": partial,
             "ambiguous_ok": ambiguous_ok,
-        }));
+        });
+        // g08's three Monarch rows are one statement line (a split hint).
+        // The other groups leave splits out, as keys written before it do.
+        if id == "g08" {
+            group["splits"] = json!([group["rows"].clone()]);
+        }
+        group_values.push(group);
     }
     let mut unmatched: Vec<&Event> = events
         .iter()
@@ -729,12 +793,12 @@ fn key_json(events: &[Event]) -> String {
         "schema": KEY_SCHEMA,
         "month": "2025-10",
         "totals": {
-            "monarch_rows": 12,
-            "grouped_rows": 9,
+            "monarch_rows": 15,
+            "grouped_rows": 12,
             "ungrouped_rows": 1,
-            "groups": 7,
+            "groups": 8,
             "expected_unmatched_rows": 3,
-            "statement_lines": 10,
+            "statement_lines": 11,
         },
         "groups": group_values,
         "rows": rows,
@@ -765,8 +829,9 @@ The October key is counts and group ids. It names no merchant, amount or account
 | g05 | refund | earlier-month purchase stays outside this group |\n\
 | g06 | transfer | partial later, one slot |\n\
 | g07 | reimbursement | deferred |\n\
+| g08 | card_purchase | split hint: three Monarch rows, one statement line |\n\
 \n\
-October counts: monarch rows 12, statement lines 10, grouped 9, ungrouped 1, expected unmatched 3, groups 7.\n\
+October counts: monarch rows 15, statement lines 11, grouped 12, ungrouped 1, expected unmatched 3, groups 8.\n\
 \n\
 paystubs/mapped.txt is recipe-ready and has three deposit legs.\n\
 paystubs/unmapped.txt has one unmapped deduction label, so it is not recipe-ready.\n\
