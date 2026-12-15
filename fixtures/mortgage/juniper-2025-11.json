@@ -1,0 +1,16 @@
+{
+  "_synthetic": true,
+  "format": "ya-mortgage-statement/1",
+  "servicer": "Juniper Home Loans (fictional)",
+  "loan_last4": "7310",
+  "payment_date": "2025-11-01",
+  "currency": "USD",
+  "total": "2450.00",
+  "principal": "615.71",
+  "interest": "1384.79",
+  "escrow": "449.50",
+  "escrow_detail": [
+    { "label": "County Property Taxes", "amount": "301.25" },
+    { "label": "Homeowners Insurance", "amount": "148.25" }
+  ]
+}

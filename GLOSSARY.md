@@ -22,7 +22,7 @@ Several Hint feed Observations that together are one statement Observation: Mona
 A `[[hint_account]]` row in `accounts.toml` that names the full Monarch account (`monarch_account`, the Account column such as Cinder Visa (...5582)), optionally with the institution and kind of the ya account, and maps it to one financial account. It is how two Monarch accounts that share a last 4 map to different accounts. Resolution order for each Monarch account in a CSV: an explicit mapping (case and spacing ignored); else the last 4, only when one mapping row without `monarch_account` has it, no explicit row shares it, and no other unmapped Monarch account in the file has it; else the import is refused (`ambiguous_hint_account`), naming the Monarch account by name and last 4 and nothing else, and nothing is written. The real file stays local and gitignored; `fixtures/statements/accounts.example.toml` shows the format with invented values. _Avoid_: guessing between two cards from a shared last 4. _Synthetic_: Cinder Visa (...5582) and Ember Rewards (...5582) each have an explicit row; Pebble Checking (...2210) still maps by its unique last 4.
 
 **Evidence**:
-A document supporting an Observation or interpretation (later: saved bank statements). Not a feed in month 1. The stored bytes and links belong to observation import; the document before handoff is **Source evidence**.
+A document supporting an Observation or interpretation (later: saved bank statements). Not a feed in month 1. The stored bytes and links belong to observation import; the document before handoff is **Source evidence**. A mortgage servicer statement (slice 11) is evidence for one bank debit: stored with the loan's entity and linked to the debit it explains. _Synthetic_: the Juniper Home Loans (fictional) statement for loan ...7310 is linked to the 2025-10-02 Pebble Checking debit of the same amount.
 
 **Accounting entity** (user-facing synonym: Division):
 A set of books, stored in its own database. Month 1: Doug, Household, Dragonfly (business). Esther and Acme Corp are Parties. See ADR 0003.
@@ -73,6 +73,18 @@ A saved choice for one resolution field of a recipe in one entity, such as the a
 
 **Resolution override**:
 A reviewer's pick for one ambiguous resolution field (deferral account, shared-last-4 deposit account, or category) on the review page, applied to the preview and to that Commit only, with an option to also save it as the Recipe default. Order: override, then Recipe default, then the anticipated value (the only account or category that fits), else unresolved. _Synthetic_: two retirement accounts exist, so the reviewer picks Demo 401k Roth for the Roth line.
+
+**Mortgage statement**:
+A servicer's account of one mortgage payment in the synthetic ya-mortgage-statement/1 format (JSON or one of two text layouts): loan last 4, payment date, total, principal, interest, escrow, optional escrow detail and optional late fee, in integer cents. It parses only when the parts sum exactly to the total. It is Evidence and is linked to the one bank debit with the same amount within 5 days; a tie is refused and writes nothing. _Avoid_: matching a statement to several debits that add up. _Synthetic_: layout B for Bramble Mortgage Servicing (fictional), loan ...5562, with a 45.00 late charge.
+
+**Leg** (of a mortgage payment):
+One debit line of a mortgage_payment: principal to the loan's liability ledger, interest, escrow (an asset or an expense, chosen per loan) or a late fee, or one the reviewer added. The legs of a payment must sum exactly to the bank debit, in integer cents, or Commit is refused. _Synthetic_: 612.40 principal, 1,388.10 interest and 449.50 escrow for a 2,450.00 debit.
+
+**Leg source**:
+Where a proposed Leg came from, in rank order: override (the reviewer edited, added or removed legs), evidence (a linked Mortgage statement), monarch_hint (a Monarch split, 2025 scaffolding only) and anticipated. Evidence outranks a Monarch split; a split that disagrees is flagged and does not change the legs. Only override and evidence legs commit; the others are unresolved.
+
+**Anticipated leg**:
+A Leg proposed for a mortgage debit with no statement yet: interest and escrow copied from the loan's last statement and the remainder put on principal. The debit must be on the same bank account as that statement's debit, 20 to 40 days later, and within 10% of its total, for exactly one loan. Anticipated legs are unresolved: they never commit until the reviewer accepts or edits them. _Avoid_: treating an anticipated split as evidence.
 
 **Review gate**:
 The counts-only acceptance check for a reviewed month (recipe-review-loop-plan section 8), run as ya review-gate against a ya-review-key/1 answer key. It checks G0 to G8 (correspondence, imported counts, groups committed, every Observation placed, books sound, no cross-entity halves, idempotence, reversals, append-only across months) and prints counts, the key's group ids (g04) and a failure class, never a row ref, amount, description, merchant or account number. G6 and G8 compare with a baseline the command saved before a re-import or the next month's import. _Avoid_: "test suite" or "QA run". _Synthetic_: on the aligned fixture the gate fails G0 with g04 ambiguous, because the key does not accept that tie.

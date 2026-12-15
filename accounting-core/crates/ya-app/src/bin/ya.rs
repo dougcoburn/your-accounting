@@ -10,6 +10,10 @@
 //! - `ya import-statements [--entity <slug>] <pdf-or-json-or-dir>...`: each account
 //!   section goes to the entity that owns its mapped account; `--entity` is the
 //!   default for rows written without an entity.
+//! - `ya import-mortgage-statement --entity <slug> <file>...`: store each
+//!   servicer statement (ya-mortgage-statement/1) as evidence for its loan and
+//!   link it to its bank debit. Prints the file index, last 4, payment date and
+//!   outcome, never amounts.
 //! - `ya review-gate --key <key.json> [--json] [--baseline-out <file>]
 //!   [--after-reimport <file>] [--after-next-month <file>]`: the slice 9 gate
 //!   against a counts-only `ya-review-key/1` key. Reads the books, never writes
@@ -31,7 +35,7 @@ use ya_app::routing::{import_routed, SectionStatus};
 use ya_app::service::Books;
 use ya_app::web::App;
 
-const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
+const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya import-mortgage-statement --entity <slug> <file>... | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
 const DEFAULT_PORT: u16 = 5170;
 
 fn main() -> ExitCode {
@@ -41,6 +45,7 @@ fn main() -> ExitCode {
         Some("serve") => serve_cmd(args.collect()),
         Some("mcp") => mcp_cmd(args.collect()),
         Some("import-statements") => import(args.collect()),
+        Some("import-mortgage-statement") => import_mortgage(args.collect()),
         Some("review-gate") => review_gate_cmd(args.collect()),
         _ => {
             eprintln!("{USAGE}");
@@ -160,6 +165,52 @@ fn mcp_cmd(args: Vec<String>) -> ExitCode {
             eprintln!("column=stdio");
             ExitCode::from(1)
         }
+    }
+}
+
+fn import_mortgage(args: Vec<String>) -> ExitCode {
+    let mut entity: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--entity" {
+            entity = iter.next();
+            if entity.is_none() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(1);
+            }
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
+    let Some(entity) = entity.filter(|_| !paths.is_empty()) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    };
+    let books = Books::new(data_dir());
+    let mut failed = false;
+    for (index, path) in paths.iter().enumerate() {
+        let result = std::fs::read(path)
+            .map_err(|_| ya_app::error::AppError::new("file", "cannot read the file"))
+            .and_then(|bytes| ya_app::mortgage::import_into(&books, &entity, &bytes));
+        match result {
+            Ok(report) => println!(
+                "file={} loan_last4={} payment_date={} outcome={}",
+                index + 1,
+                report.loan_last4,
+                report.payment_date,
+                report.outcome
+            ),
+            Err(err) => {
+                failed = true;
+                eprintln!("file={} {err}", index + 1);
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

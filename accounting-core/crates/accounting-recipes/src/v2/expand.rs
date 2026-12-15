@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use accounting_kernel::v2::Side;
 
 use crate::v2::contract::{
-    self, fault, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, RECURRING_BILL, REFUND, TRANSFER,
+    self, fault, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, MORTGAGE_PAYMENT, RECURRING_BILL,
+    REFUND, TRANSFER,
 };
 use crate::v2::model::{
     postings_balance, ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedPosting,
@@ -209,6 +210,51 @@ pub fn expand_recurring_bill_split(
         return Err(fault("shape"));
     }
     split_outflow(RECURRING_BILL, leg, parts, &leg.account_kind)
+}
+
+/// One debit line of a mortgage payment: principal (the loan's liability
+/// ledger), interest, escrow or a late fee, or a leg the reviewer added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MortgagePart {
+    pub ledger_account_id: String,
+    pub amount_minor: i64,
+}
+
+/// A mortgage payment: one debit per part, one cash credit. The parts must
+/// sum exactly to the outflow (integer cents), else unbalanced.
+pub fn expand_mortgage_payment(
+    leg: &Leg,
+    parts: &[MortgagePart],
+) -> Result<ChangeSet, RecipeFault> {
+    if leg.direction != "outflow" || !cash_like(&leg.account_kind) || !transparent(leg) {
+        return Err(fault("shape"));
+    }
+    if parts.is_empty() {
+        return Err(fault("shape"));
+    }
+    let total = parts
+        .iter()
+        .try_fold(0i64, |sum, part| sum.checked_add(part.amount_minor))
+        .ok_or_else(|| fault("shape"))?;
+    if total != leg.amount_minor {
+        return Err(fault("unbalanced"));
+    }
+    let mut postings = Vec::with_capacity(parts.len() + 1);
+    for part in parts {
+        postings.push(posting(
+            &part.ledger_account_id,
+            &leg.currency,
+            Side::Debit,
+            part.amount_minor,
+        )?);
+    }
+    postings.push(posting(
+        &leg.ledger_account_id,
+        &leg.currency,
+        Side::Credit,
+        leg.amount_minor,
+    )?);
+    single(MORTGAGE_PAYMENT, leg, postings, parts.len(), None)
 }
 
 fn split_outflow(
@@ -688,6 +734,53 @@ mod tests {
         assert_eq!(
             expand_card_purchase_split(&cash, &[part("a", 4_000), part("b", 5_000)]).unwrap_err(),
             fault("shape")
+        );
+    }
+
+    #[test]
+    fn a_mortgage_payment_posts_one_debit_per_leg_and_must_balance() {
+        let cash = leg("o1", "chk", "checking", "outflow", 245_000, "2025-10-01");
+        let parts = [
+            MortgagePart {
+                ledger_account_id: "loan".into(),
+                amount_minor: 61_240,
+            },
+            MortgagePart {
+                ledger_account_id: "interest".into(),
+                amount_minor: 138_810,
+            },
+            MortgagePart {
+                ledger_account_id: "escrow".into(),
+                amount_minor: 44_950,
+            },
+        ];
+        let set = expand_mortgage_payment(&cash, &parts).expect("mortgage");
+        assert_eq!(set.recipe_id, MORTGAGE_PAYMENT);
+        let group = &set.groups[0];
+        assert_eq!(group.postings.len(), 4);
+        assert_eq!(group.links[0].line_index, 3);
+        assert_eq!(group.postings[3].side, Side::Credit);
+        assert_eq!(group.postings[3].ledger_account_id, "ledger-chk");
+        let short = &parts[..2];
+        assert_eq!(
+            expand_mortgage_payment(&cash, short).unwrap_err().code,
+            "unbalanced"
+        );
+        assert_eq!(
+            expand_mortgage_payment(&cash, &[]).unwrap_err().code,
+            "shape"
+        );
+        let card = leg(
+            "o2",
+            "card",
+            "credit_card",
+            "outflow",
+            245_000,
+            "2025-10-01",
+        );
+        assert_eq!(
+            expand_mortgage_payment(&card, &parts).unwrap_err().code,
+            "shape"
         );
     }
 }

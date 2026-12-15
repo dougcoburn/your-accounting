@@ -200,6 +200,7 @@ impl Server {
             "list_paystubs" => self.list_paystubs(args),
             "map_paystub_label" => self.map_paystub_label(args),
             "import_monarch_hints" => self.import_monarch_hints(args),
+            "import_mortgage_statement" => self.import_mortgage_statement(args),
             "worklist_counts" => self.worklist_counts(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
@@ -553,6 +554,30 @@ impl Server {
                 "unreviewed": report.worklist.unreviewed,
                 "interpreted": report.worklist.interpreted,
                 "reconciled": report.worklist.reconciled,
+            },
+        }))
+    }
+
+    /// Import one mortgage servicer statement (slice 11) into an entity: it
+    /// is stored as evidence for the loan with its last 4 and linked to the
+    /// one bank debit it explains. No amounts in the result.
+    fn import_mortgage_statement(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let slug = text(args, "entity")?;
+        let path = text(args, "path")?;
+        let checked = self.roots.check(std::path::Path::new(path))?;
+        let bytes =
+            std::fs::read(&checked).map_err(|_| AppError::new("file", "cannot read the file"))?;
+        let report = crate::mortgage::import_into(&self.books, slug, &bytes)?;
+        Ok(json!({
+            "document_id": report.document_id,
+            "loan_account_id": report.loan_account_id,
+            "loan_last4": report.loan_last4,
+            "payment_date": report.payment_date,
+            "outcome": report.outcome,
+            "new_document": report.new_document,
+            "next_step": match report.outcome {
+                "unmatched" => "No bank debit matches yet. Import the bank statement, then import this file again to link it.",
+                _ => "Open the review page in ya serve: the debit is a mortgage_payment group with legs from this statement.",
             },
         }))
     }
@@ -1260,6 +1285,21 @@ pub fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "import_mortgage_statement",
+            "title": "Import a mortgage statement",
+            "description": "Import one mortgage servicer statement in the ya-mortgage-statement/1 format (JSON, or one of the two text layouts) into an entity. It is stored as evidence for the loan account with the statement's last 4 (create the loan account first) and linked to the one bank debit with the same amount within 5 days. Two equally good debits refuse the import (debit_tie) and nothing is written. outcome is linked, unmatched (stored; import the same file again after the bank statement to link it) or already_linked. Review then proposes principal, interest, escrow and any late fee as legs. Results carry the last 4 and the payment date, never amounts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity short name." },
+                    "path": { "type": "string", "description": "Statement file inside an import root." },
+                },
+                "required": ["entity", "path"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
         {
             "name": "worklist_counts",

@@ -14,6 +14,7 @@ pub const REFUND: &str = "refund";
 pub const DIVIDEND_INTEREST: &str = "dividend_interest";
 pub const RECURRING_BILL: &str = "recurring_bill";
 pub const PAYCHECK: &str = "paycheck";
+pub const MORTGAGE_PAYMENT: &str = "mortgage_payment";
 
 /// Hard cap on participants in one suggested group, including the anchor (ADR 0006).
 pub const N_SUM_MAX: usize = 4;
@@ -23,6 +24,9 @@ pub const REFUND_LINK_WINDOW_DAYS: i64 = 92;
 
 /// Pay date to a deposit or deferral observation. A Friday pay can post the next week.
 pub const PAYCHECK_WINDOW_DAYS: i64 = 7;
+
+/// Servicer statement payment date to the bank debit, either way.
+pub const MORTGAGE_WINDOW_DAYS: i64 = 5;
 
 /// One declared role on a recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +201,36 @@ const PAYCHECK_SLOTS: &[Slot] = &[
     },
 ];
 
+const MORTGAGE_SLOTS: &[Slot] = &[
+    Slot {
+        role: "outflow",
+        required: true,
+        kind: SlotKind::Observation,
+    },
+    Slot {
+        role: "principal",
+        required: true,
+        kind: SlotKind::Category,
+    },
+    Slot {
+        role: "interest",
+        required: true,
+        kind: SlotKind::Category,
+    },
+    Slot {
+        role: "escrow",
+        required: false,
+        kind: SlotKind::Category,
+    },
+    Slot {
+        role: "late_fee",
+        required: false,
+        kind: SlotKind::Category,
+    },
+];
+
 /// Own-account transfer, card payoff, card purchase, refund, dividend or
-/// interest, recurring bill, and paycheck. Cross-entity recipes are not here.
+/// interest, recurring bill, paycheck, and mortgage payment. Cross-entity recipes are not here.
 pub fn catalog() -> &'static [RecipeContract] {
     const ALL: &[RecipeContract] = &[
         RecipeContract {
@@ -285,6 +317,18 @@ pub fn catalog() -> &'static [RecipeContract] {
                 statement_balance: false,
             },
         },
+        RecipeContract {
+            code: MORTGAGE_PAYMENT,
+            version: VERSION,
+            definition: "Cash outflow to a mortgage servicer split into principal (the loan), interest, escrow and any late fee. Legs come from servicer statement evidence and must sum to the payment.",
+            slots: MORTGAGE_SLOTS,
+            hints: MatchHints {
+                window_days: MORTGAGE_WINDOW_DAYS,
+                max_participants: 1,
+                amount_tolerance_minor: 0,
+                statement_balance: false,
+            },
+        },
     ];
     ALL
 }
@@ -339,6 +383,7 @@ mod tests {
                 DIVIDEND_INTEREST,
                 RECURRING_BILL,
                 PAYCHECK,
+                MORTGAGE_PAYMENT,
             ]
         );
         for recipe in catalog() {

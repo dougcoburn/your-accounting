@@ -6,6 +6,9 @@
 use accounting_kernel::v2::is_ulid;
 
 use crate::html::{esc, hidden, option};
+use crate::mortgage::{
+    edit_legs, LegEdit, LegProblem, LegRole, LegSource, MortgageDetail, Stored, MAX_LEGS,
+};
 use crate::paycheck::{valid_slot, Choices, SlotChoice};
 use crate::review::{
     category_type, next_step, run_plan, GroupKind, NextStep, Preview, ReviewBoard, ReviewGroup,
@@ -84,7 +87,7 @@ pub fn parse_overrides(form: &Form) -> Result<Choices, &'static str> {
         if value.is_empty() {
             continue;
         }
-        if !valid_slot(slot) || !is_ulid(value) {
+        if !(valid_slot(slot) || crate::mortgage::valid_slot(slot)) || !is_ulid(value) {
             return Err("bad_override");
         }
         out.insert(slot.to_string(), value.to_string());
@@ -123,8 +126,10 @@ fn slots_form(
 ) -> String {
     let month = board.month.as_deref().unwrap_or("");
     let mut body = format!(
-        "<section><h2>Paycheck accounts</h2><p class=\"muted\">Each line uses your pick, else the saved default, else the only account that fits. Preview to check the journal; Save as defaults to remember the picks for later paychecks.</p>\
+        "<section><h2>{}</h2><p class=\"muted\">Each line uses your pick, else the saved default, else the only account that fits. Preview to check the journal; Save as defaults to remember the picks for {}.</p>\
 <form method=\"get\" action=\"/e/{}/review/group\">{}{}<table><thead><tr><th>Line</th><th>Resolved</th><th>Source</th><th>Choose</th></tr></thead><tbody>",
+        if group.recipe_id == "mortgage_payment" { "Mortgage accounts (this loan)" } else { "Paycheck accounts" },
+        if group.recipe_id == "mortgage_payment" { "this loan's later payments" } else { "later paychecks" },
         esc(slug),
         hidden("key", &group.key),
         hidden("month", month)
@@ -465,7 +470,23 @@ pub fn notice_text(code: &str) -> &'static str {
         "rule_regex_nomatch" => "That regex does not match this group's description. A rule must explain the group it is made from.",
         "defaults_saved" => "Paycheck defaults saved. Later paychecks use them.",
         "bad_override" => "Pick an account or category from the list.",
-        "account_unresolved" => "A paycheck line has no account yet. Pick one under Paycheck accounts.",
+        "account_unresolved" => "A line has no account yet. Pick one under the accounts section.",
+        "legs_unresolved" => "These legs are not from a servicer statement (anticipated or a Monarch split). Check them, then Preview these legs to accept them as your edits.",
+        "late_fee_unresolved" => "The statement has a late fee and no late-fee expense is set. Pick one under Mortgage accounts.",
+        "leg_sum" => "The legs do not add up to the payment. Nothing was written.",
+        "leg_account" => "Every leg needs an account from the list.",
+        "leg_amount" => "Every leg needs a positive amount such as 123.45.",
+        "leg_none" => "Add at least one leg.",
+        "leg_form" => "The leg editor form was not understood. Reload the group.",
+        "mortgage_linked" => "Statement stored and linked to its bank debit. Review it on the review page.",
+        "mortgage_unmatched" => "Statement stored. No bank debit matches it yet; import the bank statement, then import this file again to link it.",
+        "mortgage_already_linked" => "That statement is already stored and linked.",
+        "mortgage_file" => "Choose a statement file.",
+        "mortgage_statement" => "That file is not a ya-mortgage-statement/1 statement, or its amounts do not add up. Nothing was stored.",
+        "no_loan" => "No loan account has the statement's last 4. Create the loan account first. Nothing was stored.",
+        "loan_tie" => "More than one loan account has the statement's last 4. Nothing was stored.",
+        "debit_tie" => "More than one bank debit fits this statement equally. Nothing was stored or linked.",
+        "monarch_split_differs" => "The Monarch split differs from the statement legs; the statement wins.",
         "expected_slot" => "Some lines wait for an Expected movement; they stay open after Commit.",
         _ => "That did not go through. Nothing was written.",
     }
@@ -529,6 +550,9 @@ fn notice_html(code: Option<&str>) -> String {
                     | "paycheck_ready"
                     | "defaults_saved"
                     | "rule_saved"
+                    | "mortgage_linked"
+                    | "mortgage_unmatched"
+                    | "mortgage_already_linked"
             );
             format!(
                 "<div class=\"notice{}\">{}</div>",
@@ -733,6 +757,7 @@ pub fn render_group(
     slots: &[SlotChoice],
     rule_scopes: &[(&str, &str)],
     split_picks: &[String],
+    mortgage: Option<&MortgageDetail>,
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -843,6 +868,10 @@ pub fn render_group(
         ));
     }
     body.push_str("</tbody></table></section>");
+
+    if let Some(detail) = mortgage {
+        body.push_str(&mortgage_section(slug, month, group, slots, detail));
+    }
 
     if !slots.is_empty() && group.kind != GroupKind::Reconciled {
         body.push_str(&slots_form(slug, board, group, slots));
@@ -970,6 +999,10 @@ pub fn render_group(
                 hidden("category", category.unwrap_or("")),
                 split_hidden(split_picks),
                 picks
+                    + &mortgage
+                        .and_then(|detail| detail.edits.as_deref())
+                        .map(leg_hidden)
+                        .unwrap_or_default()
             ));
         }
         if group.kind == GroupKind::Interpreted {
@@ -1108,6 +1141,282 @@ pub fn render_summary(
         "</form></section><p><a href=\"/e/{}/review/run{}\">Back to selection</a></p>",
         esc(slug),
         back_query(board.month.as_deref(), &[])
+    ));
+    body
+}
+
+// ----- mortgage legs (slice 11) ------------------------------------------
+
+/// The leg editor rows from a form or query: leg.N.role, leg.N.account and
+/// leg.N.amount for N = 0, 1, ... (contiguous), then remove=N drops a row and
+/// add=1 appends an empty one. None when the form has no leg rows and no add.
+/// A bad role, a non-ULID account or too many rows refuses the form.
+pub fn parse_leg_edits(form: &Form) -> Result<Option<Vec<LegEdit>>, &'static str> {
+    let mut edits = Vec::new();
+    for index in 0..=MAX_LEGS {
+        let amount_key = format!("leg.{index}.amount");
+        if !form.iter().any(|(k, _)| *k == amount_key) {
+            break;
+        }
+        if index == MAX_LEGS {
+            return Err("leg_form");
+        }
+        let role =
+            LegRole::parse(field(form, &format!("leg.{index}.role"))).unwrap_or(LegRole::Other);
+        let account = field(form, &format!("leg.{index}.account")).trim();
+        if !account.is_empty() && !is_ulid(account) {
+            return Err("leg_form");
+        }
+        let amount = field(form, &amount_key).trim();
+        if amount.len() > 20 {
+            return Err("leg_amount");
+        }
+        edits.push(LegEdit {
+            role,
+            account_id: (!account.is_empty()).then(|| account.to_string()),
+            amount: amount.to_string(),
+        });
+    }
+    let add = field(form, "add") == "1";
+    let remove = field(form, "remove").trim().parse::<usize>().ok();
+    if edits.is_empty() && !add {
+        return Ok(None);
+    }
+    Ok(Some(edit_legs(edits, remove, add)))
+}
+
+/// Leg rows as form pairs, for a redirect back to the editor. Amounts are
+/// normalized (an unparseable amount becomes 0, which the check refuses).
+pub fn leg_pairs(edits: &[LegEdit]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        out.push((format!("leg.{index}.role"), edit.role.code().to_string()));
+        out.push((
+            format!("leg.{index}.account"),
+            edit.account_id.clone().unwrap_or_default(),
+        ));
+        // Normalized so the redirect keeps every row: clean_token drops
+        // commas and "$", and an empty value would end the row list.
+        let amount = crate::mortgage::parse_money(&edit.amount)
+            .map(money)
+            .unwrap_or_else(|| "0".to_string());
+        out.push((format!("leg.{index}.amount"), amount));
+    }
+    out
+}
+
+fn leg_hidden(edits: &[LegEdit]) -> String {
+    leg_pairs(edits)
+        .iter()
+        .map(|(name, value)| hidden(name, value))
+        .collect()
+}
+
+fn account_name<'a>(accounts: &'a [(String, String)], id: Option<&str>) -> &'a str {
+    id.and_then(|id| accounts.iter().find(|(c, _)| c == id))
+        .map(|(_, name)| name.as_str())
+        .unwrap_or("\u{2014}")
+}
+
+/// The mortgage section: loan, legs with their source, escrow detail, the
+/// Monarch check, the sum check, and the no-JS leg editor.
+fn mortgage_section(
+    slug: &str,
+    month: Option<&str>,
+    group: &ReviewGroup,
+    slots: &[SlotChoice],
+    detail: &MortgageDetail,
+) -> String {
+    let currency = Some(detail.currency.as_str());
+    let mut body = format!(
+        "<section><h2>Mortgage payment legs</h2><p>Loan: {}{} \u{b7} Payment {} \u{b7} Legs from: {}</p>",
+        esc(&detail.loan.name),
+        detail
+            .loan
+            .last4
+            .as_deref()
+            .map(|l| format!(" (\u{2026}{})", esc(l)))
+            .unwrap_or_default(),
+        esc(&amount_text(Some(detail.payment_minor), currency)),
+        esc(if detail.edits.is_some() {
+            "your edits (override)"
+        } else {
+            match detail.base_source {
+                LegSource::Evidence => "servicer statement (evidence)",
+                LegSource::MonarchHint => "Monarch split (hint only; unresolved)",
+                LegSource::Anticipated => {
+                    "anticipated from the last statement (unresolved; the remainder is on principal)"
+                }
+                LegSource::Override => "your edits (override)",
+            }
+        })
+    );
+    body.push_str("<table><thead><tr><th>Leg</th><th>Account</th><th class=\"num\">Amount</th><th>Source</th></tr></thead><tbody>");
+    for leg in &detail.legs {
+        body.push_str(&format!(
+            "<tr><td>{}{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            esc(leg.role.label()),
+            if leg.note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", esc(&leg.note))
+            },
+            esc(account_name(
+                &detail.leg_accounts,
+                leg.account_id.as_deref()
+            )),
+            esc(&amount_text(Some(leg.amount_minor), currency)),
+            esc(leg.source.code())
+        ));
+    }
+    body.push_str(&format!(
+        "</tbody><tfoot><tr><th colspan=\"2\">Legs total</th><th class=\"num\">{}</th><th></th></tr></tfoot></table>",
+        esc(&amount_text(Some(detail.legs_minor), currency))
+    ));
+    match detail.check {
+        Ok(()) => body.push_str("<p class=\"muted\">The legs add up to the payment.</p>"),
+        Err(LegProblem::Sum {
+            legs_minor,
+            payment_minor,
+        }) => body.push_str(&format!(
+            "<p class=\"warn\">The legs add up to {} but the payment is {} (difference {}). Commit is refused until they match.</p>",
+            esc(&amount_text(Some(legs_minor), currency)),
+            esc(&amount_text(Some(payment_minor), currency)),
+            esc(&amount_text(Some(payment_minor - legs_minor), currency))
+        )),
+        Err(problem) => body.push_str(&format!(
+            "<p class=\"warn\">{}</p>",
+            esc(notice_text(problem.code()))
+        )),
+    }
+    if !detail.escrow_detail.is_empty() {
+        body.push_str("<p class=\"muted\">Escrow detail from the statement: ");
+        let items: Vec<String> = detail
+            .escrow_detail
+            .iter()
+            .map(|item| {
+                format!(
+                    "{} {}",
+                    esc(&item.label),
+                    esc(&amount_text(Some(item.amount_minor), currency))
+                )
+            })
+            .collect();
+        body.push_str(&items.join(", "));
+        body.push_str("</p>");
+    }
+    match detail.monarch_agrees {
+        Some(true) => body.push_str("<p class=\"muted\">The Monarch split agrees with the statement legs.</p>"),
+        Some(false) => body.push_str("<p class=\"warn\">The Monarch split differs from the statement legs. The statement wins; Monarch is only a check.</p>"),
+        None => {}
+    }
+    body.push_str("</section>");
+
+    // The leg editor: one GET form, no JavaScript. Preview, add and remove
+    // are submit buttons; the page comes back with the rows as typed.
+    let rows: Vec<LegEdit> = match &detail.edits {
+        Some(edits) => edits.clone(),
+        None => detail.legs.iter().map(LegEdit::from_leg).collect(),
+    };
+    let mut picks = String::new();
+    for slot in slots {
+        if let Some(value) = &slot.value {
+            picks.push_str(&hidden(&format!("o.{}", slot.slot), value));
+        }
+    }
+    let mut table = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let mut roles = String::new();
+        for role in LegRole::ALL {
+            roles.push_str(&option(role.code(), role.label(), role == row.role));
+        }
+        let mut options = option("", "(pick one)", row.account_id.is_none());
+        for (id, name) in &detail.leg_accounts {
+            options.push_str(&option(
+                id,
+                name,
+                row.account_id.as_deref() == Some(id.as_str()),
+            ));
+        }
+        table.push_str(&format!(
+            "<tr><td><select name=\"leg.{index}.role\">{roles}</select></td><td><select name=\"leg.{index}.account\">{options}</select></td><td><input name=\"leg.{index}.amount\" value=\"{}\" inputmode=\"decimal\" maxlength=\"20\" size=\"12\"></td><td><button class=\"alt\" name=\"remove\" value=\"{index}\">Remove</button></td></tr>",
+            esc(&row.amount)
+        ));
+    }
+    body.push_str(&format!(
+        "<section><h2>Edit legs</h2><p class=\"muted\">Change an account or amount, add or remove a leg, then Preview. Amounts are in {}; the legs must add up to the payment exactly.</p>\
+<form method=\"get\" action=\"/e/{}/review/group\">{}{}{}<table><thead><tr><th>Leg</th><th>Account</th><th>Amount</th><th></th></tr></thead><tbody>{}</tbody></table>\
+<div class=\"row\"><button>Preview these legs</button><button class=\"alt\" name=\"add\" value=\"1\">Add leg</button></div></form>{}</section>",
+        esc(&detail.currency),
+        esc(slug),
+        hidden("key", &group.key),
+        hidden("month", month.unwrap_or("")),
+        picks,
+        table,
+        if detail.edits.is_some() {
+            format!(
+                "<p><a href=\"{}\">Discard edits</a></p>",
+                group_href(slug, &group.key, month)
+            )
+        } else {
+            String::new()
+        }
+    ));
+    body
+}
+
+/// The mortgage statements page: stored statements (evidence) per loan with
+/// their link state, and the upload form. Amounts are for the page only.
+pub fn render_mortgage_statements(
+    slug: &str,
+    division: &str,
+    stored: &[Stored],
+    unreadable: usize,
+    notice: Option<&str>,
+) -> String {
+    let mut body = format!(
+        "<h1>Mortgage statements \u{b7} {}</h1>{}<p class=\"muted\">Import a servicer statement in the ya-mortgage-statement/1 format (JSON or one of the two text layouts). It is stored as evidence for the loan whose last 4 it names and linked to the one bank debit with the same amount within {} days. Review then splits that debit into principal, interest, escrow and any late fee.</p>",
+        esc(division),
+        notice_html(notice),
+        accounting_recipes::v2::MORTGAGE_WINDOW_DAYS
+    );
+    body.push_str(&format!(
+        "<form method=\"post\" action=\"/e/{}/mortgage\" enctype=\"multipart/form-data\" class=\"filters\"><label><span>Statement file</span><input type=\"file\" name=\"file\" required></label><button>Import statement</button></form>",
+        esc(slug)
+    ));
+    if unreadable > 0 {
+        body.push_str(&format!(
+            "<p class=\"warn\">{unreadable} stored statement(s) no longer parse or lost their bytes; doctor reports the details.</p>"
+        ));
+    }
+    if stored.is_empty() {
+        body.push_str("<p class=\"muted\">No mortgage statements yet.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Payment date</th><th>Loan</th><th class=\"num\">Total</th><th class=\"num\">Principal</th><th class=\"num\">Interest</th><th class=\"num\">Escrow</th><th class=\"num\">Late fee</th><th>Bank debit</th></tr></thead><tbody>");
+        for item in stored {
+            let s = &item.statement;
+            let cur = Some(s.currency.as_str());
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>\u{2026}{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+                esc(&s.payment_date),
+                esc(&s.loan_last4),
+                esc(&amount_text(Some(s.total_minor), cur)),
+                esc(&amount_text(Some(s.principal_minor), cur)),
+                esc(&amount_text(Some(s.interest_minor), cur)),
+                esc(&amount_text(Some(s.escrow_minor), cur)),
+                esc(&amount_text(s.late_fee_minor, cur)),
+                if item.observation_ids.is_empty() {
+                    "waiting for the debit".to_string()
+                } else {
+                    "linked".to_string()
+                }
+            ));
+        }
+        body.push_str("</tbody></table>");
+    }
+    body.push_str(&format!(
+        "<p><a href=\"/e/{}/review\">Go to the review page</a></p>",
+        esc(slug)
     ));
     body
 }
@@ -1254,5 +1563,45 @@ mod tests {
         assert_eq!(notice_text("committed"), "Committed.");
         assert!(notice_html(Some("<script>")).contains("did not go through"));
         assert!(!notice_html(Some("<script>")).contains("<script>"));
+    }
+
+    #[test]
+    fn leg_edits_parse_add_remove_and_refuse_bad_rows() {
+        let form = |pairs: &[(&str, &str)]| -> Form {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(parse_leg_edits(&form(&[("key", "m.x")])), Ok(None));
+        let rows = [
+            ("leg.0.role", "principal"),
+            ("leg.0.account", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            ("leg.0.amount", "612.40"),
+            ("leg.1.role", "interest"),
+            ("leg.1.account", ""),
+            ("leg.1.amount", "1,388.10"),
+        ];
+        let edits = parse_leg_edits(&form(&rows)).unwrap().unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].role, LegRole::Principal);
+        assert_eq!(edits[1].account_id, None);
+        let mut add = rows.to_vec();
+        add.push(("add", "1"));
+        assert_eq!(parse_leg_edits(&form(&add)).unwrap().unwrap().len(), 3);
+        let mut remove = rows.to_vec();
+        remove.push(("remove", "0"));
+        let left = parse_leg_edits(&form(&remove)).unwrap().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].role, LegRole::Interest);
+        let mut bad = rows.to_vec();
+        bad[1] = ("leg.0.account", "<script>");
+        assert_eq!(parse_leg_edits(&form(&bad)), Err("leg_form"));
+        // Redirect pairs keep every row with a clean amount.
+        let pairs = leg_pairs(&edits);
+        assert!(pairs.contains(&("leg.1.amount".to_string(), "1388.10".to_string())));
+        assert!(pairs
+            .iter()
+            .all(|(_, v)| v.is_empty() || clean_token(v).is_some()));
     }
 }

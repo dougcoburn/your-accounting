@@ -37,6 +37,7 @@ pub mod http;
 pub mod institutions;
 pub mod intake;
 pub mod mcp;
+pub mod mortgage; // slice 11: mortgage-statement split recipes
 pub mod multipart;
 pub mod paycheck; // slice 7b: paystub to paycheck settlement groups
 pub mod paystub_json;

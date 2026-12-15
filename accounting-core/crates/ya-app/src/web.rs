@@ -161,6 +161,8 @@ impl App {
             (true, ["e", slug, "review", "defaults"]) => self.review_defaults(slug, request),
             (true, ["e", slug, "review", "rules"]) => self.review_make_rule(slug, request),
             (false, ["e", slug, "rules"]) => self.rules_page(slug, &request.query),
+            (false, ["e", slug, "mortgage"]) => self.mortgage_page(slug, &request.query),
+            (true, ["e", slug, "mortgage"]) => self.mortgage_upload(slug, request),
             (true, ["e", slug, "review", "paycheck-setup"]) => {
                 self.review_paycheck_setup(slug, request)
             }
@@ -501,6 +503,63 @@ business. Each entity gets its own database. You can add more entities later.</p
         Ok((entity, report))
     }
 
+    // ----- mortgage statements (slice 11) --------------------------------
+    // mortgage:: parses, stores and links; review_page:: renders.
+
+    fn mortgage_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        let (stored, unreadable) = crate::mortgage::stored(&kernel)?;
+        drop(kernel);
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Mortgage statements",
+                &self.nav(Some(&entity.slug), "review"),
+                &review_page::render_mortgage_statements(
+                    &entity.slug,
+                    &entity.name,
+                    &stored,
+                    unreadable,
+                    done.as_deref(),
+                ),
+            ),
+        ))
+    }
+
+    /// Upload one mortgage statement (multipart field "file"), then PRG.
+    fn mortgage_upload(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let back = |done: &str| {
+            Response::redirect(&format!(
+                "/e/{}/mortgage{}",
+                entity.slug,
+                review_page::back_query(None, &[("done", done)])
+            ))
+        };
+        let Some(part) = request
+            .header("content-type")
+            .and_then(boundary)
+            .and_then(|boundary| parse_multipart(&request.body, &boundary))
+            .and_then(|parts| parts.into_iter().find(|part| part.name == "file"))
+            .filter(|part| !part.data.is_empty())
+        else {
+            return Ok(back("mortgage_file"));
+        };
+        Ok(
+            match crate::mortgage::import_into(&self.books(), &entity.slug, &part.data) {
+                Ok(report) => back(match report.outcome {
+                    "linked" => "mortgage_linked",
+                    "already_linked" => "mortgage_already_linked",
+                    _ => "mortgage_unmatched",
+                }),
+                Err(err) => back(err.code),
+            },
+        )
+    }
+
     // ----- review page (slice 7) ----------------------------------------
     // Thin handlers: review:: does the work, review_page:: renders. Every
     // write is a POST that answers 303 (Post/Redirect/Get).
@@ -565,6 +624,10 @@ business. Each entity gets its own database. You can add more entities later.</p
         };
         let category = review_page::clean_token(field(&q, "category"));
         let overrides = review_page::parse_overrides(&q).unwrap_or_default();
+        let (edits, edit_error) = match review_page::parse_leg_edits(&q) {
+            Ok(edits) => (edits, None),
+            Err(code) => (None, Some(code)),
+        };
         let paychecks = self.paychecks(&entity)?;
         let detail = review::paycheck_detail(
             &kernel,
@@ -573,21 +636,33 @@ business. Each entity gets its own database. You can add more entities later.</p
             group,
             &overrides,
         )?;
-        let (group, slots) = match &detail {
-            Some((group, slots)) => (group, slots.as_slice()),
-            None => (group, &[][..]),
-        };
-        let category = category.or_else(|| group.category_id.clone());
-        let split_picks = review_page::parse_split_picks(&q);
-        let preview = review::preview(
+        let mortgage = review::mortgage_view(
             &kernel,
             &self.hint_feed_ids(),
             &paychecks,
             group,
-            category.as_deref(),
-            &split_picks,
             &overrides,
+            edits.as_deref(),
         )?;
+        let (group, slots) = match (&detail, &mortgage) {
+            (Some((group, slots)), _) => (group, slots.as_slice()),
+            (None, Some((view, _))) => (group, view.slots.as_slice()),
+            (None, None) => (group, &[][..]),
+        };
+        let category = category.or_else(|| group.category_id.clone());
+        let split_picks = review_page::parse_split_picks(&q);
+        let preview = match &mortgage {
+            Some((_, preview)) => preview.clone(),
+            None => review::preview(
+                &kernel,
+                &self.hint_feed_ids(),
+                &paychecks,
+                group,
+                category.as_deref(),
+                &split_picks,
+                &overrides,
+            )?,
+        };
         let categories = match review::category_type(&group.recipe_id) {
             Some(wanted) => review::categories(&kernel, wanted)?,
             None => Vec::new(),
@@ -611,7 +686,8 @@ business. Each entity gets its own database. You can add more entities later.</p
                     slots,
                     &rule_scopes,
                     &split_picks,
-                    done.as_deref(),
+                    mortgage.as_ref().map(|(view, _)| view),
+                    edit_error.or(done.as_deref()),
                 ),
             ),
         ))
@@ -647,6 +723,16 @@ business. Each entity gets its own database. You can add more entities later.</p
                 &[("key", &parsed.key), ("done", "bad_override")],
             ));
         };
+        let edits = match review_page::parse_leg_edits(&form) {
+            Ok(edits) => edits,
+            Err(code) => {
+                return Ok(Self::review_back_group(
+                    &entity.slug,
+                    month,
+                    &[("key", &parsed.key), ("done", code)],
+                ))
+            }
+        };
         let registry = self.registry()?;
         let remember = review_page::wants_save_default(&form)
             .then_some((&registry, entity.entity_id.as_str()));
@@ -661,6 +747,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                 remember,
                 rules: Some((&registry, entity.entity_id.as_str())),
                 split_categories: Some(&parsed.split),
+                legs: edits.as_deref(),
             },
             parsed.rev,
         ) {
@@ -674,11 +761,18 @@ business. Each entity gets its own database. You can add more entities later.</p
             }
             Err(err) => {
                 let split = review_page::split_pairs(&parsed.split);
+                let legs = review_page::leg_pairs(edits.as_deref().unwrap_or_default());
+                let picks: Vec<(String, String)> = overrides
+                    .iter()
+                    .map(|(slot, id)| (format!("o.{slot}"), id.clone()))
+                    .collect();
                 let mut pairs = vec![
                     ("key", parsed.key.as_str()),
                     ("category", category.as_str()),
                 ];
                 pairs.extend(split.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                pairs.extend(legs.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                pairs.extend(picks.iter().map(|(n, v)| (n.as_str(), v.as_str())));
                 pairs.push(("done", err.code));
                 Ok(Self::review_back_group(&entity.slug, month, &pairs))
             }
@@ -696,6 +790,9 @@ business. Each entity gets its own database. You can add more entities later.</p
                 .registry()?
                 .recipe_defaults(&entity.entity_id, accounting_recipes::v2::PAYCHECK)?,
             rules: self.registry()?.saved_rules(&entity.entity_id)?,
+            mortgage_defaults: self
+                .registry()?
+                .recipe_defaults(&entity.entity_id, accounting_recipes::v2::MORTGAGE_PAYMENT)?,
         })
     }
 
@@ -769,6 +866,7 @@ business. Each entity gets its own database. You can add more entities later.</p
             &kernel,
             &self.registry()?,
             &entity.entity_id,
+            &self.hint_feed_ids(),
             &self.paychecks(&entity)?,
             &parsed.key,
             &parsed.overrides,

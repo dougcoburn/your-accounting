@@ -141,6 +141,8 @@ pub struct ReviewInputs {
     pub stubs: Vec<StubInput>,
     pub defaults: Choices,
     pub rules: Vec<crate::rules::SavedRule>,
+    /// Saved mortgage_payment recipe defaults, keyed "<slot>.<loan id>" (slice 11).
+    pub mortgage_defaults: Choices,
 }
 
 /// Deferral account slots: (slot, label, financial kinds that may take it).

@@ -17,15 +17,16 @@ mod suggest;
 pub use apply::{commit_recipe, fault_to_error, stage_changeset, AppliedGroup, AppliedRecipe};
 pub use contract::{
     catalog, contract, instance_fields_ok, within_window, MatchHints, RecipeContract, Slot,
-    SlotKind, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, N_SUM_MAX, PAYCHECK,
-    PAYCHECK_WINDOW_DAYS, RECURRING_BILL, REFUND, REFUND_LINK_WINDOW_DAYS, TRANSFER, VERSION,
+    SlotKind, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, MORTGAGE_PAYMENT,
+    MORTGAGE_WINDOW_DAYS, N_SUM_MAX, PAYCHECK, PAYCHECK_WINDOW_DAYS, RECURRING_BILL, REFUND,
+    REFUND_LINK_WINDOW_DAYS, TRANSFER, VERSION,
 };
 pub use correct::{commit_correction, replacement_of, CorrectionCommit, CorrectionOutcome};
 pub use expand::{
     cohort_net, expand_card_payoff, expand_card_purchase, expand_card_purchase_split,
-    expand_dividend, expand_recurring_bill, expand_recurring_bill_split, expand_refund,
-    expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount, Leg,
-    RefundTarget, SplitPart,
+    expand_dividend, expand_mortgage_payment, expand_recurring_bill, expand_recurring_bill_split,
+    expand_refund, expand_transfer, period_nets, refund_within_cap, CategoryAccount, DatedAmount,
+    Leg, MortgagePart, RefundTarget, SplitPart,
 };
 pub use model::{
     ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedMember, PlannedPosting, PlannedRefund,

@@ -12,11 +12,11 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 |---|---:|---|
 | shared kernel | 6 | no |
 | ledger-core | 20 | no |
-| observation-import | 9 | no |
+| observation-import | 10 | no |
 | source-evidence | 8 | no |
 | doctor | 1 | no |
 | settlement and reconciliation | 7 | no |
-| recipes and matching | 19 | no |
+| recipes and matching | 22 | no |
 | cross-entity recipes | 5 | no |
 | FX | 9 | no |
 | application shell | 3 | no |
@@ -130,6 +130,10 @@ Retired entries are kept so old references resolve.
 | Review gate | read-models | New (slice 9). ya review-gate: G0 to G8 against a counts-only ya-review-key/1 key; prints counts, key group ids and failure classes only. |
 | Recipe default | recipes | New (slice 7c). Saved per-entity choice for a recipe resolution field, such as a paycheck deferral account. |
 | Resolution override | recipes | New (slice 7c). Review-page pick for an ambiguous resolution field before Commit; may be saved as the Recipe default. |
+| Mortgage statement | observation-import | New (slice 11). Evidence (media type application/vnd.ya.mortgage-statement) linked to one bank debit; parsed by ya_app::mortgage. |
+| Leg (mortgage payment) | recipes | New (slice 11). One debit line of mortgage_payment; legs sum exactly to the debit. |
+| Leg source | recipes | New (slice 11). override, evidence, monarch_hint, anticipated, in rank order. |
+| Anticipated leg | recipes | New (slice 11). From the loan's last statement, the remainder on principal; unresolved, never commits as is. |
 | Saved rule | recipes | New (slice 8). Made from a committed group: recipe type, account, account + description regex or account-pair scope, category effect, hit count. Only pre-fills; never commits. When rules at the winning scope disagree the category picker lists their categories first (no pre-selection). |
 | Description regex | recipes | New (slice 8b). Optional condition of a Saved rule: a validated, case-insensitive, linear-time regex matched in memory against the normalized description. Only the pattern is stored; never the text. |
 | Worklist | read-models | Hint-feed and corroborating observations are not rows. Voided rows stay so the strip sums. |

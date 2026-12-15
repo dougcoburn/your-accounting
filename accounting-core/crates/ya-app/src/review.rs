@@ -37,13 +37,14 @@ use accounting_kernel::v2::{
 };
 use accounting_recipes::v2::{
     commit_recipe, contract, expand_card_payoff, expand_card_purchase, expand_card_purchase_split,
-    expand_dividend, expand_recurring_bill, expand_recurring_bill_split, expand_refund,
-    expand_transfer, stage_changeset, CategoryAccount, ChangeSet, Leg, RecipeFault, SlotKind,
-    SplitPart, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, PAYCHECK, RECURRING_BILL, REFUND,
-    TRANSFER,
+    expand_dividend, expand_mortgage_payment, expand_recurring_bill, expand_recurring_bill_split,
+    expand_refund, expand_transfer, stage_changeset, CategoryAccount, ChangeSet, Leg, MortgagePart,
+    RecipeFault, SlotKind, SplitPart, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST,
+    MORTGAGE_PAYMENT, PAYCHECK, RECURRING_BILL, REFUND, TRANSFER,
 };
 
 use crate::error::AppError;
+use crate::mortgage;
 use crate::paycheck::{self, Choices, ReviewInputs, SlotChoice, StubInput};
 use crate::registry::Registry;
 use crate::rules::{self, RuleHit, RuleMember, RuleSet, SavedRule, ScopeChoice};
@@ -96,6 +97,8 @@ pub enum GroupKey {
     Reconciled(String),
     /// A stored paystub's paycheck occurrence, by its settlement instance id.
     Paycheck(String),
+    /// A mortgage payment debit (slice 11), by its observation id.
+    Mortgage(String),
 }
 
 impl GroupKey {
@@ -126,6 +129,7 @@ impl GroupKey {
                 Some(Self::Reconciled(rest[0].to_string()))
             }
             "p" if rest.len() == 1 && is_ulid(rest[0]) => Some(Self::Paycheck(rest[0].to_string())),
+            "m" if rest.len() == 1 && is_ulid(rest[0]) => Some(Self::Mortgage(rest[0].to_string())),
             _ => None,
         }
     }
@@ -139,6 +143,7 @@ impl GroupKey {
             Self::Draft(id) => format!("d.{id}"),
             Self::Reconciled(id) => format!("r.{id}"),
             Self::Paycheck(id) => format!("p.{id}"),
+            Self::Mortgage(id) => format!("m.{id}"),
         }
     }
 }
@@ -366,7 +371,7 @@ pub fn load(
     let parts = load_parts(kernel, hint_feed_ids, month)?;
     let free = free_observations(&parts);
     let paycheck_list = paycheck_groups(kernel, paychecks, &free)?;
-    let claimed: BTreeSet<String> = paycheck_list
+    let mut claimed: BTreeSet<String> = paycheck_list
         .iter()
         .flat_map(|group| group.members.iter().map(|m| m.observation_id.clone()))
         .collect();
@@ -405,6 +410,31 @@ pub fn load(
             .map(|fact| (fact.id.clone(), fact))
             .collect()
     };
+    // Mortgage payments (slice 11): a debit a stored statement explains, or
+    // one anticipated from the loan's last statement. Its debit is claimed,
+    // so no other recipe (and no Monarch split) is offered for it.
+    let mortgage_books = mortgage_books(kernel, &parts.matched, &free)?;
+    let mut mortgage_list = Vec::new();
+    for proposal in &mortgage_books.proposals {
+        if claimed.contains(&proposal.observation_id) {
+            continue;
+        }
+        let Some(row) = free.iter().find(|row| row.id == proposal.observation_id) else {
+            continue;
+        };
+        let monarch = monarch_rows(&proposal.observation_id, &split_of, &split_facts);
+        let detail = mortgage_detail_of(
+            &mortgage_books,
+            proposal,
+            row,
+            &monarch,
+            &paychecks.mortgage_defaults,
+            &Choices::new(),
+            None,
+        );
+        mortgage_list.push(mortgage_group(proposal, row, &detail));
+        claimed.insert(proposal.observation_id.clone());
+    }
     let expense_leaves = if join.split.is_empty() {
         Vec::new()
     } else {
@@ -612,6 +642,7 @@ pub fn load(
         });
     }
     groups.extend(paycheck_list);
+    groups.extend(mortgage_list);
     groups.retain(|group| match month {
         None => true,
         Some(month) => {
@@ -997,6 +1028,11 @@ pub fn preview(
     if group.substate == Some("blocked") {
         return Ok(Preview::Missing("blocked"));
     }
+    if let Some((_, preview)) =
+        mortgage_view(kernel, hint_feed_ids, paychecks, group, overrides, None)?
+    {
+        return Ok(preview);
+    }
     if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
         let set = match paycheck_set(kernel, hint_feed_ids, paychecks, &instance, overrides) {
             Ok((set, _)) => set,
@@ -1206,12 +1242,25 @@ pub fn save_paycheck_defaults(
     kernel: &Kernel,
     registry: &Registry,
     entity_id: &str,
+    hint_feed_ids: &[String],
     paychecks: &ReviewInputs,
     key: &str,
     submitted: &Choices,
 ) -> Result<usize, AppError> {
-    let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(key) else {
-        return Err(AppError::new("gone", "not a paycheck group"));
+    let instance = match GroupKey::parse(key) {
+        Some(GroupKey::Paycheck(instance)) => instance,
+        Some(GroupKey::Mortgage(observation_id)) => {
+            return save_mortgage_defaults(
+                kernel,
+                registry,
+                entity_id,
+                hint_feed_ids,
+                paychecks,
+                &observation_id,
+                submitted,
+            )
+        }
+        _ => return Err(AppError::new("gone", "not a paycheck or mortgage group")),
     };
     let stub = paychecks
         .stubs
@@ -1254,6 +1303,8 @@ pub struct CommitPicks<'a> {
     pub rules: Option<(&'a Registry, &'a str)>,
     /// One category id per split leg, in leg order; empty keeps the pre-fill.
     pub split_categories: Option<&'a [String]>,
+    /// The reviewer's mortgage leg edits (slice 11); None keeps the proposed legs.
+    pub legs: Option<&'a [mortgage::LegEdit]>,
 }
 
 fn commit_found(
@@ -1272,6 +1323,28 @@ fn commit_found(
             }
         }
         GroupKind::Suggested => {}
+    }
+    if let Some(GroupKey::Mortgage(observation_id)) = GroupKey::parse(&group.key) {
+        let none = Choices::new();
+        let overrides = picks.overrides.unwrap_or(&none);
+        let (detail, _) = mortgage_state(
+            kernel,
+            hint_feed_ids,
+            paychecks,
+            &observation_id,
+            overrides,
+            picks.legs,
+        )?;
+        let set = mortgage_set(kernel, hint_feed_ids, group, &detail)?;
+        commit_recipe(kernel, expected_revision, &set).map_err(kernel_err)?;
+        if let Some((registry, entity_id)) = picks.remember {
+            registry.save_recipe_defaults(
+                entity_id,
+                MORTGAGE_PAYMENT,
+                &mortgage::defaults_to_save(&detail.loan.id, &detail.slots),
+            )?;
+        }
+        return Ok(());
     }
     if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
         let none = Choices::new();
@@ -1490,6 +1563,268 @@ pub fn commit_run(
         committed,
         refused: None,
     })
+}
+
+// ----- mortgage payments (slice 11) ---------------------------------------
+
+/// What the mortgage groups read from the books once per board.
+#[derive(Default)]
+struct MortgageBooks {
+    proposals: Vec<mortgage::Proposal>,
+    expense: Vec<(String, String)>,
+    escrow_assets: Vec<(String, String)>,
+}
+
+fn mortgage_books(
+    kernel: &Kernel,
+    matched: &[MatchObservation],
+    free: &[MatchObservation],
+) -> Result<MortgageBooks, AppError> {
+    let (stored, _) = mortgage::stored(kernel)?;
+    if stored.is_empty() {
+        return Ok(MortgageBooks::default());
+    }
+    let accounts = paycheck::entity_accounts(kernel)?;
+    let loans = mortgage::loans(&accounts);
+    let free_ids: BTreeSet<String> = free.iter().map(|row| row.id.clone()).collect();
+    Ok(MortgageBooks {
+        proposals: mortgage::proposals(&stored, &loans, &mortgage::debits(matched), &free_ids),
+        expense: categories(kernel, "expense")?,
+        escrow_assets: mortgage::escrow_assets(&accounts),
+    })
+}
+
+/// (Monarch category, amount) of each split row on one statement line.
+fn monarch_rows(
+    statement_id: &str,
+    split_of: &BTreeMap<&str, &[String]>,
+    facts: &BTreeMap<String, accounting_kernel::v2::HintLegFact>,
+) -> Vec<(String, i64)> {
+    let Some(ids) = split_of.get(statement_id) else {
+        return Vec::new();
+    };
+    let rows: Vec<(String, i64)> = ids
+        .iter()
+        .filter_map(|id| facts.get(id))
+        .map(|fact| (fact.category.clone(), fact.amount_minor.abs()))
+        .collect();
+    if rows.len() == ids.len() {
+        rows
+    } else {
+        Vec::new()
+    }
+}
+
+fn mortgage_detail_of(
+    books: &MortgageBooks,
+    proposal: &mortgage::Proposal,
+    row: &MatchObservation,
+    monarch: &[(String, i64)],
+    defaults: &Choices,
+    overrides: &Choices,
+    edits: Option<&[mortgage::LegEdit]>,
+) -> mortgage::MortgageDetail {
+    mortgage::detail(&mortgage::DetailInputs {
+        proposal,
+        payment_minor: row.amount_minor,
+        currency: &row.currency,
+        monarch_rows: monarch,
+        expense: &books.expense,
+        escrow_assets: &books.escrow_assets,
+        defaults,
+        overrides,
+        edits,
+    })
+}
+
+fn mortgage_group(
+    proposal: &mortgage::Proposal,
+    row: &MatchObservation,
+    detail: &mortgage::MortgageDetail,
+) -> ReviewGroup {
+    let mut why = if proposal.evidence {
+        vec!["mortgage_statement", "amount", "window"]
+    } else {
+        vec!["anticipated"]
+    };
+    if detail.monarch_agrees == Some(true) {
+        why.push("monarch_hint");
+    }
+    ReviewGroup {
+        key: GroupKey::Mortgage(proposal.observation_id.clone()).format(),
+        kind: GroupKind::Suggested,
+        recipe_id: MORTGAGE_PAYMENT.to_string(),
+        tier: Some(if proposal.evidence {
+            Tier::T2
+        } else {
+            Tier::T3
+        }),
+        why,
+        substate: None,
+        flags: detail.flags(),
+        members: vec![member_of(row)],
+        expected_roles: Vec::new(),
+        occurred_date: row.occurred_date.clone(),
+        rule_ids: Vec::new(),
+        category_id: None,
+        preferred_categories: Vec::new(),
+        split_legs: Vec::new(),
+    }
+}
+
+/// One mortgage group recomputed from the books with the reviewer's slot
+/// overrides and leg edits: (detail, the debit).
+fn mortgage_state(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    observation_id: &str,
+    overrides: &Choices,
+    edits: Option<&[mortgage::LegEdit]>,
+) -> Result<(mortgage::MortgageDetail, MatchObservation), AppError> {
+    let parts = load_parts(kernel, hint_feed_ids, None)?;
+    let free = free_observations(&parts);
+    let books = mortgage_books(kernel, &parts.matched, &free)?;
+    let gone = || AppError::new("gone", "that mortgage payment is no longer on the board");
+    let proposal = books
+        .proposals
+        .iter()
+        .find(|p| p.observation_id == observation_id)
+        .ok_or_else(gone)?;
+    let row = free
+        .iter()
+        .find(|row| row.id == observation_id)
+        .cloned()
+        .ok_or_else(gone)?;
+    let join = hint_join(kernel, hint_feed_ids, HINT_JOIN_WINDOW_DAYS)?;
+    let split_of: BTreeMap<&str, &[String]> = join
+        .split
+        .iter()
+        .map(|s| {
+            (
+                s.statement_observation_id.as_str(),
+                s.hint_observation_ids.as_slice(),
+            )
+        })
+        .collect();
+    let facts = match split_of.get(observation_id) {
+        Some(ids) => hint_leg_facts(kernel, ids)?
+            .into_iter()
+            .map(|fact| (fact.id.clone(), fact))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    let monarch = monarch_rows(observation_id, &split_of, &facts);
+    let detail = mortgage_detail_of(
+        &books,
+        proposal,
+        &row,
+        &monarch,
+        &inputs.mortgage_defaults,
+        overrides,
+        edits,
+    );
+    Ok((detail, row))
+}
+
+fn mortgage_set(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    group: &ReviewGroup,
+    detail: &mortgage::MortgageDetail,
+) -> Result<ChangeSet, AppError> {
+    if detail.slots.iter().any(|slot| slot.rejected_override) {
+        return Err(AppError::new(
+            "bad_override",
+            "pick an account from the list",
+        ));
+    }
+    if let Some(code) = detail.commit_block() {
+        return Err(AppError::new(code, format!("code={code}")));
+    }
+    let rows = match &detail.edits {
+        Some(edits) => {
+            if !mortgage::edits_use_known_accounts(edits, &detail.leg_accounts) {
+                return Err(AppError::new("leg_account", "code=leg_account"));
+            }
+            mortgage::check_edits(detail.payment_minor, edits)
+        }
+        None => mortgage::check_legs(detail.payment_minor, &detail.legs),
+    }
+    .map_err(|problem| AppError::new(problem.code(), format!("code={}", problem.code())))?;
+    let legs = legs(kernel, hint_feed_ids, group)?;
+    let [leg] = legs.as_slice() else {
+        return Err(AppError::new("shape", "code=shape"));
+    };
+    let parts: Vec<MortgagePart> = rows
+        .into_iter()
+        .map(|(ledger_account_id, amount_minor)| MortgagePart {
+            ledger_account_id,
+            amount_minor,
+        })
+        .collect();
+    expand_mortgage_payment(leg, &parts).map_err(fault)
+}
+
+/// The mortgage view of a group: its detail (with the reviewer's overrides
+/// and leg edits) and the journal Commit would write, or why not yet. None
+/// for any other group.
+pub fn mortgage_view(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    group: &ReviewGroup,
+    overrides: &Choices,
+    edits: Option<&[mortgage::LegEdit]>,
+) -> Result<Option<(mortgage::MortgageDetail, Preview)>, AppError> {
+    let Some(GroupKey::Mortgage(observation_id)) = GroupKey::parse(&group.key) else {
+        return Ok(None);
+    };
+    let (detail, _) = mortgage_state(
+        kernel,
+        hint_feed_ids,
+        inputs,
+        &observation_id,
+        overrides,
+        edits,
+    )?;
+    let preview = match mortgage_set(kernel, hint_feed_ids, group, &detail) {
+        Ok(set) => Preview::Lines(planned_lines(kernel, &set)?),
+        Err(err) => Preview::Missing(err.code),
+    };
+    Ok(Some((detail, preview)))
+}
+
+/// Save one loan's mortgage slots (interest, escrow, late fee) as recipe
+/// defaults. A submitted id that is not a candidate refuses the save.
+fn save_mortgage_defaults(
+    kernel: &Kernel,
+    registry: &Registry,
+    entity_id: &str,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    observation_id: &str,
+    submitted: &Choices,
+) -> Result<usize, AppError> {
+    let (detail, _) = mortgage_state(
+        kernel,
+        hint_feed_ids,
+        inputs,
+        observation_id,
+        submitted,
+        None,
+    )?;
+    if detail.slots.iter().any(|c| c.rejected_override) {
+        return Err(AppError::new(
+            "bad_override",
+            "pick an account from the list",
+        ));
+    }
+    registry.save_recipe_defaults(
+        entity_id,
+        MORTGAGE_PAYMENT,
+        &mortgage::defaults_to_save(&detail.loan.id, &detail.slots),
+    )
 }
 
 #[cfg(test)]

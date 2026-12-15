@@ -260,6 +260,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "list_paystubs",
             "map_paystub_label",
             "import_monarch_hints",
+            "import_mortgage_statement",
             "worklist_counts",
         ]
     );
@@ -2167,6 +2168,7 @@ fn ya_mcp_exposes_no_tool_that_suggests_applies_commits_or_voids() {
             "list_paystubs",
             "map_paystub_label",
             "import_monarch_hints",
+            "import_mortgage_statement",
             "worklist_counts",
         ]
     );
@@ -2238,6 +2240,7 @@ fn review_commit(dir: &Path, slug: &str, key: &str, category: Option<&str>) {
             remember: None,
             rules: None,
             split_categories: None,
+            legs: None,
         },
         rev,
     )
@@ -2379,4 +2382,50 @@ fn worklist_counts_reports_counts_only_and_refuses_bad_input() {
         stderr.lines().count() <= 1,
         "stderr is the startup line only: {stderr}"
     );
+}
+
+/// Slice 11: import_mortgage_statement stores a statement as evidence for
+/// its loan and links the matching debit. The reply has the last 4 and the
+/// payment date, never an amount or a description.
+#[test]
+fn mcp_imports_a_mortgage_statement_and_links_its_debit() {
+    let tmp = Tmp::new("mortgage");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let books = setup(&data);
+    let mut k = kernel(&data, &books.slug);
+    account(&mut k, "Juniper Mortgage", "loan", "7310");
+    drop(k);
+    import_rows(
+        &data,
+        &books.slug,
+        "pebble",
+        vec![row(
+            &books.checking,
+            "pmt",
+            "outflow",
+            245_000,
+            "2025-10-02",
+        )],
+    );
+    let statement = root.join("statement.txt");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/mortgage/layout-a-juniper-2025-10.txt"),
+        &statement,
+    )
+    .unwrap();
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let args = json!({ "entity": books.slug, "path": statement.to_str().unwrap() });
+    let first = mcp.call("import_mortgage_statement", args.clone());
+    assert_eq!(first["outcome"], "linked");
+    assert_eq!(first["loan_last4"], "7310");
+    assert_eq!(first["payment_date"], "2025-10-01");
+    let text = first.to_string();
+    assert!(!text.contains("2450") && !text.contains("612.40"), "{text}");
+    let again = mcp.call("import_mortgage_statement", args);
+    assert_eq!(again["outcome"], "already_linked");
 }
