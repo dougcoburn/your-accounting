@@ -1252,3 +1252,245 @@ fn the_gate_still_compares_the_payment_legs_when_disbursements_posted_with_it() 
         vec![(debit, SplitRecipe::Agrees)]
     );
 }
+
+fn payment_event(dir: &Path, observation: &str) -> String {
+    let conn = rusqlite::Connection::open(dir.join("db").join("household.sqlite")).expect("open");
+    conn.query_row(
+        "SELECT DISTINCT e.id FROM accounting_events e
+         JOIN journal_postings p ON p.event_id = e.id
+         JOIN posting_observations po ON po.posting_id = p.id
+         WHERE po.observation_id = ?1 AND e.recipe_id = 'mortgage_payment'
+           AND e.superseded_by IS NULL AND e.reverses_id IS NULL",
+        [observation],
+        |r| r.get(0),
+    )
+    .expect("payment event")
+}
+
+/// Net posted (debits minus credits) on one ledger account, current events only.
+fn net_current(dir: &Path, ledger: &str) -> i64 {
+    let conn = rusqlite::Connection::open(dir.join("db").join("household.sqlite")).expect("open");
+    conn.query_row(
+        "SELECT coalesce(sum(CASE p.side WHEN 'debit' THEN p.amount_minor ELSE -p.amount_minor END), 0)
+         FROM journal_postings p JOIN accounting_events e ON e.id = p.event_id
+         WHERE p.ledger_account_id = ?1 AND e.superseded_by IS NULL AND e.reverses_id IS NULL",
+        [ledger],
+        |r| r.get(0),
+    )
+    .expect("net")
+}
+
+fn replacement(
+    dir: &Path,
+    h: &Household,
+    debit: &str,
+    category: &str,
+) -> accounting_recipes::v2::ChangeSet {
+    use accounting_recipes::v2::{expand_mortgage_payment, Leg, MortgagePart};
+    let leg = Leg {
+        observation_id: debit.to_string(),
+        financial_account_id: h.checking.clone(),
+        ledger_account_id: ledger_of(dir, &h.checking),
+        account_kind: "checking".to_string(),
+        tracking_mode: "transparent".to_string(),
+        direction: "outflow".to_string(),
+        amount_minor: 245_000,
+        currency: "USD".to_string(),
+        occurred_date: "2025-12-02".to_string(),
+    };
+    let parts = vec![
+        MortgagePart {
+            ledger_account_id: ledger_of(dir, &h.loan),
+            amount_minor: 61_899,
+        },
+        MortgagePart {
+            ledger_account_id: h.interest.clone(),
+            amount_minor: 138_151,
+        },
+        MortgagePart {
+            ledger_account_id: category.to_string(),
+            amount_minor: 44_950,
+        },
+    ];
+    expand_mortgage_payment(&leg, &parts).expect("replacement")
+}
+
+fn correct_to(
+    dir: &Path,
+    target: &str,
+    set: accounting_recipes::v2::ChangeSet,
+) -> Result<String, String> {
+    let mut k = kernel(dir);
+    let rev = k.revision().expect("rev");
+    ya_app::correct::correct(&mut k, rev, &ya_app_correction(target, set))
+        .map(|done| done.replacement_event_id)
+        .map_err(|e| e.code.to_string())
+}
+
+fn ya_app_correction(
+    target: &str,
+    set: accounting_recipes::v2::ChangeSet,
+) -> accounting_recipes::v2::CorrectionCommit {
+    accounting_recipes::v2::CorrectionCommit {
+        target_event_id: target.to_string(),
+        also_reverse: Vec::new(),
+        replacement: set,
+    }
+}
+
+fn orphans(dir: &Path) -> usize {
+    let (events, _) = mortgage::mortgage_facts(&kernel(dir)).expect("facts");
+    mortgage::orphan_disbursements(&events).len()
+}
+
+#[test]
+fn correcting_a_mortgage_payment_reverses_and_reposts_its_escrow_disbursements() {
+    let tmp = Tmp::new("escrow-correct");
+    let h = household(&tmp.0);
+    let tax = category(&tmp.0, "Property tax");
+    let hazard = category(&tmp.0, "Hazard insurance");
+    let other = category(&tmp.0, "Home reserve");
+    let ids = import_rows(
+        &tmp.0,
+        vec![row(
+            &h.checking,
+            "dec",
+            245_000,
+            "2025-12-02",
+            "JUNIPER PMT",
+        )],
+    );
+    import(&tmp.0, "layout-a-juniper-2025-12-escrow.txt");
+    let app = App::new(&tmp.0, PORT);
+    let group = group_for(&board(&tmp.0), &ids[0]);
+    assert!(location(&post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &group.key), ("rev", &rev(&tmp.0))]
+    ))
+    .contains("done=committed"));
+    assert_eq!(markers(&tmp.0), 2);
+    assert_eq!(net_current(&tmp.0, &tax), 120_500);
+
+    // Correct the escrow leg to another account: disbursements are reversed
+    // and posted again with the replacement, once.
+    let target = payment_event(&tmp.0, &ids[0]);
+    let replacement_id =
+        correct_to(&tmp.0, &target, replacement(&tmp.0, &h, &ids[0], &other)).expect("correct");
+    assert_eq!(net_current(&tmp.0, &tax), 120_500, "tax posted once");
+    assert_eq!(
+        net_current(&tmp.0, &hazard),
+        84_200,
+        "insurance posted once"
+    );
+    assert_eq!(net_current(&tmp.0, &other), 44_950);
+    assert_eq!(
+        markers(&tmp.0),
+        2,
+        "markers count again for the reposted entries"
+    );
+    assert_eq!(orphans(&tmp.0), 0);
+    // Correcting the superseded payment again writes nothing.
+    let before = rev(&tmp.0);
+    assert!(correct_to(&tmp.0, &target, replacement(&tmp.0, &h, &ids[0], &other)).is_err());
+    assert_eq!(rev(&tmp.0), before);
+
+    // A second correction, and a correction that leaves the mortgage recipe.
+    let second = correct_to(
+        &tmp.0,
+        &replacement_id,
+        replacement(&tmp.0, &h, &ids[0], &ledger_of(&tmp.0, &h.escrow)),
+    )
+    .expect("second");
+    assert_eq!(net_current(&tmp.0, &tax), 120_500);
+    assert_eq!(net_current(&tmp.0, &hazard), 84_200);
+    assert_eq!(net_current(&tmp.0, &other), 0);
+    assert_eq!(orphans(&tmp.0), 0);
+    let _ = second;
+
+    let books = Books::new(tmp.0.clone());
+    let gate = collect(&books, "2025-12").expect("collect");
+    assert_eq!(gate.entities[0].orphan_escrow_disbursements, 0);
+    let doctor = kernel(&tmp.0).doctor(None).expect("doctor");
+    assert_eq!(doctor.exit_status, 0, "{:?}", doctor.findings.len());
+
+    // Review void refuses a committed line, and writes nothing.
+    let voided = post(
+        &app,
+        "/e/household/review/void",
+        &[
+            ("observation", &ids[0]),
+            ("reason", "other"),
+            ("rev", &rev(&tmp.0)),
+        ],
+    );
+    assert!(
+        location(&voided).contains("done=void_reconciled"),
+        "{}",
+        location(&voided)
+    );
+    assert_eq!(net_current(&tmp.0, &tax), 120_500);
+}
+
+#[test]
+fn correcting_a_mortgage_payment_to_another_recipe_leaves_no_disbursement_posted() {
+    let tmp = Tmp::new("escrow-away");
+    let h = household(&tmp.0);
+    let tax = category(&tmp.0, "Property tax");
+    let hazard = category(&tmp.0, "Hazard insurance");
+    let escrow_ledger = ledger_of(&tmp.0, &h.escrow);
+    let ids = import_rows(
+        &tmp.0,
+        vec![row(
+            &h.checking,
+            "dec",
+            245_000,
+            "2025-12-02",
+            "JUNIPER PMT",
+        )],
+    );
+    import(&tmp.0, "layout-a-juniper-2025-12-escrow.txt");
+    let app = App::new(&tmp.0, PORT);
+    let group = group_for(&board(&tmp.0), &ids[0]);
+    assert!(location(&post(
+        &app,
+        "/e/household/review/commit",
+        &[("key", &group.key), ("rev", &rev(&tmp.0))]
+    ))
+    .contains("done=committed"));
+    let target = payment_event(&tmp.0, &ids[0]);
+    use accounting_recipes::v2::{expand_recurring_bill, CategoryAccount, Leg};
+    let leg = Leg {
+        observation_id: ids[0].clone(),
+        financial_account_id: h.checking.clone(),
+        ledger_account_id: ledger_of(&tmp.0, &h.checking),
+        account_kind: "checking".to_string(),
+        tracking_mode: "transparent".to_string(),
+        direction: "outflow".to_string(),
+        amount_minor: 245_000,
+        currency: "USD".to_string(),
+        occurred_date: "2025-12-02".to_string(),
+    };
+    let set = expand_recurring_bill(
+        &leg,
+        &CategoryAccount {
+            ledger_account_id: tax.clone(),
+            account_type: "expense".to_string(),
+        },
+    )
+    .expect("purchase");
+    correct_to(&tmp.0, &target, set).expect("correct away");
+    assert_eq!(net_current(&tmp.0, &hazard), 0, "insurance reversed");
+    assert_eq!(
+        net_current(&tmp.0, &escrow_ledger),
+        0,
+        "escrow asset back to zero"
+    );
+    assert_eq!(net_current(&tmp.0, &tax), 245_000);
+    assert_eq!(markers(&tmp.0), 0, "markers cleared");
+    assert_eq!(orphans(&tmp.0), 0);
+    let books = Books::new(tmp.0.clone());
+    let gate = collect(&books, "2025-12").expect("collect");
+    assert_eq!(gate.entities[0].orphan_escrow_disbursements, 0);
+    assert_eq!(kernel(&tmp.0).doctor(None).expect("doctor").exit_status, 0);
+}
