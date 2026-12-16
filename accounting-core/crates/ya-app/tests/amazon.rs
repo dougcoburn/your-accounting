@@ -589,7 +589,7 @@ fn unruled_items_need_a_pick_and_remember_saves_asin_rules() {
 }
 
 #[test]
-fn the_narrowest_rule_wins_and_another_entity_blocks_commit() {
+fn the_narrowest_rule_wins_and_another_entitys_item_commits_both_halves() {
     let tmp = Tmp::new("entity");
     let h = household(&tmp.0);
     let books = Books::new(tmp.0.clone());
@@ -619,31 +619,52 @@ fn the_narrowest_rule_wins_and_another_entity_blocks_commit() {
     import_export(&tmp.0);
     let b = group_for(&board(&tmp.0), h.line("b"));
     assert!(b.flags.contains(&"cross_entity_leg"), "{:?}", b.flags);
-    assert_eq!(b.tier, Some(Tier::T3));
+    // Every item resolved: an item of another entity no longer blocks.
+    assert_eq!(b.tier, Some(Tier::T2));
     let app = App::new(&tmp.0, PORT);
     let page = get(&app, &format!("/e/household/review/group?key={}", b.key));
     assert!(page.contains("rule:asin") && page.contains("rule:product_regex"));
-    assert!(
-        page.contains("Cross-entity reimbursement is not built yet")
-            || page.contains("cross_entity_leg")
-    );
+    // No due-to/due-from accounts yet: a clear refusal, nothing written.
+    assert!(page.contains("due-to/due-from accounts between these two entities are not set up"));
     let before = rev(&tmp.0);
+    let side_before = kernel_of(&tmp.0, "sidecar").revision().expect("rev");
     let refused = commit(&app, &tmp.0, &b.key, &[]);
-    assert!(refused.contains("done=cross_entity_leg"), "{refused}");
+    assert!(
+        refused.contains("done=inter_entity_unresolved"),
+        "{refused}"
+    );
     assert_eq!(rev(&tmp.0), before, "a refusal writes nothing");
-    // An unknown entity pick is refused; picking this entity commits.
+    assert_eq!(
+        kernel_of(&tmp.0, "sidecar").revision().expect("rev"),
+        side_before
+    );
+    // An unknown entity pick is refused.
     let unknown = commit(&app, &tmp.0, &b.key, &[("ai.1.entity", "nobody")]);
     assert!(unknown.contains("done=bad_entity"), "{unknown}");
-    let done = commit(
-        &app,
-        &tmp.0,
-        &b.key,
-        &[("ai.1.entity", "household"), ("ai.1.category", &h.home)],
-    );
+    // Set up both sides, then Commit writes a half in each entity.
+    for (slug, other) in [("household", "sidecar"), ("sidecar", "household")] {
+        let made = post(
+            &app,
+            &format!("/e/{slug}/inter-entity/create"),
+            &[("counterpart", other)],
+        );
+        assert!(location(&made).contains("done=pair_created"));
+    }
+    let page = get(&app, &format!("/e/household/review/group?key={}", b.key));
+    assert!(page.contains("Household (this entity)") && page.contains("Due from Sidecar"));
+    assert!(page.contains("Due to Household") && page.contains("Supplies"));
+    let done = commit(&app, &tmp.0, &b.key, &[]);
     assert!(done.contains("done=committed"), "{done}");
     let s = sums(&tmp.0);
     assert_eq!(side(&s, &h.office, "debit"), 1_296);
-    assert_eq!(side(&s, &h.home, "debit"), 1_944);
+    let view = ya_app::reimburse::reimbursements(&books, "household").expect("view");
+    assert_eq!(view.claims.len(), 1);
+    assert_eq!(view.claims[0].direction, "receivable");
+    assert_eq!(view.claims[0].remaining_minor, 1_944);
+    assert!(view.findings.is_empty(), "{:?}", view.findings);
+    let theirs = ya_app::reimburse::reimbursements(&books, "sidecar").expect("view");
+    assert_eq!(theirs.claims[0].direction, "payable");
+    assert_eq!(theirs.claims[0].instance, view.claims[0].instance);
 }
 
 #[test]

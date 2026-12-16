@@ -814,6 +814,7 @@ fn draft_group(kernel: &mut Kernel, members: &[(&str, &str)]) -> String {
         recipe_id: CARD_PURCHASE,
         recipe_version: VERSION,
         settlement_instance_id: None,
+        half: None,
         groups: vec![PlannedGroup {
             role: "card_purchase".to_string(),
             state: PlanState::Draft,

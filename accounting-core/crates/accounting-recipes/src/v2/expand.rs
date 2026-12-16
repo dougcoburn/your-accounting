@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use accounting_kernel::v2::Side;
 
 use crate::v2::contract::{
-    self, fault, AMAZON_ORDER, AMAZON_REFUND, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST,
-    MORTGAGE_PAYMENT, N_SUM_MAX, RECURRING_BILL, REFUND, TRANSFER,
+    self, fault, AMAZON_ORDER, AMAZON_REFUND, CARD_PAYOFF, CARD_PURCHASE, CROSS_ENTITY_CHARGE,
+    CROSS_ENTITY_SETTLEMENT, DIVIDEND_INTEREST, MORTGAGE_PAYMENT, N_SUM_MAX, RECURRING_BILL,
+    REFUND, TRANSFER,
 };
 use crate::v2::model::{
     postings_balance, ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedPosting,
@@ -324,6 +325,8 @@ pub const ESCROW_DISBURSEMENT_ROLE: &str = "escrow_disbursement";
 pub struct AmazonPart {
     pub ledger_account_id: String,
     pub amount_minor: i64,
+    /// Set on a due-from or due-to line: the other entity's party (ADR 0013).
+    pub party_id: Option<String>,
 }
 
 /// Amazon charges paid by one or more card or bank outflows (n:1 or 1:n):
@@ -343,6 +346,138 @@ pub fn expand_amazon_refund(
     parts: &[AmazonPart],
 ) -> Result<ChangeSet, RecipeFault> {
     amazon_lines(AMAZON_REFUND, "inflow", inflows, parts)
+}
+
+/// A card or bank line (outflow, or an inflow refunding one) that is wholly
+/// or partly another entity's: one part per own category and one due-from
+/// (outflow) or due-to (inflow) part with the other entity's party. The parts
+/// sum exactly to the line. This is the paying entity's half.
+pub fn expand_cross_entity_charge(
+    lines: &[Leg],
+    parts: &[AmazonPart],
+) -> Result<ChangeSet, RecipeFault> {
+    let Some(first) = lines.first() else {
+        return Err(fault("shape"));
+    };
+    if parts.iter().filter(|p| p.party_id.is_some()).count() != 1 {
+        return Err(fault("shape"));
+    }
+    let direction = first.direction.clone();
+    if direction != "outflow" && direction != "inflow" {
+        return Err(fault("shape"));
+    }
+    amazon_lines(CROSS_ENTITY_CHARGE, &direction, lines, parts)
+}
+
+/// The other entity's half of a charge: no observation. For an outflow the
+/// paying entity made, the categories are debited and the due-to part (with
+/// the paying entity's party) credited; for an inflow, the reverse.
+pub fn expand_counterpart_half(
+    code: &'static str,
+    effective_date: &str,
+    currency: &str,
+    outflow: bool,
+    categories: &[AmazonPart],
+    inter: &AmazonPart,
+) -> Result<ChangeSet, RecipeFault> {
+    if categories.is_empty()
+        || categories.iter().any(|p| p.party_id.is_some())
+        || inter.party_id.is_none()
+    {
+        return Err(fault("shape"));
+    }
+    let total = categories
+        .iter()
+        .try_fold(0i64, |acc, p| acc.checked_add(p.amount_minor))
+        .ok_or_else(|| fault("shape"))?;
+    if total != inter.amount_minor {
+        return Err(fault("unbalanced"));
+    }
+    let (category_side, inter_side) = if outflow {
+        (Side::Debit, Side::Credit)
+    } else {
+        (Side::Credit, Side::Debit)
+    };
+    let mut postings = Vec::with_capacity(categories.len() + 1);
+    for part in categories {
+        postings.push(posting(
+            &part.ledger_account_id,
+            currency,
+            category_side,
+            part.amount_minor,
+        )?);
+    }
+    let mut line = posting(
+        &inter.ledger_account_id,
+        currency,
+        inter_side,
+        inter.amount_minor,
+    )?;
+    line.party_id = inter.party_id.clone();
+    postings.push(line);
+    if !postings_balance(&postings) {
+        return Err(fault("unbalanced"));
+    }
+    Ok(one(
+        code,
+        effective_date.to_string(),
+        code,
+        postings,
+        Vec::new(),
+        None,
+    ))
+}
+
+/// One half of a reimbursement: the debtor's bank outflow debits its due-to
+/// account, or the creditor's bank inflow credits its due-from account. The
+/// due part carries the other entity's party and equals the line.
+pub fn expand_cross_entity_settlement(
+    line: &Leg,
+    due: &AmazonPart,
+) -> Result<ChangeSet, RecipeFault> {
+    if !cash_like(&line.account_kind)
+        || !transparent(line)
+        || line.amount_minor <= 0
+        || due.party_id.is_none()
+    {
+        return Err(fault("shape"));
+    }
+    if due.amount_minor != line.amount_minor {
+        return Err(fault("unbalanced"));
+    }
+    let (due_side, line_side) = match line.direction.as_str() {
+        "outflow" => (Side::Debit, Side::Credit),
+        "inflow" => (Side::Credit, Side::Debit),
+        _ => return Err(fault("shape")),
+    };
+    let mut due_line = posting(
+        &due.ledger_account_id,
+        &line.currency,
+        due_side,
+        due.amount_minor,
+    )?;
+    due_line.party_id = due.party_id.clone();
+    let postings = vec![
+        due_line,
+        posting(
+            &line.ledger_account_id,
+            &line.currency,
+            line_side,
+            line.amount_minor,
+        )?,
+    ];
+    let links = vec![PlannedLink {
+        line_index: 1,
+        observation_id: line.observation_id.clone(),
+    }];
+    Ok(one(
+        CROSS_ENTITY_SETTLEMENT,
+        line.occurred_date.clone(),
+        CROSS_ENTITY_SETTLEMENT,
+        postings,
+        links,
+        None,
+    ))
 }
 
 fn amazon_lines(
@@ -386,12 +521,14 @@ fn amazon_lines(
     };
     let mut postings = Vec::with_capacity(parts.len() + legs.len());
     for part in parts {
-        postings.push(posting(
+        let mut line = posting(
             &part.ledger_account_id,
             &first.currency,
             part_side,
             part.amount_minor,
-        )?);
+        )?;
+        line.party_id = part.party_id.clone();
+        postings.push(line);
     }
     let mut links = Vec::with_capacity(legs.len());
     for leg in legs {
@@ -600,6 +737,7 @@ fn one(
         recipe_id: code,
         recipe_version: contract::VERSION,
         settlement_instance_id: None,
+        half: None,
         groups: vec![PlannedGroup {
             role: code.to_string(),
             state: PlanState::Reconcile,
@@ -627,6 +765,7 @@ fn posting(
         currency: currency.to_string(),
         side,
         amount_minor,
+        party_id: None,
     })
 }
 
@@ -1008,10 +1147,12 @@ mod tests {
             AmazonPart {
                 ledger_account_id: "home".into(),
                 amount_minor: 5_000,
+                party_id: None,
             },
             AmazonPart {
                 ledger_account_id: "books".into(),
                 amount_minor: 1_480,
+                party_id: None,
             },
         ];
         let set = expand_amazon_order(&[a.clone(), b.clone()], &parts).expect("order");
@@ -1049,6 +1190,7 @@ mod tests {
             &[AmazonPart {
                 ledger_account_id: "home".into(),
                 amount_minor: 1_944,
+                party_id: None,
             }],
         )
         .expect("refund");
@@ -1061,5 +1203,136 @@ mod tests {
             expand_amazon_refund(&[a], &parts[..1]).unwrap_err().code,
             "shape"
         );
+    }
+
+    fn line(id: &str, kind: &str, direction: &str, amount: i64) -> Leg {
+        Leg {
+            observation_id: id.to_string(),
+            financial_account_id: "fin".to_string(),
+            ledger_account_id: format!("{kind}-ledger"),
+            account_kind: kind.to_string(),
+            tracking_mode: "transparent".to_string(),
+            direction: direction.to_string(),
+            amount_minor: amount,
+            currency: "USD".to_string(),
+            occurred_date: "2025-10-14".to_string(),
+        }
+    }
+
+    fn xpart(ledger: &str, amount: i64, party: Option<&str>) -> AmazonPart {
+        AmazonPart {
+            ledger_account_id: ledger.to_string(),
+            amount_minor: amount,
+            party_id: party.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_cross_entity_charge_splits_the_line_into_own_and_due_from_parts() {
+        let card = line("card", "credit_card", "outflow", 9_000);
+        let set = expand_cross_entity_charge(
+            std::slice::from_ref(&card),
+            &[
+                xpart("supplies", 2_500, None),
+                xpart("due-from", 6_500, Some("party")),
+            ],
+        )
+        .expect("charge");
+        assert_eq!(set.recipe_id, CROSS_ENTITY_CHARGE);
+        let lines = &set.groups[0].postings;
+        assert_eq!(lines[1].party_id.as_deref(), Some("party"));
+        assert_eq!(lines[1].side, Side::Debit);
+        assert_eq!(lines[2].side, Side::Credit);
+        assert_eq!(set.groups[0].links[0].line_index, 2);
+        // Exactly one due part; the parts sum to the line.
+        assert!(expand_cross_entity_charge(
+            std::slice::from_ref(&card),
+            &[xpart("supplies", 9_000, None)]
+        )
+        .is_err());
+        assert_eq!(
+            expand_cross_entity_charge(
+                std::slice::from_ref(&card),
+                &[xpart("due-from", 8_999, Some("party"))]
+            )
+            .expect_err("sum")
+            .code,
+            "unbalanced"
+        );
+        // A refund inflow credits the due-to part.
+        let refund = expand_cross_entity_charge(
+            &[line("card", "credit_card", "inflow", 400)],
+            &[xpart("due-to", 400, Some("party"))],
+        )
+        .expect("refund");
+        assert_eq!(refund.groups[0].postings[0].side, Side::Credit);
+    }
+
+    #[test]
+    fn the_counterpart_half_mirrors_the_due_line_without_an_observation() {
+        let half = expand_counterpart_half(
+            CROSS_ENTITY_CHARGE,
+            "2025-10-14",
+            "USD",
+            true,
+            &[
+                xpart("repairs", 4_000, None),
+                xpart("supplies", 2_500, None),
+            ],
+            &xpart("due-to", 6_500, Some("home-party")),
+        )
+        .expect("half");
+        let group = &half.groups[0];
+        assert!(group.links.is_empty());
+        assert_eq!(group.postings[0].side, Side::Debit);
+        assert_eq!(group.postings[2].side, Side::Credit);
+        assert_eq!(group.postings[2].party_id.as_deref(), Some("home-party"));
+        let refund = expand_counterpart_half(
+            AMAZON_REFUND,
+            "2025-10-14",
+            "USD",
+            false,
+            &[xpart("supplies", 400, None)],
+            &xpart("due-from", 400, Some("home-party")),
+        )
+        .expect("refund half");
+        assert_eq!(refund.groups[0].postings[1].side, Side::Debit);
+        assert!(expand_counterpart_half(
+            CROSS_ENTITY_CHARGE,
+            "2025-10-14",
+            "USD",
+            true,
+            &[xpart("supplies", 400, None)],
+            &xpart("due-to", 401, Some("home-party")),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_settlement_half_moves_cash_against_the_due_account() {
+        let out = expand_cross_entity_settlement(
+            &line("bank", "checking", "outflow", 7_000),
+            &xpart("due-to", 7_000, Some("creditor")),
+        )
+        .expect("debtor half");
+        assert_eq!(out.recipe_id, CROSS_ENTITY_SETTLEMENT);
+        assert_eq!(out.groups[0].postings[0].side, Side::Debit);
+        assert_eq!(out.groups[0].links[0].line_index, 1);
+        let inflow = expand_cross_entity_settlement(
+            &line("bank", "savings", "inflow", 7_000),
+            &xpart("due-from", 7_000, Some("debtor")),
+        )
+        .expect("creditor half");
+        assert_eq!(inflow.groups[0].postings[0].side, Side::Credit);
+        assert!(expand_cross_entity_settlement(
+            &line("card", "credit_card", "outflow", 7_000),
+            &xpart("due-to", 7_000, Some("creditor")),
+        )
+        .is_err());
+        assert!(expand_cross_entity_settlement(
+            &line("bank", "checking", "outflow", 7_000),
+            &xpart("due-to", 7_000, None),
+        )
+        .is_err());
     }
 }

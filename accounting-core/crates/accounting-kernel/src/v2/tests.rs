@@ -5203,3 +5203,207 @@ fn review_command_facts_load_the_current_event_lines_and_group() {
     assert!(missing.observations.is_empty());
     assert!(missing.events.is_empty());
 }
+
+// ---------------------------------------------------------------- claims (ADR 0013)
+
+fn claim_chart(kernel: &mut Kernel) -> (Books, String, String, String) {
+    let books = chart(kernel);
+    let (receivable, payable, other) = (uid("RCV1"), uid("PAY1"), uid("PTY1"));
+    let mut tx = kernel.begin_transaction(Some(1)).expect("begin");
+    tx.create_ledger_account(ledger(
+        &receivable,
+        None,
+        AccountType::Asset,
+        LedgerKind::Receivable,
+        None,
+        "Due from Sidecar",
+    ))
+    .expect("receivable");
+    tx.create_ledger_account(ledger(
+        &payable,
+        None,
+        AccountType::Liability,
+        LedgerKind::Payable,
+        None,
+        "Due to Sidecar",
+    ))
+    .expect("payable");
+    tx.create_party(party(&other, "Sidecar", PartyLabel::Organization))
+        .expect("party");
+    tx.commit().expect("chart");
+    (books, receivable, payable, other)
+}
+
+fn half_event(id: &str, postings: Vec<NewPosting>, instance: &str, amount: i64) -> NewEvent {
+    let mut new = event(id, postings);
+    new.recipe_instance_id = Some(uid(instance));
+    new.counterpart_entity_id = Some(uid("ENT2"));
+    new.expectations = vec![CounterpartExpectation {
+        currency: "USD".to_string(),
+        expected_amount_minor: amount,
+    }];
+    new
+}
+
+#[test]
+fn a_half_opens_a_claim_and_a_later_half_settles_it_in_parts() {
+    let tmp = Tmp::new("claim-open");
+    let mut kernel = open_at(&tmp.db());
+    let (books, receivable, _, other) = claim_chart(&mut kernel);
+    let mut ar = posting("CP01", &receivable, Side::Debit, 1200, "USD");
+    ar.party_id = Some(other.clone());
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.append_event(half_event(
+        "CE01",
+        vec![ar, posting("CP02", &books.card, Side::Credit, 1200, "USD")],
+        "XN01",
+        1200,
+    ))
+    .expect("half");
+    let claim = tx
+        .open_obligation(NewObligation {
+            id: Some(uid("QB01")),
+            posting_id: uid("CP01"),
+        })
+        .expect("claim");
+    tx.commit().expect("commit");
+    let facts = claim_facts(&kernel).expect("facts");
+    assert_eq!(facts.halves.len(), 1);
+    assert_eq!(
+        facts.halves[0].expectations,
+        vec![("USD".to_string(), 1200)]
+    );
+    assert_eq!(facts.claims.len(), 1);
+    assert_eq!(facts.claims[0].obligation_id, claim);
+    assert_eq!(facts.claims[0].direction, "receivable");
+    assert_eq!(facts.claims[0].remaining_minor, 1200);
+    assert_eq!(facts.claims[0].recipe_instance_id, Some(uid("XN01")));
+
+    // A 700 repayment leaves 500 open; more than 500 is refused.
+    for (rev, (event_id, lines, amount)) in [
+        ("CE02", ("CP03", "CP04"), 700),
+        ("CE03", ("CP05", "CP06"), 500),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cr = posting(lines.0, &receivable, Side::Credit, amount, "USD");
+        cr.party_id = Some(other.clone());
+        let mut tx = kernel
+            .begin_transaction(Some(3 + rev as i64))
+            .expect("begin");
+        let instance = format!("XS0{rev}");
+        tx.append_event(half_event(
+            event_id,
+            vec![
+                posting(lines.1, &books.card, Side::Debit, amount, "USD"),
+                cr,
+            ],
+            &instance,
+            amount,
+        ))
+        .expect("settle half");
+        if rev == 1 {
+            let err = tx
+                .settle_obligation(NewClaimSettlement {
+                    id: None,
+                    obligation_id: claim.clone(),
+                    posting_id: uid(lines.0),
+                    kind: ClaimSettlementKind::Payment,
+                    amount_minor: 501,
+                })
+                .expect_err("over the cap");
+            assert_eq!(err.token, Some("claim_posting"), "{err}");
+            break;
+        }
+        tx.settle_obligation(NewClaimSettlement {
+            id: None,
+            obligation_id: claim.clone(),
+            posting_id: uid(lines.0),
+            kind: ClaimSettlementKind::Payment,
+            amount_minor: amount,
+        })
+        .expect("settle");
+        tx.commit().expect("commit");
+    }
+    let facts = claim_facts(&kernel).expect("facts");
+    assert_eq!(facts.claims[0].remaining_minor, 500);
+    assert_eq!(facts.settlements.len(), 1);
+}
+
+#[test]
+fn a_claim_needs_a_staged_party_posting_on_the_opening_side() {
+    let tmp = Tmp::new("claim-shape");
+    let mut kernel = open_at(&tmp.db());
+    let (books, receivable, payable, other) = claim_chart(&mut kernel);
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    // A receivable credit does not open a claim.
+    let mut wrong_side = posting("CP11", &receivable, Side::Credit, 300, "USD");
+    wrong_side.party_id = Some(other.clone());
+    tx.append_event(event(
+        "CE11",
+        vec![
+            posting("CP12", &books.card, Side::Debit, 300, "USD"),
+            wrong_side,
+        ],
+    ))
+    .expect("event");
+    let err = tx
+        .open_obligation(NewObligation {
+            id: None,
+            posting_id: uid("CP11"),
+        })
+        .expect_err("wrong side");
+    assert_eq!(err.token, Some("claim_posting"));
+    drop(tx);
+    // A payable credit with a party opens a payable claim; twice is refused.
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    let mut ap = posting("CP13", &payable, Side::Credit, 300, "USD");
+    ap.party_id = Some(other);
+    tx.append_event(event(
+        "CE12",
+        vec![
+            posting("CP14", &books.groceries, Side::Debit, 300, "USD"),
+            ap,
+        ],
+    ))
+    .expect("event");
+    tx.open_obligation(NewObligation {
+        id: None,
+        posting_id: uid("CP13"),
+    })
+    .expect("payable claim");
+    user_code(
+        tx.open_obligation(NewObligation {
+            id: None,
+            posting_id: uid("CP13"),
+        })
+        .expect_err("twice"),
+        Code::DuplicateId,
+    );
+    drop(tx);
+    // A committed posting is not staged in a later commit.
+    let mut tx = kernel.begin_transaction(Some(2)).expect("begin");
+    tx.append_event(purchase(
+        &books,
+        "CP15",
+        "CP16",
+        &books.groceries,
+        300,
+        "USD",
+    ))
+    .expect("event");
+    tx.commit().expect("commit");
+    let mut tx = kernel.begin_transaction(Some(3)).expect("begin");
+    let err = tx
+        .open_obligation(NewObligation {
+            id: None,
+            posting_id: uid("CP15"),
+        })
+        .expect_err("not staged");
+    assert_eq!(err.token, Some("claim_not_staged"));
+    drop(tx);
+    let rows = kernel.ledger_accounts_of_kind("payable").expect("payables");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Due to Sidecar");
+}

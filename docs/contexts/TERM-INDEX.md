@@ -17,13 +17,15 @@ The ADR 0010 trigger is **more than 25 owned terms** or too many independent con
 | doctor | 1 | no |
 | settlement and reconciliation | 7 | no |
 | recipes and matching | 25 | no |
-| cross-entity recipes | 5 | no |
+| cross-entity recipes | 9 | no |
 | FX | 9 | no |
 | application shell | 3 | no |
 | read models | 5 | no |
 | UI | 1 | no |
 
 Observed before this PR: observation-import listed 8 terms yet carried the statement, opening, coverage, heading, paystub and surface concepts too, so the term count understated its load (ADR 0016). Ledger-core grew by four chain terms and now carries the highest count. Slice 12 adds Amazon order evidence and Inferred charge to observation-import (computed on read from stored evidence, like the Hint join) and Leg collapse to recipes, which is now at the trigger; Item rule and Uniform split are aliases inside Saved rule and Leg collapse, so they are not counted.
+
+The ADR 0013 reimbursement slice keeps recipes and matching at 25 by splitting, not growing it: its four new terms (Inter-entity accounts, Cross-entity charge, Reimbursement settlement, Half spec) are owned by the cross-entity recipes context (bounded-contexts §3.5), which already owns claim instances and halves. Due-from / Due-to account is an alias inside Inter-entity accounts and is not counted.
 
 ## Index
 
@@ -76,6 +78,10 @@ Retired entries are kept so old references resolve.
 | In-flight item | settlement |  |
 | Income | ledger-core |  |
 | Intercompany account; half amount | cross-entity |  |
+| Inter-entity accounts | cross-entity | New (ADR 0013 slice). Due from / Due to <Name> per entity pair; saved in recipe_defaults (recipe cross_entity) or found by name; unresolved refuses. Alias Due-from / Due-to account. |
+| Cross-entity charge | cross-entity | New (ADR 0013 slice). cross_entity_charge: a line paid for another entity; a half in each entity opens a claim. |
+| Reimbursement settlement | cross-entity | New (ADR 0013 slice). cross_entity_settlement: pays shared Open claims oldest first; a half in each entity. |
+| Half spec | cross-entity | New (ADR 0013 slice). Evidence with the paying half; writes a missing other half. |
 | Interpreted sub-state | read-models | Draft, Needs answer, Blocked, Ready. Not a new Review state. |
 | Investment income | recipes |  |
 | Label map | source-evidence | New. |
@@ -127,7 +133,7 @@ Retired entries are kept so old references resolve.
 | Void | observation-import | Tombstone with reason. The review command voids Unreviewed or Interpreted and drops a draft member. Restore writes nothing until U42. |
 | Tier (T1-T4) | read-models | New (slice 7). Evidence level of a suggestion from declared Match hints and saved rules; the review page shows it. |
 | Commit run | read-models | New (slice 7). Select T1/T2 simple groups, read a summary, then Commit N; each group is its own commit. |
-| Review gate | read-models | New (slice 9). ya review-gate: G0 to G8 against a counts-only ya-review-key/1 key; prints counts, key group ids and failure classes only. |
+| Review gate | read-models | New (slice 9). ya review-gate: G0 to G8 against a counts-only ya-review-key/1 key; prints counts, key group ids and failure classes only. G5 checks cross-entity halves are paired (ADR 0013). |
 | Recipe default | recipes | New (slice 7c). Saved per-entity choice for a recipe resolution field, such as a paycheck deferral account. |
 | Resolution override | recipes | New (slice 7c). Review-page pick for an ambiguous resolution field before Commit; may be saved as the Recipe default. |
 | Mortgage statement | observation-import | New (slice 11). Evidence (media type application/vnd.ya.mortgage-statement) linked to one bank debit; parsed by ya_app::mortgage. |

@@ -17,6 +17,13 @@
 //! - `ya import-amazon-orders --entity <slug> <dir-or-csv>...`: store the
 //!   Amazon order export (the unzipped Your Orders folder or its CSV files)
 //!   as evidence. Prints counts only, never products, order ids or amounts.
+//! - `ya reimbursements --entity <slug>`: counts of the entity's cross-entity
+//!   claims (ADR 0013), settlement candidates, half findings by claim
+//!   instance, and how each pair's inter-entity accounts resolve. No amounts.
+//!   Settling is done on the Reimbursements page of `ya serve`.
+//! - `ya inter-entity --entity <slug> --counterpart <slug> (--create |
+//!   --due-from <id> --due-to <id>)`: choose or create the due-from and
+//!   due-to accounts the entity uses with the other entity.
 //! - `ya review-gate --key <key.json> [--json] [--baseline-out <file>]
 //!   [--after-reimport <file>] [--after-next-month <file>]`: the slice 9 gate
 //!   against a counts-only `ya-review-key/1` key. Reads the books, never writes
@@ -38,7 +45,7 @@ use ya_app::routing::{import_routed, SectionStatus};
 use ya_app::service::Books;
 use ya_app::web::App;
 
-const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya import-mortgage-statement --entity <slug> <file>... | ya import-amazon-orders --entity <slug> <dir-or-csv>... | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
+const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya import-mortgage-statement --entity <slug> <file>... | ya import-amazon-orders --entity <slug> <dir-or-csv>... | ya reimbursements --entity <slug> | ya inter-entity --entity <slug> --counterpart <slug> (--create | --due-from <id> --due-to <id>) | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
 const DEFAULT_PORT: u16 = 5170;
 
 fn main() -> ExitCode {
@@ -50,6 +57,8 @@ fn main() -> ExitCode {
         Some("import-statements") => import(args.collect()),
         Some("import-mortgage-statement") => import_mortgage(args.collect()),
         Some("import-amazon-orders") => import_amazon(args.collect()),
+        Some("reimbursements") => reimbursements_cmd(args.collect()),
+        Some("inter-entity") => inter_entity_cmd(args.collect()),
         Some("review-gate") => review_gate_cmd(args.collect()),
         _ => {
             eprintln!("{USAGE}");
@@ -445,6 +454,89 @@ fn read_baseline(
     review_gate::parse_baseline(&text)
         .map(Some)
         .map_err(|err| format!("column={role}: {}", err.message))
+}
+
+/// `--name value` flags and bare `--name` switches.
+fn flags(
+    args: Vec<String>,
+    switches: &[&str],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let name = arg.strip_prefix("--")?.to_string();
+        if switches.contains(&name.as_str()) {
+            found.insert(name, String::new());
+        } else {
+            found.insert(name, iter.next()?);
+        }
+    }
+    Some(found)
+}
+
+fn reimbursements_cmd(args: Vec<String>) -> ExitCode {
+    let Some(entity) = flags(args, &[]).and_then(|f| f.get("entity").cloned()) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    };
+    let books = Books::new(data_dir());
+    match ya_app::reimburse::reimbursement_counts(&books, &entity) {
+        Ok(counts) => {
+            println!(
+                "open_receivable={} open_payable={} completed={} candidates={} findings={}",
+                counts.open_receivable,
+                counts.open_payable,
+                counts.completed,
+                counts.candidates,
+                counts.findings.len()
+            );
+            for (slug, from, to) in &counts.pairs {
+                println!("pair={slug} due_from={from} due_to={to}");
+            }
+            for finding in &counts.findings {
+                println!(
+                    "finding={} instance={} counterpart={} writable={}",
+                    finding.code, finding.instance, finding.counterpart, finding.writable
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("code={}", err.code);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn inter_entity_cmd(args: Vec<String>) -> ExitCode {
+    use ya_app::reimburse::PairChoice;
+    let Some(f) = flags(args, &["create"]) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    };
+    let (Some(entity), Some(counterpart)) = (f.get("entity"), f.get("counterpart")) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    };
+    let choice = match (f.contains_key("create"), f.get("due-from"), f.get("due-to")) {
+        (true, None, None) => PairChoice::Create,
+        (false, Some(due_from), Some(due_to)) => PairChoice::Accounts { due_from, due_to },
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(1);
+        }
+    };
+    let books = Books::new(data_dir());
+    match ya_app::reimburse::set_inter_entity_accounts(&books, entity, counterpart, choice) {
+        Ok(created) => {
+            println!("saved created_accounts={created}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("code={}", err.code);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn review_gate_cmd(args: Vec<String>) -> ExitCode {

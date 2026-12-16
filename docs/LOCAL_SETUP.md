@@ -160,6 +160,18 @@ Open http://127.0.0.1:PORT/e/ENTITY/mortgage to import a mortgage servicer state
 
 Open http://127.0.0.1:PORT/e/ENTITY/amazon to import the Amazon Request Your Data export: unzip Your Orders.zip and upload Order History.csv, Digital Content Orders.csv and Refund Details.csv (see [AMAZON_ORDERS.md](AMAZON_ORDERS.md)). The page shows counts and the saved item rules, with a form to add one (ASIN, product-name regex, seller or department to an entity and category). On the review page a matched card line is an amazon_order group (a refund is amazon_refund) with its items, a category and entity pick per item, and the legs they collapse into: one leg when every item shares category and entity. Tick Remember at Commit to save your picks as ASIN rules. An item on another entity cannot be committed yet. From the command line: `ya import-amazon-orders --entity ENTITY "Your Orders"`; from an agent: `import_amazon_orders`.
 
+## Reimbursements between entities (ADR 0013)
+
+A card or bank line paid for another entity (a household card line for the rental LLC, say) is booked through **inter-entity accounts**: Due from / Due to accounts per entity pair. Set them once per pair, in each entity, on http://127.0.0.1:PORT/e/ENTITY/inter-entity (pick existing receivable and payable accounts, or create "Due from <Name>" and "Due to <Name>"), or from the CLI:
+
+```
+./accounting-core/target/debug/ya inter-entity --entity household --counterpart sidecar --create
+./accounting-core/target/debug/ya inter-entity --entity sidecar --counterpart household --create
+./accounting-core/target/debug/ya reimbursements --entity household
+```
+
+On a Suggested card purchase, recurring bill or refund, **Belongs to another entity** picks the entity and its category; **Preview both halves** shows each entity's lines, and Commit writes a half in each entity. The Reimbursements tab lists the claims, the display-only net position, halves to fix, and reimbursement candidates (an outflow in the entity that owes and an inflow in the entity owed, same amount, within 7 days); **Review** shows both halves before **Commit both halves**. Details: [REIMBURSEMENTS.md](REIMBURSEMENTS.md). `ya reimbursements` prints counts and states only.
+
 ## Review gate (slice 9)
 
 ya review-gate checks the books against a counts-only answer key (ya-review-key/1, [recipe-review-loop-plan section 8](design/recipe-review-loop-plan.md)). It reads every entity in the data directory and writes nothing to the books:

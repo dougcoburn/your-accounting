@@ -796,6 +796,33 @@ impl Kernel {
         Ok(out)
     }
 
+    /// Ledger accounts of one kind (such as receivable or payable), current
+    /// names, ordered by name then id. The inter-entity account pickers.
+    pub fn ledger_accounts_of_kind(&self, kind: &str) -> Result<Vec<LedgerAccountRow>, Error> {
+        self.collect_rows(
+            "SELECT a.id, a.financial_account_id, a.account_type, a.kind, a.parent_id,
+                    coalesce(
+                      (SELECT n.name FROM reference_current_names n
+                       WHERE n.target_kind = 'ledger_account' AND n.target_id = a.id),
+                      a.name
+                    ) AS current_name
+             FROM ledger_accounts a
+             WHERE a.kind = ?1
+             ORDER BY current_name, a.id",
+            [kind],
+            |row| {
+                Ok(LedgerAccountRow {
+                    id: row.get(0)?,
+                    financial_account_id: row.get(1)?,
+                    account_type: row.get(2)?,
+                    kind: row.get(3)?,
+                    parent_id: row.get(4)?,
+                    name: row.get(5)?,
+                })
+            },
+        )
+    }
+
     /// Category accounts whose current name is `name` (latest rename, else the original).
     pub fn ledger_categories_named(&self, name: &str) -> Result<Vec<LedgerAccountRow>, Error> {
         self.collect_rows(

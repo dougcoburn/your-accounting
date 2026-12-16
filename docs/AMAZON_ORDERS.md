@@ -35,7 +35,7 @@ Each item gets a category and an entity from saved **item rules** (registry.sqli
 
 Items that share category and entity **collapse** into one leg, so most charges post as one debit. A split appears only when categories or entities differ. Leg sources follow the mortgage slice: override > evidence > Monarch hint > anticipated; Amazon evidence outranks a Monarch split, which only confirms it (`monarch_split_differs` when it disagrees with a real split).
 
-Commit writes `amazon_order`: a debit per leg and a credit per card line, summing to the cent, plus a marker that records the category and entity each item was booked to. Commit is refused when an item is unresolved, a category is not an expense category of this entity, or an item belongs to another entity (`cross_entity_leg`: the cross-entity reimbursement recipe is not built yet).
+Commit writes `amazon_order`: a debit per leg and a credit per card line, summing to the cent, plus a marker that records the category and entity each item was booked to. Commit is refused when an item is unresolved, a category is not an expense category of this entity. An item of another entity no longer blocks Commit (the `cross_entity_leg` flag stays as information): Commit writes a half in each entity through the inter-entity accounts (ADR 0013, see [REIMBURSEMENTS.md](REIMBURSEMENTS.md)), and refuses with `inter_entity_unresolved` until both entities' Due from / Due to accounts resolve.
 
 A refund is `amazon_refund`: it credits the category its item was booked to (from the committed order's marker, else the rules), choosing the only item, all items when they share one class, or the only item with the refund's amount.
 

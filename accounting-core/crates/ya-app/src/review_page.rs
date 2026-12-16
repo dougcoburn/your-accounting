@@ -6,6 +6,7 @@
 use accounting_kernel::v2::is_ulid;
 
 use crate::amazon::{AmazonDetail, AmazonInputs, GroupKind as AmazonKind, Picks, RuleKind};
+use crate::cross_entity::Counterpart;
 use crate::html::{esc, hidden, option};
 use crate::mortgage::{
     edit_legs, DisbursementStatus, LegEdit, LegProblem, LegRole, LegSource, MortgageDetail, Stored,
@@ -501,7 +502,23 @@ pub fn notice_text(code: &str) -> &'static str {
         "amazon_no_items" => "No order items explain this card line.",
         "amazon_tie" => "Two or more Amazon charges fit these card lines equally, so none is proposed. Commit them by hand.",
         "item_unresolved" => "An item has no category yet. Pick one in the items table, or save an item rule.",
-        "cross_entity_leg" => "An item belongs to another entity. Cross-entity reimbursement is not built yet, so this cannot be committed here; pick this entity for it or leave it.",
+        "cross_entity_leg" => "An item belongs to another entity. Commit writes both halves: this entity's due-from (or due-to) leg and the other entity's category leg.",
+        "inter_entity_unresolved" => "The due-to/due-from accounts between these two entities are not set up. Open Inter-entity accounts for both entities, then preview again.",
+        "cross_entity_many" => "Items belong to more than one other entity. Commit books one other entity per charge; pick one, or this entity, for the rest.",
+        "cross_entity_shape" => "Only a Suggested one-line card purchase, bill or refund can be booked to another entity here.",
+        "cross_entity_self" => "Pick another entity, not this one.",
+        "counterpart_half_pending" => "This entity's half committed, but the other entity's half did not. Reimbursements lists it with a button to write it.",
+        "settled" => "Reimbursement committed in both entities.",
+        "halves_written" => "Missing halves written.",
+        "pair_saved" => "Inter-entity accounts saved.",
+        "pair_created" => "Due-from and due-to accounts are set up for this pair.",
+        "inter_entity_account" => "Pick a receivable for due-from and a payable for due-to.",
+        "settlement_exceeds_claims" => "The payment is more than the open claims between these entities.",
+        "settlement_lines" => "These two bank lines do not pair: they need the same amount and currency within 7 days.",
+        "claims_accounts_differ" => "The claims this payment would pay sit in different due-to/due-from accounts; settle them separately.",
+        "claim_gone" => "A claim this needed is no longer open. Review again.",
+        "claim_posting" | "claim_exceeded" | "claim_not_staged" | "half_claims" | "half_fields" | "half_group" => "The kernel refused the claim rows; nothing was written.",
+        "bad_amount" => "An amount is not positive.",
         "bad_category" => "Pick an expense category of this entity.",
         "bad_entity" => "Pick a registered entity.",
         "bad_pick" => "An item pick was not understood. Reload the group.",
@@ -555,7 +572,7 @@ fn group_href(slug: &str, key: &str, month: Option<&str>) -> String {
     )
 }
 
-fn notice_html(code: Option<&str>) -> String {
+pub fn notice_html(code: Option<&str>) -> String {
     match code {
         Some(code) => {
             let ok = matches!(
@@ -573,6 +590,10 @@ fn notice_html(code: Option<&str>) -> String {
                     | "mortgage_already_linked"
                     | "amazon_imported"
                     | "amazon_rule_saved"
+                    | "settled"
+                    | "halves_written"
+                    | "pair_saved"
+                    | "pair_created"
             );
             format!(
                 "<div class=\"notice{}\">{}</div>",
@@ -779,6 +800,7 @@ pub fn render_group(
     split_picks: &[String],
     mortgage: Option<&MortgageDetail>,
     amazon: Option<&AmazonSection>,
+    cross: Option<&CrossSection>,
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -895,6 +917,9 @@ pub fn render_group(
     }
     if let Some(section) = amazon {
         body.push_str(&amazon_section(slug, month, group, section));
+    }
+    if let Some(section) = cross {
+        body.push_str(&cross_section(slug, month, group, section));
     }
 
     if !slots.is_empty() && group.kind != GroupKind::Reconciled {
@@ -1025,6 +1050,10 @@ pub fn render_group(
                 {
                     picks.push_str("<label><input type=\"checkbox\" name=\"save_default\" value=\"1\"> Remember my picks as ASIN rules</label>");
                 }
+            }
+            if let Some((entity, category)) = cross.and_then(|c| c.belongs) {
+                picks.push_str(&hidden("xe", entity));
+                picks.push_str(&hidden("xc", category));
             }
             body.push_str(&format!(
                 "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}{}{}<button>Commit</button></form>",
@@ -1488,6 +1517,102 @@ pub struct AmazonSection<'a> {
     /// Registered entities: (slug, name).
     pub entities: &'a [(String, String)],
     pub picks: &'a Picks,
+    /// The other entities, for their expense categories (ADR 0013).
+    pub others: &'a [Counterpart],
+}
+
+/// Book a one-line group to another entity (ADR 0013).
+pub struct CrossSection<'a> {
+    pub counterparts: &'a [Counterpart],
+    /// The reviewer's pick: (entity slug, category id).
+    pub belongs: Option<(&'a str, &'a str)>,
+}
+
+/// The "belongs to another entity" picks: xe (slug) and xc (category id).
+pub fn parse_belongs(form: &Form) -> Result<Option<(String, String)>, &'static str> {
+    let entity = form_value(form, "xe");
+    let category = form_value(form, "xc");
+    match (entity.is_empty(), category.is_empty()) {
+        (true, true) => Ok(None),
+        (false, false) if crate::registry::valid_slug(entity) && is_ulid(category) => {
+            Ok(Some((entity.to_string(), category.to_string())))
+        }
+        _ => Err("bad_pick"),
+    }
+}
+
+fn form_value<'f>(form: &'f Form, name: &str) -> &'f str {
+    form.iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.trim())
+        .unwrap_or("")
+}
+
+fn other_categories(others: &[Counterpart], chosen: Option<&str>) -> String {
+    let mut out = String::new();
+    for other in others.iter().filter(|o| !o.categories.is_empty()) {
+        out.push_str(&format!("<optgroup label=\"{}\">", esc(&other.name)));
+        for (id, name) in &other.categories {
+            out.push_str(&option(id, name, chosen == Some(id.as_str())));
+        }
+        out.push_str("</optgroup>");
+    }
+    out
+}
+
+fn cross_section(
+    slug: &str,
+    month: Option<&str>,
+    group: &ReviewGroup,
+    section: &CrossSection,
+) -> String {
+    let mut body = String::from("<section><h2>Belongs to another entity</h2><p class=\"muted\">Book this line to another entity's category. Commit writes two halves: this entity credits the line against its due-from (or due-to) account, and the other entity debits the category against its due-to (or due-from) account. The claim stays open until a reimbursement settles it.</p>");
+    if section.counterparts.is_empty() {
+        body.push_str("<p class=\"muted\">No other entity is registered.</p></section>");
+        return body;
+    }
+    let (chosen_entity, chosen_category) = match section.belongs {
+        Some((e, c)) => (Some(e), Some(c)),
+        None => (None, None),
+    };
+    let mut entities = option("", "(pick one)", chosen_entity.is_none());
+    for other in section.counterparts {
+        entities.push_str(&option(
+            &other.slug,
+            &other.name,
+            chosen_entity == Some(other.slug.as_str()),
+        ));
+    }
+    body.push_str(&format!(
+        "<form method=\"get\" action=\"/e/{}/review/group\" class=\"filters\">{}{}<label><span>Entity</span><select name=\"xe\">{}</select></label><label><span>Its category</span><select name=\"xc\">{}{}</select></label><button>Preview both halves</button></form>",
+        esc(slug),
+        hidden("key", &group.key),
+        hidden("month", month.unwrap_or("")),
+        entities,
+        option("", "(pick one)", chosen_category.is_none()),
+        other_categories(section.counterparts, chosen_category)
+    ));
+    let unresolved: Vec<&str> = section
+        .counterparts
+        .iter()
+        .filter(|c| !c.resolved())
+        .map(|c| c.name.as_str())
+        .collect();
+    if !unresolved.is_empty() {
+        body.push_str(&format!(
+            "<p class=\"warn\">Inter-entity accounts are not set up with: {}. <a href=\"/e/{}/inter-entity\">Inter-entity accounts</a></p>",
+            esc(&unresolved.join(", ")),
+            esc(slug)
+        ));
+    }
+    if section.belongs.is_some() {
+        body.push_str(&format!(
+            "<p><a href=\"{}\">Keep it in this entity</a></p>",
+            group_href(slug, &group.key, month)
+        ));
+    }
+    body.push_str("</section>");
+    body
 }
 
 /// The most items one group's form may name.
@@ -1575,6 +1700,7 @@ fn amazon_section(
         for (id, name) in section.categories {
             categories.push_str(&option(id, name, chosen_category == Some(id.as_str())));
         }
+        categories.push_str(&other_categories(section.others, chosen_category));
         let mut entities = String::new();
         let mut listed = false;
         for (entity_slug, name) in section.entities {

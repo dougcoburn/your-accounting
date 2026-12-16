@@ -13,6 +13,7 @@
 //! It does not repair rows and it does not clear a freeze.
 
 mod chain;
+mod claims;
 mod contexts;
 mod correction;
 mod doctor;
@@ -28,6 +29,10 @@ mod validator;
 pub use chain::{
     date_gap, days_apart, is_adjacent, AccountChain, AccountIssue, ChainStatement, CoverageGap,
     DerivedOpening, IssueSync, NextStatement, StatementMovement, ADJACENT_DAYS,
+};
+pub use claims::{
+    claim_facts, ClaimFacts, ClaimRow, ClaimSettlementKind, ClaimSettlementRow, HalfFact, HalfLine,
+    NewClaimSettlement, NewObligation,
 };
 pub use contexts::{
     evidence_bytes, evidence_documents, hint_join, hint_leg_facts, match_observations,

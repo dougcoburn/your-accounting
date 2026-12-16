@@ -5,15 +5,16 @@
 //! `stage_changeset` and commits itself.
 
 use accounting_kernel::v2::{
-    is_ulid, Code, DraftGroup, Error, GroupMember, Kernel, NewEvent, NewPosting,
-    ParticipantPayload, ParticipantPayloads, ReconcileGroup, Side, Transaction,
-    OBSERVATION_IMPORT_ID,
+    is_ulid, ClaimSettlementKind, Code, CounterpartExpectation, DraftGroup, Error, GroupMember,
+    Kernel, NewClaimSettlement, NewEvent, NewObligation, NewPosting, ParticipantPayload,
+    ParticipantPayloads, ReconcileGroup, Side, Transaction, OBSERVATION_IMPORT_ID,
 };
 
 use crate::v2::contract::{self, fault};
 use crate::v2::expand::refund_within_cap;
 use crate::v2::model::{
-    ChangeSet, PlanState, PlannedGroup, PlannedMember, PlannedPosting, RecipeFault,
+    ChangeSet, HalfClaims, PlanState, PlannedGroup, PlannedHalf, PlannedMember, PlannedPosting,
+    RecipeFault,
 };
 use crate::v2::participant::{RefundLink, PARTICIPANT_ID};
 
@@ -77,6 +78,7 @@ pub fn stage_changeset(tx: &mut Transaction<'_>, set: &ChangeSet) -> Result<Appl
         return Err(fault_to_error(fault("shape")));
     }
     check_groups(tx, set)?;
+    check_half(set)?;
     if !tx.recipe_is_registered(set.recipe_id, set.recipe_version)? {
         tx.register_recipe(set.recipe_id, set.recipe_version)?;
     }
@@ -183,6 +185,47 @@ fn check_groups(tx: &Transaction<'_>, set: &ChangeSet) -> Result<(), Error> {
     Ok(())
 }
 
+/// A half is one reconciled group with the cross-entity fields set and at
+/// least one party line. Settle names party lines of that group.
+fn check_half(set: &ChangeSet) -> Result<(), Error> {
+    let Some(half) = &set.half else {
+        return Ok(());
+    };
+    let shape =
+        |token| Err(Error::new(Code::InvalidShape, &["ADR 0004"], vec![]).with_token(token));
+    if set.groups.len() != 1 || set.groups[0].state != PlanState::Reconcile {
+        return shape("half_group");
+    }
+    if !contract::instance_fields_ok(
+        Some(half.recipe_instance_id.as_str()),
+        Some(half.counterpart_entity_id.as_str()),
+        half.expectations.len(),
+    ) || !is_ulid(&half.recipe_instance_id)
+        || !is_ulid(&half.counterpart_entity_id)
+        || half.expectations.iter().any(|(_, amount)| *amount <= 0)
+    {
+        return shape("half_fields");
+    }
+    let postings = &set.groups[0].postings;
+    let party = |index: usize| {
+        postings
+            .get(index)
+            .is_some_and(|posting| posting.party_id.as_deref().is_some_and(is_ulid))
+    };
+    match &half.claims {
+        HalfClaims::Open if !(0..postings.len()).any(party) => shape("half_claims"),
+        HalfClaims::Settle(rows)
+            if rows.is_empty()
+                || rows
+                    .iter()
+                    .any(|row| !party(row.line_index) || row.amount_minor <= 0) =>
+        {
+            shape("half_claims")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn settlement_instance(tx: &mut Transaction<'_>, set: &ChangeSet) -> Result<Option<String>, Error> {
     if set.recipe_id != contract::PAYCHECK {
         if set.settlement_instance_id.is_some() {
@@ -230,7 +273,7 @@ fn write_group(
                     currency: posting.currency.clone(),
                     side: posting.side,
                     amount_minor: posting.amount_minor,
-                    party_id: None,
+                    party_id: posting.party_id.clone(),
                 });
             }
             let event_payloads = payloads(tx, group)?;
@@ -242,18 +285,38 @@ fn write_group(
                     effective_date: group.effective_date.clone(),
                     description: group.description.clone(),
                     postings,
-                    recipe_instance_id: None,
-                    counterpart_entity_id: None,
-                    expectations: Vec::new(),
+                    recipe_instance_id: set.half.as_ref().map(|h| h.recipe_instance_id.clone()),
+                    counterpart_entity_id: set
+                        .half
+                        .as_ref()
+                        .map(|h| h.counterpart_entity_id.clone()),
+                    expectations: set
+                        .half
+                        .as_ref()
+                        .map(|h| {
+                            h.expectations
+                                .iter()
+                                .map(|(currency, amount)| CounterpartExpectation {
+                                    currency: currency.clone(),
+                                    expected_amount_minor: *amount,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
                 event_payloads,
             )?;
+            if let Some(half) = &set.half {
+                stage_claims(tx, half, group, &posting_ids)?;
+            }
             let id = tx.reconcile_group(ReconcileGroup {
                 group_id: None,
                 id: None,
                 recipe_id: set.recipe_id.to_string(),
                 recipe_version: set.recipe_version.to_string(),
-                recipe_instance_id: instance.map(str::to_string),
+                recipe_instance_id: instance
+                    .map(str::to_string)
+                    .or_else(|| set.half.as_ref().map(|h| h.recipe_instance_id.clone())),
                 posting_ids,
             })?;
             (id, Some(event_id), "reconciled")
@@ -266,6 +329,40 @@ fn write_group(
         state,
         event_id,
     })
+}
+
+/// Open a claim on each party line, or pay the claims the half names
+/// (ADR 0013 section 4, INV-021).
+fn stage_claims(
+    tx: &mut Transaction<'_>,
+    half: &PlannedHalf,
+    group: &PlannedGroup,
+    posting_ids: &[String],
+) -> Result<(), Error> {
+    match &half.claims {
+        HalfClaims::Open => {
+            for (posting, id) in group.postings.iter().zip(posting_ids) {
+                if posting.party_id.is_some() {
+                    tx.open_obligation(NewObligation {
+                        id: None,
+                        posting_id: id.clone(),
+                    })?;
+                }
+            }
+        }
+        HalfClaims::Settle(rows) => {
+            for row in rows {
+                tx.settle_obligation(NewClaimSettlement {
+                    id: None,
+                    obligation_id: row.obligation_id.clone(),
+                    posting_id: posting_ids[row.line_index].clone(),
+                    kind: ClaimSettlementKind::Payment,
+                    amount_minor: row.amount_minor,
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn members(group: &PlannedGroup) -> Result<Vec<GroupMember>, Error> {
