@@ -17,7 +17,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use accounting_kernel::v2::{hint_join, review_gate_facts, Severity, HINT_JOIN_WINDOW_DAYS};
+use accounting_kernel::v2::{
+    hint_join, hint_leg_facts, review_command_facts, review_gate_facts, Severity,
+    HINT_JOIN_WINDOW_DAYS,
+};
 use accounting_recipes::v2::PAYCHECK;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -493,6 +496,16 @@ pub struct GroupFact {
     pub members: Vec<String>,
 }
 
+/// How a Monarch split compares with the recipe's legs on the same statement
+/// line: the committed group's debit lines, else a linked mortgage statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitRecipe {
+    Agrees,
+    Mismatch,
+    /// Not committed and no statement evidence: nothing to confirm yet.
+    NoRecipe,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntityFacts {
     pub slug: String,
@@ -506,6 +519,9 @@ pub struct EntityFacts {
     pub ties: Vec<(Vec<String>, Vec<String>)>,
     /// (hint observation ids, statement observation id) per split hint.
     pub splits: Vec<(Vec<String>, String)>,
+    /// Per split hint statement line: does the Monarch split agree with the
+    /// recipe's legs (slice 11)? The verdict only, never the amounts.
+    pub split_recipe: Vec<(String, SplitRecipe)>,
     pub groups: Vec<GroupFact>,
     /// Doctor findings of severity bugcheck or import.
     pub doctor_failing: i64,
@@ -902,8 +918,14 @@ fn g0_correspondence(
     let (mut matched, mut unmatched_monarch, mut expected_unmatched) = (0, 0, 0);
     let (mut unmatched_statement, mut ambiguous, mut ambiguous_ok) = (0, 0, 0);
     let (mut split_lines, mut split_rows) = (0, 0);
+    let (mut recipe_agree, mut recipe_mismatch, mut recipe_none) = (0, 0, 0);
     let mut actual_splits: Vec<(Option<&str>, Vec<String>)> = Vec::new();
     for entity in &input.entities {
+        let verdicts: BTreeMap<&str, SplitRecipe> = entity
+            .split_recipe
+            .iter()
+            .map(|(id, verdict)| (id.as_str(), *verdict))
+            .collect();
         matched += entity.joined.iter().filter(|(h, _)| in_scope(h)).count();
         // A split hint is one matched statement line, however many rows it has.
         for (hints, statement) in &entity.splits {
@@ -923,6 +945,15 @@ fn g0_correspondence(
                 (1, Some(id)) => Some(*id),
                 _ => None,
             };
+            // Slice 11: the Monarch split only confirms the recipe's legs.
+            match verdicts.get(statement.as_str()) {
+                Some(SplitRecipe::Agrees) => recipe_agree += 1,
+                Some(SplitRecipe::Mismatch) => {
+                    recipe_mismatch += 1;
+                    gate.fail(group.unwrap_or("-"), "split_recipe_mismatch");
+                }
+                _ => recipe_none += 1,
+            }
             actual_splits.push((group, refs));
         }
         for hint in entity.unjoined_hints.iter().filter(|h| in_scope(h)) {
@@ -1023,6 +1054,9 @@ fn g0_correspondence(
     gate.count("split_lines", split_lines);
     gate.count("split_rows", split_rows);
     gate.count("split_mismatch", split_mismatch);
+    gate.count("split_recipe_agree", recipe_agree);
+    gate.count("split_recipe_mismatch", recipe_mismatch);
+    gate.count("split_recipe_none", recipe_none);
     gate.done()
 }
 
@@ -1716,6 +1750,7 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
                     )
                 })
                 .collect(),
+            split_recipe: split_recipe_facts(&kernel, &parts.facts, &join)?,
             ties: join
                 .ambiguous
                 .iter()
@@ -1747,6 +1782,84 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
         month: month.to_string(),
         entities,
     })
+}
+
+/// Slice 11: for each split hint, does the Monarch split agree with the
+/// recipe's legs on that statement line? The recipe's legs are the debit
+/// lines of the reconciled group that holds the line, else the legs of a
+/// mortgage statement linked to it. Amounts are compared here and dropped:
+/// the verdict alone goes into the gate input.
+fn split_recipe_facts(
+    kernel: &accounting_kernel::v2::Kernel,
+    facts: &accounting_kernel::v2::WorklistFacts,
+    join: &accounting_kernel::v2::HintJoin,
+) -> Result<Vec<(String, SplitRecipe)>, AppError> {
+    if join.split.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hint_ids: Vec<String> = join
+        .split
+        .iter()
+        .flat_map(|s| s.hint_observation_ids.iter().cloned())
+        .collect();
+    let hint_amounts: BTreeMap<String, i64> = hint_leg_facts(kernel, &hint_ids)?
+        .into_iter()
+        .map(|fact| (fact.id, fact.amount_minor))
+        .collect();
+    let (stored, _) = crate::mortgage::stored(kernel)?;
+    let mut evidence: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for item in &stored {
+        let legs = crate::mortgage::evidence_legs(&item.statement, &Default::default());
+        for id in &item.observation_ids {
+            evidence.insert(id.as_str(), legs.iter().map(|l| l.amount_minor).collect());
+        }
+    }
+    let group_of: BTreeMap<&str, &str> = facts
+        .reconciled_links
+        .iter()
+        .map(|link| (link.observation_id.as_str(), link.group_id.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    for split in &join.split {
+        let statement = split.statement_observation_id.as_str();
+        let monarch: Vec<i64> = split
+            .hint_observation_ids
+            .iter()
+            .filter_map(|id| hint_amounts.get(id).copied())
+            .collect();
+        let recipe: Option<Vec<i64>> = match group_of.get(statement) {
+            Some(group) => {
+                let command = review_command_facts(kernel, &[statement.to_string()], &[])?;
+                Some(
+                    command
+                        .events
+                        .iter()
+                        .filter(|e| {
+                            !e.superseded
+                                && !e.is_reversal
+                                && e.group_ids.iter().any(|g| g == group)
+                        })
+                        .flat_map(|e| e.lines.iter())
+                        .filter(|line| line.side == "debit")
+                        .map(|line| line.amount_minor)
+                        .collect(),
+                )
+            }
+            None => evidence.get(statement).cloned(),
+        };
+        let verdict = match recipe {
+            None => SplitRecipe::NoRecipe,
+            Some(legs)
+                if monarch.len() == split.hint_observation_ids.len()
+                    && crate::mortgage::split_agrees(&monarch, &legs) =>
+            {
+                SplitRecipe::Agrees
+            }
+            Some(_) => SplitRecipe::Mismatch,
+        };
+        out.push((statement.to_string(), verdict));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2268,5 +2381,29 @@ mod tests {
         assert_eq!(g0.count("unmatched_monarch"), 3);
         assert_eq!(g0.count("unmatched_statement"), 1);
         assert_eq!(g0.count("split_mismatch"), 1);
+    }
+
+    #[test]
+    fn g0_reports_whether_each_split_confirms_the_recipe_legs() {
+        let with = |verdict: SplitRecipe| {
+            let mut input = split_input(true);
+            input.entities[0].split_recipe = vec![("s1".into(), verdict)];
+            evaluate(&split_key(true), &input, None, None)
+        };
+        let agrees = with(SplitRecipe::Agrees);
+        let g0 = agrees.gate("G0");
+        assert_eq!(g0.status, Status::Pass, "{:?}", g0.failures);
+        assert_eq!(g0.count("split_recipe_agree"), 1);
+        assert_eq!(g0.count("split_recipe_mismatch"), 0);
+        let differs = with(SplitRecipe::Mismatch);
+        assert!(differs.gate("G0").fails("g02", "split_recipe_mismatch"));
+        assert_eq!(differs.gate("G0").count("split_recipe_mismatch"), 1);
+        // No recipe legs yet (not committed, no statement): counted, not failed.
+        let none = with(SplitRecipe::NoRecipe);
+        assert_eq!(none.gate("G0").status, Status::Pass);
+        assert_eq!(none.gate("G0").count("split_recipe_none"), 1);
+        // Facts collected before slice 11 carry no verdicts: still none.
+        let old = evaluate(&split_key(true), &split_input(true), None, None);
+        assert_eq!(old.gate("G0").count("split_recipe_none"), 1);
     }
 }

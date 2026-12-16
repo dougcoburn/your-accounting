@@ -987,6 +987,106 @@ pub fn observation_descriptions(
     Ok(out)
 }
 
+/// One stored evidence document of a media type and the observations it is
+/// linked to (sorted, deduplicated). Read the bytes with [evidence_bytes].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceDocument {
+    pub id: String,
+    pub sha256: String,
+    pub filename: Option<String>,
+    pub recorded_at: String,
+    pub observation_ids: Vec<String>,
+}
+
+/// Evidence documents whose media type is media_type, oldest id first, with
+/// the observations each is linked to. A read; nothing is logged.
+pub fn evidence_documents(
+    kernel: &Kernel,
+    media_type: &str,
+) -> Result<Vec<EvidenceDocument>, Error> {
+    let conn = kernel.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, sha256, filename, recorded_at FROM evidence_documents
+             WHERE media_type = ?1 ORDER BY id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([media_type], |row| {
+            Ok(EvidenceDocument {
+                id: row.get(0)?,
+                sha256: row.get(1)?,
+                filename: row.get(2)?,
+                recorded_at: row.get(3)?,
+                observation_ids: Vec::new(),
+            })
+        })
+        .map_err(read_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(read_err)?);
+    }
+    let mut links = conn
+        .prepare(
+            "SELECT DISTINCT observation_id FROM evidence_links
+             WHERE document_id = ?1 AND observation_id IS NOT NULL
+             ORDER BY observation_id",
+        )
+        .map_err(read_err)?;
+    for doc in &mut out {
+        let ids = links
+            .query_map([&doc.id], |row| row.get::<_, String>(0))
+            .map_err(read_err)?;
+        for id in ids {
+            doc.observation_ids.push(id.map_err(read_err)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The stored bytes of one evidence document, checked against its hash.
+/// None when the document id is unknown or its bytes are missing; a hash
+/// mismatch is EvidenceHashMismatch.
+pub fn evidence_bytes(kernel: &Kernel, document_id: &str) -> Result<Option<Vec<u8>>, Error> {
+    use rusqlite::OptionalExtension;
+    if !is_ulid(document_id) {
+        return Ok(None);
+    }
+    let Some(hash) = kernel
+        .connection()
+        .query_row(
+            "SELECT sha256 FROM evidence_documents WHERE id = ?1",
+            [document_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(read_err)?
+    else {
+        return Ok(None);
+    };
+    let dir = kernel
+        .downcast_participant::<ObservationImport>()
+        .map(|import| import.evidence_dir.clone())
+        .ok_or_else(|| {
+            Error::new(
+                Code::UnknownTarget,
+                &["ADR 0011"],
+                vec![PARTICIPANT_ID.to_string()],
+            )
+        })?;
+    let Ok(bytes) = std::fs::read(dir.join(&hash)) else {
+        return Ok(None);
+    };
+    if sha256_hex(&bytes) != hash {
+        return Err(Error::new(
+            Code::EvidenceHashMismatch,
+            &[],
+            vec![document_id.to_string()],
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 fn read_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<MatchObservation> {
     Ok(MatchObservation {
         id: row.get(0)?,
@@ -5117,5 +5217,46 @@ mod tests {
             "tansy outfitters co"
         );
         assert_eq!(normalize_payee("   "), "");
+    }
+
+    #[test]
+    fn evidence_documents_list_by_media_type_with_links_and_bytes() {
+        let tmp = Tmp::new("evidence-read");
+        let mut kernel = open_import(tmp.path());
+        let mut tx = kernel.begin_transaction(Some(0)).expect("begin");
+        let wanted = tx
+            .put_evidence(NewEvidence {
+                bytes: b"synthetic-statement".to_vec(),
+                filename: None,
+                media_type: Some("application/x-synthetic".to_string()),
+            })
+            .expect("put");
+        tx.put_evidence(NewEvidence {
+            bytes: b"other".to_vec(),
+            filename: None,
+            media_type: Some("text/plain".to_string()),
+        })
+        .expect("put other");
+        tx.commit().expect("commit");
+        let docs = evidence_documents(&kernel, "application/x-synthetic").expect("docs");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, wanted.document_id);
+        assert!(docs[0].observation_ids.is_empty());
+        assert_eq!(
+            evidence_bytes(&kernel, &wanted.document_id).expect("bytes"),
+            Some(b"synthetic-statement".to_vec())
+        );
+        assert_eq!(
+            evidence_bytes(&kernel, "01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("unknown"),
+            None
+        );
+        std::fs::write(tmp.path().join("evidence").join(&wanted.hash), b"tampered")
+            .expect("tamper");
+        assert_eq!(
+            evidence_bytes(&kernel, &wanted.document_id)
+                .unwrap_err()
+                .code,
+            Code::EvidenceHashMismatch
+        );
     }
 }

@@ -1,0 +1,15 @@
+Bramble Mortgage Servicing (fictional servicer, synthetic fixture)
+Account Holder: Rowan Example
+Loan ending in 5562
+Payment Received On: 2025-10-03
+
+Payment Breakdown
+Principal: 401.17
+Interest: 1,109.83
+Escrow: 389.00
+Late Charge: 45.00
+Total Payment: 1,945.00
+
+Escrow Breakdown
+Property Tax: 260.00
+Hazard Insurance: 129.00

@@ -1,0 +1,21 @@
+Juniper Home Loans (fictional servicer, synthetic fixture)
+Mortgage Statement
+Borrower: Casey Sample
+Loan Number: ******7310
+Statement Date: 12/15/2025
+Payment Date: 12/01/2025
+
+Explanation of Payment Received
+  Principal                              $618.99
+  Interest                             $1,381.51
+  Escrow (Taxes and Insurance)           $449.50
+  Fees and Charges                         $0.00
+  Total Payment Received               $2,450.00
+
+Escrow Detail
+  County Property Taxes                  $301.25
+  Homeowners Insurance                   $148.25
+
+Escrow Disbursements
+  12/10/2025  County Property Taxes    $1,205.00
+  12/12/2025  Homeowners Insurance       $842.00

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use accounting_kernel::v2::Side;
 
 use crate::v2::contract::{
-    self, fault, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, RECURRING_BILL, REFUND, TRANSFER,
+    self, fault, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, MORTGAGE_PAYMENT, RECURRING_BILL,
+    REFUND, TRANSFER,
 };
 use crate::v2::model::{
     postings_balance, ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedPosting,
@@ -210,6 +211,113 @@ pub fn expand_recurring_bill_split(
     }
     split_outflow(RECURRING_BILL, leg, parts, &leg.account_kind)
 }
+
+/// One debit line of a mortgage payment: principal (the loan's liability
+/// ledger), interest, escrow or a late fee, or a leg the reviewer added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MortgagePart {
+    pub ledger_account_id: String,
+    pub amount_minor: i64,
+}
+
+/// A mortgage payment: one debit per part, one cash credit. The parts must
+/// sum exactly to the outflow (integer cents), else unbalanced.
+pub fn expand_mortgage_payment(
+    leg: &Leg,
+    parts: &[MortgagePart],
+) -> Result<ChangeSet, RecipeFault> {
+    if leg.direction != "outflow" || !cash_like(&leg.account_kind) || !transparent(leg) {
+        return Err(fault("shape"));
+    }
+    if parts.is_empty() {
+        return Err(fault("shape"));
+    }
+    let total = parts
+        .iter()
+        .try_fold(0i64, |sum, part| sum.checked_add(part.amount_minor))
+        .ok_or_else(|| fault("shape"))?;
+    if total != leg.amount_minor {
+        return Err(fault("unbalanced"));
+    }
+    let mut postings = Vec::with_capacity(parts.len() + 1);
+    for part in parts {
+        postings.push(posting(
+            &part.ledger_account_id,
+            &leg.currency,
+            Side::Debit,
+            part.amount_minor,
+        )?);
+    }
+    postings.push(posting(
+        &leg.ledger_account_id,
+        &leg.currency,
+        Side::Credit,
+        leg.amount_minor,
+    )?);
+    single(MORTGAGE_PAYMENT, leg, postings, parts.len(), None)
+}
+
+/// One disbursement the servicer paid out of escrow: debit an expense, credit
+/// the escrow asset. It is its own journal entry, dated when it was paid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscrowDisbursementPart {
+    pub date: String,
+    pub expense_account_id: String,
+    pub escrow_account_id: String,
+    pub currency: String,
+    pub amount_minor: i64,
+}
+
+/// Add one balanced journal entry per escrow disbursement to a mortgage
+/// payment's change set, so they commit atomically with it. The payment's own
+/// legs are untouched. An empty list returns the set as it was. Pure.
+pub fn add_escrow_disbursements(
+    mut set: ChangeSet,
+    items: &[EscrowDisbursementPart],
+) -> Result<ChangeSet, RecipeFault> {
+    if set.recipe_id != MORTGAGE_PAYMENT {
+        return Err(fault("shape"));
+    }
+    for item in items {
+        if item.date.len() != 10
+            || item.expense_account_id == item.escrow_account_id
+            || item.amount_minor <= 0
+        {
+            return Err(fault("shape"));
+        }
+        let postings = vec![
+            posting(
+                &item.expense_account_id,
+                &item.currency,
+                Side::Debit,
+                item.amount_minor,
+            )?,
+            posting(
+                &item.escrow_account_id,
+                &item.currency,
+                Side::Credit,
+                item.amount_minor,
+            )?,
+        ];
+        if !postings_balance(&postings) {
+            return Err(fault("unbalanced"));
+        }
+        set.groups.push(PlannedGroup {
+            role: ESCROW_DISBURSEMENT_ROLE.to_string(),
+            state: PlanState::Reconcile,
+            effective_date: item.date.clone(),
+            description: ESCROW_DISBURSEMENT_ROLE.to_string(),
+            postings,
+            links: Vec::new(),
+            refund: None,
+            members: Vec::new(),
+        });
+    }
+    Ok(set)
+}
+
+/// Role and description of a disbursement group inside a mortgage change set.
+pub const ESCROW_DISBURSEMENT_ROLE: &str = "escrow_disbursement";
 
 fn split_outflow(
     code: &'static str,
@@ -689,5 +797,113 @@ mod tests {
             expand_card_purchase_split(&cash, &[part("a", 4_000), part("b", 5_000)]).unwrap_err(),
             fault("shape")
         );
+    }
+
+    #[test]
+    fn a_mortgage_payment_posts_one_debit_per_leg_and_must_balance() {
+        let cash = leg("o1", "chk", "checking", "outflow", 245_000, "2025-10-01");
+        let parts = [
+            MortgagePart {
+                ledger_account_id: "loan".into(),
+                amount_minor: 61_240,
+            },
+            MortgagePart {
+                ledger_account_id: "interest".into(),
+                amount_minor: 138_810,
+            },
+            MortgagePart {
+                ledger_account_id: "escrow".into(),
+                amount_minor: 44_950,
+            },
+        ];
+        let set = expand_mortgage_payment(&cash, &parts).expect("mortgage");
+        assert_eq!(set.recipe_id, MORTGAGE_PAYMENT);
+        let group = &set.groups[0];
+        assert_eq!(group.postings.len(), 4);
+        assert_eq!(group.links[0].line_index, 3);
+        assert_eq!(group.postings[3].side, Side::Credit);
+        assert_eq!(group.postings[3].ledger_account_id, "ledger-chk");
+        let short = &parts[..2];
+        assert_eq!(
+            expand_mortgage_payment(&cash, short).unwrap_err().code,
+            "unbalanced"
+        );
+        assert_eq!(
+            expand_mortgage_payment(&cash, &[]).unwrap_err().code,
+            "shape"
+        );
+        let card = leg(
+            "o2",
+            "card",
+            "credit_card",
+            "outflow",
+            245_000,
+            "2025-10-01",
+        );
+        assert_eq!(
+            expand_mortgage_payment(&card, &parts).unwrap_err().code,
+            "shape"
+        );
+    }
+
+    #[test]
+    fn escrow_disbursements_are_their_own_balanced_entries_on_the_payment_set() {
+        let cash = leg("o1", "chk", "checking", "outflow", 245_000, "2025-10-01");
+        let parts = [
+            MortgagePart {
+                ledger_account_id: "loan".into(),
+                amount_minor: 200_050,
+            },
+            MortgagePart {
+                ledger_account_id: "interest".into(),
+                amount_minor: 44_950,
+            },
+        ];
+        let base = expand_mortgage_payment(&cash, &parts).expect("mortgage");
+        let item = |amount: i64, expense: &str| EscrowDisbursementPart {
+            date: "2025-10-15".into(),
+            expense_account_id: expense.into(),
+            escrow_account_id: "escrow".into(),
+            currency: "USD".into(),
+            amount_minor: amount,
+        };
+        assert_eq!(
+            add_escrow_disbursements(base.clone(), &[]).unwrap(),
+            base,
+            "no disbursements changes nothing"
+        );
+        let set = add_escrow_disbursements(
+            base.clone(),
+            &[item(120_000, "tax"), item(80_000, "hazard")],
+        )
+        .expect("disbursements");
+        assert_eq!(set.groups.len(), 3);
+        assert_eq!(set.groups[0], base.groups[0], "payment legs are untouched");
+        for group in &set.groups[1..] {
+            assert_eq!(group.postings.len(), 2);
+            assert!(group.links.is_empty());
+            assert_eq!(group.effective_date, "2025-10-15");
+            assert!(postings_balance(&group.postings));
+            assert_eq!(group.postings[1].side, Side::Credit);
+            assert_eq!(group.postings[1].ledger_account_id, "escrow");
+        }
+        assert_eq!(set.groups[1].postings[0].ledger_account_id, "tax");
+        assert_eq!(set.groups[2].postings[0].ledger_account_id, "hazard");
+        for bad in [
+            item(0, "tax"),
+            item(-5, "tax"),
+            item(100, "escrow"),
+            EscrowDisbursementPart {
+                date: "soon".into(),
+                ..item(100, "tax")
+            },
+        ] {
+            assert_eq!(
+                add_escrow_disbursements(base.clone(), &[bad])
+                    .unwrap_err()
+                    .code,
+                "shape"
+            );
+        }
     }
 }

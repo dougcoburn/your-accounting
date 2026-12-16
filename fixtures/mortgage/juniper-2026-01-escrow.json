@@ -1,0 +1,21 @@
+{
+  "_synthetic": true,
+  "format": "ya-mortgage-statement/1",
+  "servicer": "Juniper Home Loans (fictional)",
+  "loan_last4": "7310",
+  "payment_date": "2026-01-01",
+  "currency": "USD",
+  "total": "2450.00",
+  "principal": "622.20",
+  "interest": "1378.30",
+  "escrow": "449.50",
+  "escrow_detail": [
+    { "label": "County Property Taxes", "amount": "301.25" },
+    { "label": "Homeowners Insurance", "amount": "148.25" }
+  ],
+  "escrow_disbursements": [
+    { "date": "2025-12-10", "label": "County Property Taxes", "amount": "1205.00" },
+    { "date": "2025-12-12", "label": "Homeowners Insurance", "amount": "842.00" },
+    { "date": "2026-01-09", "label": "Homeowners flood insurance rider", "amount": "90.00" }
+  ]
+}

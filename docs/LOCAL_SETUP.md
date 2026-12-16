@@ -152,6 +152,10 @@ Errors name the file index and the account key. They do not include a descriptio
 
 Open http://127.0.0.1:PORT/e/ENTITY/review?month=2025-10 (or /review?entity=ENTITY&month=2025-10). The page is links and forms only, with no JavaScript. Suggestions show a tier and a Why line. Nothing is written until you click Commit, Commit N in a Commit run, Clear recipe, Add category or Void. Back up local-data before the first real commit.
 
+## Mortgage statements (slice 11)
+
+Open http://127.0.0.1:PORT/e/ENTITY/mortgage to import a mortgage servicer statement (the synthetic ya-mortgage-statement/1 format; see [MORTGAGE_STATEMENTS.md](MORTGAGE_STATEMENTS.md)). Create the loan account (kind Loan, with its last 4) first. The statement is stored as evidence and linked to the one bank debit with the same amount within 5 days; if the bank statement is not imported yet, import it and then the statement file again. On the review page the debit is a mortgage_payment group: principal, interest, escrow and any late fee as legs, each with its source, a per-loan account picker (Save as defaults remembers it for that loan), and a leg editor. The legs must add up to the payment exactly. Escrow defaults to the loan's escrow asset account (an Other asset account with "escrow" in its name); pick an expense for a loan and Save as defaults if you prefer. Payments the statement shows were made out of escrow (property tax, hazard insurance) post as their own entries with the payment: they debit the property tax or hazard insurance expense and credit the escrow asset, once, even if a later statement lists them again. From the command line: `ya import-mortgage-statement --entity ENTITY FILE...`; from an agent: `import_mortgage_statement`.
+
 ## Review gate (slice 9)
 
 ya review-gate checks the books against a counts-only answer key (ya-review-key/1, [recipe-review-loop-plan section 8](design/recipe-review-loop-plan.md)). It reads every entity in the data directory and writes nothing to the books:
@@ -161,6 +165,6 @@ ya review-gate checks the books against a counts-only answer key (ya-review-key/
 ./accounting-core/target/debug/ya review-gate --key KEY --json
 ```
 
-Keep a real key outside this checkout. The output is counts, the key's group ids (such as g04) and a failure class per failing group; it never prints a row ref, amount, description, merchant or account number. Exit status is 0 when every gate passes, 1 when one fails (or on an error), and 2 when G6 or G8 had no baseline.
+For each Monarch split, G0 also compares the split rows with the recipe's legs on that statement line (the committed journal, else a linked mortgage statement): `split_recipe_agree`, `split_recipe_mismatch` (a failure) and `split_recipe_none`. Keep a real key outside this checkout. The output is counts, the key's group ids (such as g04) and a failure class per failing group; it never prints a row ref, amount, description, merchant or account number. Exit status is 0 when every gate passes, 1 when one fails (or on an error), and 2 when G6 or G8 had no baseline.
 
 G6 (idempotence) and G8 (append-only across months) need a baseline from an earlier run. Save one with --baseline-out FILE (counts, event digests and commit-log digests; keep it outside the checkout too). Re-import the same statements and CSV, then run with --after-reimport FILE for G6. Import the next month, then run with --after-next-month FILE for G8. CI runs the gate on the synthetic key in fixtures/review/aligned through cargo test.
