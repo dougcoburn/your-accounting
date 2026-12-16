@@ -163,6 +163,9 @@ impl App {
             (false, ["e", slug, "rules"]) => self.rules_page(slug, &request.query),
             (false, ["e", slug, "mortgage"]) => self.mortgage_page(slug, &request.query),
             (true, ["e", slug, "mortgage"]) => self.mortgage_upload(slug, request),
+            (false, ["e", slug, "amazon"]) => self.amazon_page(slug, &request.query),
+            (true, ["e", slug, "amazon"]) => self.amazon_upload(slug, request),
+            (true, ["e", slug, "amazon", "rules"]) => self.amazon_rule(slug, request),
             (true, ["e", slug, "review", "paycheck-setup"]) => {
                 self.review_paycheck_setup(slug, request)
             }
@@ -560,6 +563,90 @@ business. Each entity gets its own database. You can add more entities later.</p
         )
     }
 
+    // ----- Amazon order evidence (slice 12) -------------------------------
+
+    fn amazon_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        let read = crate::amazon::books(&kernel, &self.hint_feed_ids())?;
+        let summary = crate::amazon::summary(&read);
+        let categories = review::categories(&kernel, "expense")?;
+        drop(kernel);
+        let inputs = crate::amazon::inputs(&self.registry()?, &entity)?;
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Amazon orders",
+                &self.nav(Some(&entity.slug), "review"),
+                &review_page::render_amazon_page(
+                    &entity.slug,
+                    &entity.name,
+                    &summary,
+                    read.files.len(),
+                    &inputs,
+                    &categories,
+                    done.as_deref(),
+                ),
+            ),
+        ))
+    }
+
+    /// Upload Amazon export CSV files (multipart fields "file"), then PRG.
+    fn amazon_upload(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let back = |done: &str| {
+            Response::redirect(&format!(
+                "/e/{}/amazon{}",
+                entity.slug,
+                review_page::back_query(None, &[("done", done)])
+            ))
+        };
+        let files: Vec<Vec<u8>> = request
+            .header("content-type")
+            .and_then(boundary)
+            .and_then(|boundary| parse_multipart(&request.body, &boundary))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|part| part.name == "file" && !part.data.is_empty())
+            .map(|part| part.data)
+            .collect();
+        if files.is_empty() {
+            return Ok(back("amazon_choose"));
+        }
+        Ok(
+            match crate::amazon::import_into(&self.books(), &entity.slug, &files) {
+                Ok(_) => back("amazon_imported"),
+                Err(err) => back(err.code),
+            },
+        )
+    }
+
+    /// Save an Amazon item rule, then PRG.
+    fn amazon_rule(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let result = crate::amazon::save_rule(
+            &self.books(),
+            &entity.slug,
+            field(&form, "kind"),
+            field(&form, "pattern"),
+            field(&form, "entity"),
+            Some(field(&form, "category")),
+        );
+        let done = match result {
+            Ok(_) => "amazon_rule_saved",
+            Err(err) => err.code,
+        };
+        Ok(Response::redirect(&format!(
+            "/e/{}/amazon{}",
+            entity.slug,
+            review_page::back_query(None, &[("done", done)])
+        )))
+    }
+
     // ----- review page (slice 7) ----------------------------------------
     // Thin handlers: review:: does the work, review_page:: renders. Every
     // write is a POST that answers 303 (Post/Redirect/Get).
@@ -644,6 +731,18 @@ business. Each entity gets its own database. You can add more entities later.</p
             &overrides,
             edits.as_deref(),
         )?;
+        let item_picks = review_page::parse_amazon_picks(&q).unwrap_or_default();
+        let amazon = review::amazon_view(
+            &kernel,
+            &self.hint_feed_ids(),
+            &paychecks,
+            group,
+            &item_picks,
+        )?;
+        let amazon_categories = match &amazon {
+            Some(_) => review::categories(&kernel, "expense")?,
+            None => Vec::new(),
+        };
         let (group, slots) = match (&detail, &mortgage) {
             (Some((group, slots)), _) => (group, slots.as_slice()),
             (None, Some((view, _))) => (group, view.slots.as_slice()),
@@ -651,9 +750,9 @@ business. Each entity gets its own database. You can add more entities later.</p
         };
         let category = category.or_else(|| group.category_id.clone());
         let split_picks = review_page::parse_split_picks(&q);
-        let preview = match &mortgage {
-            Some((_, preview)) => preview.clone(),
-            None => review::preview(
+        let preview = match (&mortgage, &amazon) {
+            (Some((_, preview)), _) | (None, Some((_, preview))) => preview.clone(),
+            (None, None) => review::preview(
                 &kernel,
                 &self.hint_feed_ids(),
                 &paychecks,
@@ -687,6 +786,15 @@ business. Each entity gets its own database. You can add more entities later.</p
                     &rule_scopes,
                     &split_picks,
                     mortgage.as_ref().map(|(view, _)| view),
+                    amazon
+                        .as_ref()
+                        .map(|(view, _)| review_page::AmazonSection {
+                            detail: view,
+                            categories: &amazon_categories,
+                            entities: &paychecks.amazon.entities,
+                            picks: &item_picks,
+                        })
+                        .as_ref(),
                     edit_error.or(done.as_deref()),
                 ),
             ),
@@ -733,6 +841,13 @@ business. Each entity gets its own database. You can add more entities later.</p
                 ))
             }
         };
+        let Ok(item_picks) = review_page::parse_amazon_picks(&form) else {
+            return Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[("key", &parsed.key), ("done", "bad_pick")],
+            ));
+        };
         let registry = self.registry()?;
         let remember = review_page::wants_save_default(&form)
             .then_some((&registry, entity.entity_id.as_str()));
@@ -748,6 +863,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                 rules: Some((&registry, entity.entity_id.as_str())),
                 split_categories: Some(&parsed.split),
                 legs: edits.as_deref(),
+                amazon: Some(&item_picks),
             },
             parsed.rev,
         ) {
@@ -773,6 +889,8 @@ business. Each entity gets its own database. You can add more entities later.</p
                 pairs.extend(split.iter().map(|(n, v)| (n.as_str(), v.as_str())));
                 pairs.extend(legs.iter().map(|(n, v)| (n.as_str(), v.as_str())));
                 pairs.extend(picks.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                let item_pairs = review_page::amazon_pairs(&item_picks);
+                pairs.extend(item_pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())));
                 pairs.push(("done", err.code));
                 Ok(Self::review_back_group(&entity.slug, month, &pairs))
             }
@@ -793,6 +911,7 @@ business. Each entity gets its own database. You can add more entities later.</p
             mortgage_defaults: self
                 .registry()?
                 .recipe_defaults(&entity.entity_id, accounting_recipes::v2::MORTGAGE_PAYMENT)?,
+            amazon: crate::amazon::inputs(&self.registry()?, entity)?,
         })
     }
 

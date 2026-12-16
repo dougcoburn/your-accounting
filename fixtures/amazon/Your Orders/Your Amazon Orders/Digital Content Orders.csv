@@ -1,0 +1,4 @@
+# synthetic: invented Amazon export rows for tests
+ASIN,Base Currency Code,Component Type,Fulfilled Date,Marketplace,Order Date,Order ID,Product Name,Publisher,Quantity Ordered,Seller Of Record,Transaction Amount,Extra Synthetic Column
+B0SYNTHEB1,USD,Price Amount,2025-10-15T10:00:00Z,Amazon.com,2025-10-15T10:00:00Z,D01-SYNTH00-0001,Synthetic Ebook,Example Press (synthetic),1,Example Digital Seller (synthetic),9.99,x
+B0SYNTHEB2,USD,Price Amount,2025-10-16T10:00:00Z,Amazon.com,2025-10-16T10:00:00Z,D01-SYNTH00-0002,Free Synthetic Sample,Example Press (synthetic),1,Example Digital Seller (synthetic),0.00,x

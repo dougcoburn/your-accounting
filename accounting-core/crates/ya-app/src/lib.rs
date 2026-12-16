@@ -28,6 +28,7 @@
 //! Nothing here logs statement or paystub text, descriptions, or amounts.
 
 pub mod accounts;
+pub mod amazon; // slice 12
 pub mod correct;
 pub mod error;
 pub mod extractor_map;

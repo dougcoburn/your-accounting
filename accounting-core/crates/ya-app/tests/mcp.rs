@@ -261,6 +261,7 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "map_paystub_label",
             "import_monarch_hints",
             "import_mortgage_statement",
+            "import_amazon_orders",
             "worklist_counts",
         ]
     );
@@ -2169,6 +2170,7 @@ fn ya_mcp_exposes_no_tool_that_suggests_applies_commits_or_voids() {
             "map_paystub_label",
             "import_monarch_hints",
             "import_mortgage_statement",
+            "import_amazon_orders",
             "worklist_counts",
         ]
     );
@@ -2241,6 +2243,7 @@ fn review_commit(dir: &Path, slug: &str, key: &str, category: Option<&str>) {
             rules: None,
             split_categories: None,
             legs: None,
+            amazon: None,
         },
         rev,
     )
@@ -2428,4 +2431,49 @@ fn mcp_imports_a_mortgage_statement_and_links_its_debit() {
     assert!(!text.contains("2450") && !text.contains("612.40"), "{text}");
     let again = mcp.call("import_mortgage_statement", args);
     assert_eq!(again["outcome"], "already_linked");
+}
+
+/// Slice 12: import_amazon_orders stores the unzipped export folder as
+/// evidence and answers with counts only.
+#[test]
+fn mcp_imports_the_amazon_export_folder_with_counts_only() {
+    let tmp = Tmp::new("amazon");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&data).unwrap();
+    let books = setup(&data);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/amazon/Your Orders");
+    for file in [
+        "Your Amazon Orders/Order History.csv",
+        "Your Amazon Orders/Digital Content Orders.csv",
+        "Your Returns & Refunds/Refund Details.csv",
+    ] {
+        let to = root.join("Your Orders").join(file);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(source.join(file), &to).unwrap();
+    }
+    let mut mcp = Mcp::spawn(&data, &[&root], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let folder = root.join("Your Orders");
+    let reply = mcp.call(
+        "import_amazon_orders",
+        json!({ "entity": books.slug, "path": folder.to_str().unwrap() }),
+    );
+    assert_eq!(reply["items"], 11);
+    assert_eq!(reply["charges"], 8);
+    assert_eq!(reply["refunds"], 1);
+    assert_eq!(reply["files"].as_array().unwrap().len(), 3);
+    let text = reply.to_string();
+    for secret in ["B0SYNTH", "900-SYNTH00", "32.39", "Lamp"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    let again = mcp.call(
+        "import_amazon_orders",
+        json!({ "entity": books.slug, "path": folder.to_str().unwrap() }),
+    );
+    assert!(again["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|f| f["new_document"] == false));
 }

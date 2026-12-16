@@ -14,6 +14,9 @@
 //!   servicer statement (ya-mortgage-statement/1) as evidence for its loan and
 //!   link it to its bank debit. Prints the file index, last 4, payment date and
 //!   outcome, never amounts.
+//! - `ya import-amazon-orders --entity <slug> <dir-or-csv>...`: store the
+//!   Amazon order export (the unzipped Your Orders folder or its CSV files)
+//!   as evidence. Prints counts only, never products, order ids or amounts.
 //! - `ya review-gate --key <key.json> [--json] [--baseline-out <file>]
 //!   [--after-reimport <file>] [--after-next-month <file>]`: the slice 9 gate
 //!   against a counts-only `ya-review-key/1` key. Reads the books, never writes
@@ -35,7 +38,7 @@ use ya_app::routing::{import_routed, SectionStatus};
 use ya_app::service::Books;
 use ya_app::web::App;
 
-const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya import-mortgage-statement --entity <slug> <file>... | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
+const USAGE: &str = "usage: ya init | ya serve [--port N] | ya mcp [--root <dir>]... | ya import-statements [--entity <slug>] <pdf-or-json-or-dir>... | ya import-mortgage-statement --entity <slug> <file>... | ya import-amazon-orders --entity <slug> <dir-or-csv>... | ya review-gate --key <key.json> [--json] [--baseline-out <file>] [--after-reimport <file>] [--after-next-month <file>]";
 const DEFAULT_PORT: u16 = 5170;
 
 fn main() -> ExitCode {
@@ -46,6 +49,7 @@ fn main() -> ExitCode {
         Some("mcp") => mcp_cmd(args.collect()),
         Some("import-statements") => import(args.collect()),
         Some("import-mortgage-statement") => import_mortgage(args.collect()),
+        Some("import-amazon-orders") => import_amazon(args.collect()),
         Some("review-gate") => review_gate_cmd(args.collect()),
         _ => {
             eprintln!("{USAGE}");
@@ -163,6 +167,72 @@ fn mcp_cmd(args: Vec<String>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("column=stdio");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn import_amazon(args: Vec<String>) -> ExitCode {
+    let mut entity: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--entity" {
+            entity = iter.next();
+            if entity.is_none() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(1);
+            }
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
+    let Some(entity) = entity.filter(|_| !paths.is_empty()) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    };
+    let mut files = Vec::new();
+    for path in &paths {
+        for file in ya_app::amazon::export_paths(path) {
+            match std::fs::read(&file) {
+                Ok(bytes) => files.push(bytes),
+                Err(_) => {
+                    eprintln!("file={} code=file", files.len() + 1);
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        eprintln!("code=amazon_file no Amazon export files at that path");
+        return ExitCode::from(1);
+    }
+    let books = Books::new(data_dir());
+    match ya_app::amazon::import_into(&books, &entity, &files) {
+        Ok((reports, summary)) => {
+            for (index, report) in reports.iter().enumerate() {
+                println!(
+                    "file={} kind={} rows={} new={}",
+                    index + 1,
+                    report.kind.code(),
+                    report.rows,
+                    report.new_document
+                );
+            }
+            println!(
+                "items={} charges={} matched_charges={} tied_charges={} refunds={} matched_refunds={} bounded={}",
+                summary.items,
+                summary.charges,
+                summary.matched_charges,
+                summary.tied_charges,
+                summary.refunds,
+                summary.matched_refunds,
+                summary.bounded
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
             ExitCode::from(1)
         }
     }

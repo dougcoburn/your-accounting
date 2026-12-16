@@ -143,6 +143,19 @@ impl Registry {
                     OR (scope_kind = 'account' AND length(trim(description_regex)) > 0
                         AND length(description_regex) <= 200)),
                 CHECK ((scope_kind = 'account') = (counter_account_id IS NULL))
+            );
+            CREATE TABLE IF NOT EXISTS amazon_item_rules (
+                id            TEXT PRIMARY KEY CHECK (length(id) = 26),
+                entity_id     TEXT NOT NULL CHECK (length(entity_id) > 0),
+                kind          TEXT NOT NULL CHECK (kind IN
+                                  ('asin', 'product_regex', 'seller', 'department')),
+                pattern       TEXT NOT NULL CHECK (length(trim(pattern)) > 0
+                                  AND length(pattern) <= 200),
+                target_entity TEXT NOT NULL CHECK (length(target_entity) > 0),
+                category_id   TEXT,
+                created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                hits          INTEGER NOT NULL DEFAULT 0 CHECK (hits >= 0),
+                last_used_at  TEXT
             );",
         )
         .map_err(|_| AppError::new("registry", "cannot initialise registry.sqlite"))?;
@@ -302,6 +315,104 @@ impl Registry {
             n += tx
                 .execute(
                     "UPDATE saved_rules SET hits = hits + 1,
+                       last_used_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE entity_id = ?1 AND id = ?2",
+                    params![entity_id, id],
+                )
+                .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)?;
+        Ok(n)
+    }
+
+    /// Saved Amazon item rules of one entity, oldest first (slice 12).
+    pub fn amazon_rules(&self, entity_id: &str) -> Result<Vec<crate::amazon::ItemRule>, AppError> {
+        use crate::amazon::{ItemRule, RuleKind};
+        let fail = |_| AppError::new("registry", "cannot read item rules");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, pattern, target_entity, category_id
+                 FROM amazon_item_rules WHERE entity_id = ?1 ORDER BY created_at, id",
+            )
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map(params![entity_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(fail)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, pattern, entity, category_id) = row.map_err(fail)?;
+            if let Some(kind) = RuleKind::parse(&kind) {
+                out.push(ItemRule {
+                    id,
+                    kind,
+                    pattern,
+                    entity,
+                    category_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Save an item rule, or replace the effect of the same rule (same id:
+    /// same entity, kind and pattern). Returns true when it was new.
+    pub fn insert_amazon_rule(
+        &self,
+        entity_id: &str,
+        rule: &crate::amazon::ItemRule,
+    ) -> Result<bool, AppError> {
+        let fail = |_| AppError::new("registry", "cannot save the item rule");
+        let existed: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM amazon_item_rules WHERE id = ?1",
+                params![rule.id],
+                |row| row.get(0),
+            )
+            .map_err(fail)?;
+        self.conn
+            .execute(
+                "INSERT INTO amazon_item_rules
+                   (id, entity_id, kind, pattern, target_entity, category_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (id) DO UPDATE SET
+                   target_entity = excluded.target_entity,
+                   category_id = excluded.category_id",
+                params![
+                    rule.id,
+                    entity_id,
+                    rule.kind.code(),
+                    rule.pattern.trim(),
+                    rule.entity,
+                    rule.category_id
+                ],
+            )
+            .map_err(fail)?;
+        Ok(!existed)
+    }
+
+    /// Count one hit for each item rule a committed group used.
+    pub fn record_amazon_rule_hits(
+        &self,
+        entity_id: &str,
+        rule_ids: &[String],
+    ) -> Result<usize, AppError> {
+        let fail = |_| AppError::new("registry", "cannot count rule hits");
+        let tx = self.conn.unchecked_transaction().map_err(fail)?;
+        let mut n = 0;
+        for id in rule_ids {
+            n += tx
+                .execute(
+                    "UPDATE amazon_item_rules SET hits = hits + 1,
                        last_used_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                      WHERE entity_id = ?1 AND id = ?2",
                     params![entity_id, id],

@@ -1,0 +1,4 @@
+# synthetic: invented Amazon export rows for tests
+Order ID,Reversal ID,Refund Completion Date,Currency,Refund Amount,Reversal Reason,Status,Disbursement Type,Refund Date,Extra Synthetic Column
+900-SYNTH00-0102,RSYNTH0001,2025-10-26T10:00:00Z,USD,19.44,Customer return,Completed,Original payment method,2025-10-25T10:00:00Z,x
+900-SYNTH00-0101,RSYNTH0002,2025-10-26T10:00:00Z,USD,5.40,Customer return,Completed,Gift card balance,2025-10-25T10:00:00Z,x

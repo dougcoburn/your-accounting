@@ -201,6 +201,7 @@ impl Server {
             "map_paystub_label" => self.map_paystub_label(args),
             "import_monarch_hints" => self.import_monarch_hints(args),
             "import_mortgage_statement" => self.import_mortgage_statement(args),
+            "import_amazon_orders" => self.import_amazon_orders(args),
             "worklist_counts" => self.worklist_counts(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
@@ -579,6 +580,45 @@ impl Server {
                 "unmatched" => "No bank debit matches yet. Import the bank statement, then import this file again to link it.",
                 _ => "Open the review page in ya serve: the debit is a mortgage_payment group with legs from this statement.",
             },
+        }))
+    }
+
+    /// Import the Amazon order export (slice 12) into an entity: a file, or
+    /// the unzipped Your Orders folder. Files are stored as evidence; the
+    /// result is counts only, never products, order ids or amounts.
+    fn import_amazon_orders(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let slug = text(args, "entity")?;
+        let path = text(args, "path")?;
+        let checked = self.roots.check(std::path::Path::new(path))?;
+        let paths = crate::amazon::export_paths(&checked);
+        let mut files = Vec::new();
+        for file in &paths {
+            let file = self.roots.check(file)?;
+            files.push(
+                std::fs::read(&file).map_err(|_| AppError::new("file", "cannot read the file"))?,
+            );
+        }
+        if files.is_empty() {
+            return Err(AppError::new(
+                "amazon_file",
+                "no Amazon export files at that path",
+            ));
+        }
+        let (reports, summary) = crate::amazon::import_into(&self.books, slug, &files)?;
+        Ok(json!({
+            "files": reports.iter().map(|r| json!({
+                "kind": r.kind.code(),
+                "rows": r.rows,
+                "new_document": r.new_document,
+            })).collect::<Vec<_>>(),
+            "items": summary.items,
+            "charges": summary.charges,
+            "matched_charges": summary.matched_charges,
+            "tied_charges": summary.tied_charges,
+            "refunds": summary.refunds,
+            "matched_refunds": summary.matched_refunds,
+            "bounded": summary.bounded,
+            "next_step": "Open the review page in ya serve: matched card lines are amazon_order or amazon_refund groups with a leg per category and entity.",
         }))
     }
 
@@ -1295,6 +1335,21 @@ pub fn tools() -> Value {
                 "properties": {
                     "entity": { "type": "string", "description": "Entity short name." },
                     "path": { "type": "string", "description": "Statement file inside an import root." },
+                },
+                "required": ["entity", "path"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "import_amazon_orders",
+            "title": "Import Amazon order history",
+            "description": "Import the Amazon Request Your Data export into an entity: path is the unzipped Your Orders folder, or one of its files (Your Amazon Orders/Order History.csv, Digital Content Orders.csv, Your Returns & Refunds/Refund Details.csv). Every file is parsed before any is stored; files are stored as evidence and the same file again is not stored twice. Charges are inferred per shipment (Order ID and Ship Date: subtotal + tax + shipping - discounts) and matched to Amazon card lines to the cent within 7 days; ties are never guessed. Results are counts only, never products, order ids or amounts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity short name." },
+                    "path": { "type": "string", "description": "Export folder or CSV file inside an import root." },
                 },
                 "required": ["entity", "path"],
                 "additionalProperties": false,

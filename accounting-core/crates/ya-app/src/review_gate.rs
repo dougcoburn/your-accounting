@@ -284,19 +284,21 @@ fn parse_splits(
 /// actual is the refs of each split hint the books matched. A split the books
 /// found that the key does not declare is undeclared_split (subject: the key
 /// group of its rows, or "-"); a declared split the books did not find is
-/// split_mismatch (subject: its key group).
+/// split_mismatch (subject: its key group). Slice 12: an actual split whose
+/// legs all share category and entity (a uniform split, required false) may
+/// go undeclared: it posts as one leg either way.
 pub fn split_failures<'a>(
     declared: &[(&'a str, Vec<String>)],
-    actual: &[(Option<&'a str>, Vec<String>)],
+    actual: &[(Option<&'a str>, Vec<String>, bool)],
 ) -> Vec<(&'a str, &'static str)> {
     let mut out = Vec::new();
-    for (group, refs) in actual {
-        if !declared.iter().any(|(_, want)| want == refs) {
+    for (group, refs, required) in actual {
+        if *required && !declared.iter().any(|(_, want)| want == refs) {
             out.push((group.unwrap_or("-"), "undeclared_split"));
         }
     }
     for (group, refs) in declared {
-        if !actual.iter().any(|(_, found)| found == refs) {
+        if !actual.iter().any(|(_, found, _)| found == refs) {
             out.push((*group, "split_mismatch"));
         }
     }
@@ -522,6 +524,10 @@ pub struct EntityFacts {
     /// Per split hint statement line: does the Monarch split agree with the
     /// recipe's legs (slice 11)? The verdict only, never the amounts.
     pub split_recipe: Vec<(String, SplitRecipe)>,
+    /// Split hint statement lines whose legs all share category and entity
+    /// (slice 12): Amazon evidence that collapses to one leg, else Monarch
+    /// rows that all name one category. They need not be declared.
+    pub split_uniform: Vec<String>,
     pub groups: Vec<GroupFact>,
     /// Doctor findings of severity bugcheck or import.
     pub doctor_failing: i64,
@@ -919,7 +925,8 @@ fn g0_correspondence(
     let (mut unmatched_statement, mut ambiguous, mut ambiguous_ok) = (0, 0, 0);
     let (mut split_lines, mut split_rows) = (0, 0);
     let (mut recipe_agree, mut recipe_mismatch, mut recipe_none) = (0, 0, 0);
-    let mut actual_splits: Vec<(Option<&str>, Vec<String>)> = Vec::new();
+    let mut split_uniform = 0;
+    let mut actual_splits: Vec<(Option<&str>, Vec<String>, bool)> = Vec::new();
     for entity in &input.entities {
         let verdicts: BTreeMap<&str, SplitRecipe> = entity
             .split_recipe
@@ -954,7 +961,11 @@ fn g0_correspondence(
                 }
                 _ => recipe_none += 1,
             }
-            actual_splits.push((group, refs));
+            let uniform = entity.split_uniform.iter().any(|s| s == statement);
+            if uniform {
+                split_uniform += 1;
+            }
+            actual_splits.push((group, refs, !uniform));
         }
         for hint in entity.unjoined_hints.iter().filter(|h| in_scope(h)) {
             let reference = ref_of(hint);
@@ -1054,6 +1065,7 @@ fn g0_correspondence(
     gate.count("split_lines", split_lines);
     gate.count("split_rows", split_rows);
     gate.count("split_mismatch", split_mismatch);
+    gate.count("split_uniform", split_uniform);
     gate.count("split_recipe_agree", recipe_agree);
     gate.count("split_recipe_mismatch", recipe_mismatch);
     gate.count("split_recipe_none", recipe_none);
@@ -1675,10 +1687,22 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
         .into_iter()
         .collect();
     let mut entities = Vec::new();
-    for entity in books.registry()?.list()? {
+    let registry = books.registry()?;
+    for entity in registry.list()? {
         let (_, mut kernel) = books.entity_kernel(&entity.slug)?;
         let parts = load_parts(&kernel, &hint_ids, None)?;
         let join = hint_join(&kernel, &hint_ids, HINT_JOIN_WINDOW_DAYS)?;
+        // Slice 12: Amazon evidence per card line, in memory only.
+        let amazon = if join.split.is_empty() {
+            BTreeMap::new()
+        } else {
+            crate::amazon::line_facts(
+                &crate::amazon::books(&kernel, &hint_ids)?,
+                &crate::amazon::inputs(&registry, &entity)?,
+            )
+        };
+        let (split_recipe, split_uniform) =
+            split_recipe_facts(&kernel, &parts.facts, &join, &amazon)?;
         let gate = review_gate_facts(&kernel, &hint_ids, month)?;
         let instances: HashMap<&str, Option<String>> = gate
             .groups
@@ -1750,7 +1774,8 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
                     )
                 })
                 .collect(),
-            split_recipe: split_recipe_facts(&kernel, &parts.facts, &join)?,
+            split_recipe,
+            split_uniform,
             ties: join
                 .ambiguous
                 .iter()
@@ -1789,23 +1814,35 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
 /// lines of the reconciled group that holds the line, else the legs of a
 /// mortgage statement linked to it. Amounts are compared here and dropped:
 /// the verdict alone goes into the gate input.
+///
+/// Slice 12: Amazon order evidence on the line outranks the rest, and the
+/// second list names the split lines whose legs all share category and
+/// entity (uniform).
+#[allow(clippy::type_complexity)]
 fn split_recipe_facts(
     kernel: &accounting_kernel::v2::Kernel,
     facts: &accounting_kernel::v2::WorklistFacts,
     join: &accounting_kernel::v2::HintJoin,
-) -> Result<Vec<(String, SplitRecipe)>, AppError> {
+    amazon: &BTreeMap<String, crate::amazon::LineFact>,
+) -> Result<(Vec<(String, SplitRecipe)>, Vec<String>), AppError> {
     if join.split.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let hint_ids: Vec<String> = join
         .split
         .iter()
         .flat_map(|s| s.hint_observation_ids.iter().cloned())
         .collect();
-    let hint_amounts: BTreeMap<String, i64> = hint_leg_facts(kernel, &hint_ids)?
+    let leg_facts = hint_leg_facts(kernel, &hint_ids)?;
+    let hint_categories: BTreeMap<String, String> = leg_facts
+        .iter()
+        .map(|fact| (fact.id.clone(), fact.category.clone()))
+        .collect();
+    let hint_amounts: BTreeMap<String, i64> = leg_facts
         .into_iter()
         .map(|fact| (fact.id, fact.amount_minor))
         .collect();
+    let mut uniform = Vec::new();
     let (stored, _) = crate::mortgage::stored(kernel)?;
     let mut evidence: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
     for item in &stored {
@@ -1827,6 +1864,28 @@ fn split_recipe_facts(
             .iter()
             .filter_map(|id| hint_amounts.get(id).copied())
             .collect();
+        let complete = monarch.len() == split.hint_observation_ids.len();
+        if let Some((items, legs, one_leg)) = amazon.get(statement) {
+            if *one_leg {
+                uniform.push(statement.to_string());
+            }
+            let monarch: Vec<i64> = monarch.iter().map(|a| a.abs()).collect();
+            let verdict = if complete && crate::amazon::monarch_agrees(&monarch, items, legs) {
+                SplitRecipe::Agrees
+            } else {
+                SplitRecipe::Mismatch
+            };
+            out.push((statement.to_string(), verdict));
+            continue;
+        }
+        let categories: BTreeSet<&str> = split
+            .hint_observation_ids
+            .iter()
+            .filter_map(|id| hint_categories.get(id).map(String::as_str))
+            .collect();
+        if complete && categories.len() == 1 && categories.iter().all(|c| !c.trim().is_empty()) {
+            uniform.push(statement.to_string());
+        }
         let recipe: Option<Vec<i64>> = match group_of.get(statement) {
             Some(group) => {
                 let command = review_command_facts(kernel, &[statement.to_string()], &[])?;
@@ -1859,7 +1918,7 @@ fn split_recipe_facts(
         };
         out.push((statement.to_string(), verdict));
     }
-    Ok(out)
+    Ok((out, uniform))
 }
 
 #[cfg(test)]
@@ -2341,17 +2400,53 @@ mod tests {
         let refs = |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(split_failures(
             &[("g02", refs(&[R1, R2]))],
-            &[(Some("g02"), refs(&[R1, R2]))]
+            &[(Some("g02"), refs(&[R1, R2]), true)]
         )
         .is_empty());
         assert_eq!(
-            split_failures(&[], &[(Some("g02"), refs(&[R1, R2]))]),
+            split_failures(&[], &[(Some("g02"), refs(&[R1, R2]), true)]),
             vec![("g02", "undeclared_split")]
         );
         assert_eq!(
-            split_failures(&[("g02", refs(&[R1, R2]))], &[(None, refs(&[R1, R3]))]),
+            split_failures(
+                &[("g02", refs(&[R1, R2]))],
+                &[(None, refs(&[R1, R3]), true)]
+            ),
             vec![("-", "undeclared_split"), ("g02", "split_mismatch")]
         );
+        // A uniform split (every leg shares category and entity) may go
+        // undeclared; declared, it still matches.
+        assert!(split_failures(&[], &[(Some("g02"), refs(&[R1, R2]), false)]).is_empty());
+        assert!(split_failures(
+            &[("g02", refs(&[R1, R2]))],
+            &[(Some("g02"), refs(&[R1, R2]), false)]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn g0_lets_a_uniform_split_go_undeclared() {
+        // Undeclared and not uniform: undeclared_split.
+        let report = evaluate(&split_key(false), &split_input(true), None, None);
+        assert!(report
+            .gate("G0")
+            .failures
+            .iter()
+            .any(|f| f.class == "undeclared_split"));
+        // Every leg shares category and entity: no failure, counted.
+        let mut input = split_input(true);
+        input.entities[0].split_uniform = vec!["s1".into()];
+        let report = evaluate(&split_key(false), &input, None, None);
+        let g0 = report.gate("G0");
+        assert!(
+            g0.failures.iter().all(|f| f.class != "undeclared_split"),
+            "{:?}",
+            g0.failures
+        );
+        assert_eq!(g0.count("split_uniform"), 1);
+        // Declared anyway, it still matches.
+        let report = evaluate(&split_key(true), &input, None, None);
+        assert_eq!(report.gate("G0").count("split_mismatch"), 0);
     }
 
     #[test]
