@@ -263,6 +263,8 @@ fn stdio_end_to_end_scan_create_import_dedupe() {
             "import_mortgage_statement",
             "import_amazon_orders",
             "worklist_counts",
+            "list_reimbursements",
+            "set_inter_entity_accounts",
         ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
@@ -2172,6 +2174,8 @@ fn ya_mcp_exposes_no_tool_that_suggests_applies_commits_or_voids() {
             "import_mortgage_statement",
             "import_amazon_orders",
             "worklist_counts",
+            "list_reimbursements",
+            "set_inter_entity_accounts",
         ]
     );
     for tool in &tools {
@@ -2244,6 +2248,7 @@ fn review_commit(dir: &Path, slug: &str, key: &str, category: Option<&str>) {
             split_categories: None,
             legs: None,
             amazon: None,
+            belongs: None,
         },
         rev,
     )
@@ -2476,4 +2481,42 @@ fn mcp_imports_the_amazon_export_folder_with_counts_only() {
         .unwrap()
         .iter()
         .all(|f| f["new_document"] == false));
+}
+
+/// ADR 0013: inter-entity accounts are set per entity pair over MCP, and
+/// list_reimbursements answers with counts and states only.
+#[test]
+fn mcp_sets_inter_entity_accounts_and_lists_reimbursement_counts() {
+    let tmp = Tmp::new("reimburse");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let books = ya_app::service::Books::new(data.clone());
+    let mut registry = books.registry().unwrap();
+    registry.create_entity("Household").unwrap();
+    registry.create_entity("Sidecar").unwrap();
+    drop(registry);
+    let mut mcp = Mcp::spawn(&data, &[], &[]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let before = mcp.call("list_reimbursements", json!({ "entity": "household" }));
+    assert_eq!(before["pairs"][0]["due_from"], "missing");
+    assert_eq!(
+        mcp.call_err(
+            "set_inter_entity_accounts",
+            json!({ "entity": "household", "counterpart": "sidecar" })
+        ),
+        "arguments"
+    );
+    let made = mcp.call(
+        "set_inter_entity_accounts",
+        json!({ "entity": "household", "counterpart": "sidecar", "create": true }),
+    );
+    assert_eq!(made["created_accounts"], 2);
+    let after = mcp.call("list_reimbursements", json!({ "entity": "household" }));
+    assert_eq!(after["pairs"][0]["counterpart"], "sidecar");
+    assert_eq!(after["pairs"][0]["due_from"], "saved");
+    assert_eq!(after["pairs"][0]["due_to"], "saved");
+    assert_eq!(after["open_receivable"], 0);
+    assert_eq!(after["findings"], json!([]));
+    let (ok, _, _) = mcp.finish();
+    assert!(ok);
 }

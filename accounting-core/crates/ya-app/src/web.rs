@@ -166,6 +166,19 @@ impl App {
             (false, ["e", slug, "amazon"]) => self.amazon_page(slug, &request.query),
             (true, ["e", slug, "amazon"]) => self.amazon_upload(slug, request),
             (true, ["e", slug, "amazon", "rules"]) => self.amazon_rule(slug, request),
+            (false, ["e", slug, "reimbursements"]) => {
+                self.reimbursements_page(slug, &request.query)
+            }
+            (true, ["e", slug, "reimbursements", "halves"]) => self.reimbursements_halves(slug),
+            (false, ["e", slug, "reimbursements", "settle"]) => {
+                self.settlement_page(slug, &request.query)
+            }
+            (true, ["e", slug, "reimbursements", "settle"]) => {
+                self.settlement_commit(slug, request)
+            }
+            (false, ["e", slug, "inter-entity"]) => self.pairs_page(slug, &request.query),
+            (true, ["e", slug, "inter-entity"]) => self.pairs_save(slug, request),
+            (true, ["e", slug, "inter-entity", "create"]) => self.pairs_create(slug, request),
             (true, ["e", slug, "review", "paycheck-setup"]) => {
                 self.review_paycheck_setup(slug, request)
             }
@@ -261,6 +274,15 @@ impl App {
                 "<a href=\"/e/{}/review\"{}>Review</a>",
                 esc(slug),
                 if tab == "review" { " class=\"on\"" } else { "" }
+            ));
+            out.push_str(&format!(
+                "<a href=\"/e/{}/reimbursements\"{}>Reimbursements</a>",
+                esc(slug),
+                if tab == "reimbursements" {
+                    " class=\"on\""
+                } else {
+                    ""
+                }
             ));
         }
         if !entities.is_empty() {
@@ -743,6 +765,18 @@ business. Each entity gets its own database. You can add more entities later.</p
             Some(_) => review::categories(&kernel, "expense")?,
             None => Vec::new(),
         };
+        let belongs = review_page::parse_belongs(&q).ok().flatten();
+        let belongs_ref = belongs.as_ref().map(|(e, c)| (e.as_str(), c.as_str()));
+        let cross_preview = match belongs_ref {
+            Some(pick) if review::cross_eligible(group) => Some(review::cross_view(
+                &kernel,
+                &self.hint_feed_ids(),
+                &paychecks,
+                group,
+                pick,
+            )?),
+            _ => None,
+        };
         let (group, slots) = match (&detail, &mortgage) {
             (Some((group, slots)), _) => (group, slots.as_slice()),
             (None, Some((view, _))) => (group, view.slots.as_slice()),
@@ -752,6 +786,7 @@ business. Each entity gets its own database. You can add more entities later.</p
         let split_picks = review_page::parse_split_picks(&q);
         let preview = match (&mortgage, &amazon) {
             (Some((_, preview)), _) | (None, Some((_, preview))) => preview.clone(),
+            (None, None) if cross_preview.is_some() => cross_preview.clone().expect("some"),
             (None, None) => review::preview(
                 &kernel,
                 &self.hint_feed_ids(),
@@ -793,6 +828,13 @@ business. Each entity gets its own database. You can add more entities later.</p
                             categories: &amazon_categories,
                             entities: &paychecks.amazon.entities,
                             picks: &item_picks,
+                            others: &paychecks.cross.counterparts,
+                        })
+                        .as_ref(),
+                    review::cross_eligible(group)
+                        .then_some(review_page::CrossSection {
+                            counterparts: &paychecks.cross.counterparts,
+                            belongs: belongs_ref,
                         })
                         .as_ref(),
                     edit_error.or(done.as_deref()),
@@ -848,6 +890,13 @@ business. Each entity gets its own database. You can add more entities later.</p
                 &[("key", &parsed.key), ("done", "bad_pick")],
             ));
         };
+        let Ok(belongs) = review_page::parse_belongs(&form) else {
+            return Ok(Self::review_back_group(
+                &entity.slug,
+                month,
+                &[("key", &parsed.key), ("done", "bad_pick")],
+            ));
+        };
         let registry = self.registry()?;
         let remember = review_page::wants_save_default(&form)
             .then_some((&registry, entity.entity_id.as_str()));
@@ -864,6 +913,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                 split_categories: Some(&parsed.split),
                 legs: edits.as_deref(),
                 amazon: Some(&item_picks),
+                belongs: belongs.as_ref().map(|(e, c)| (e.as_str(), c.as_str())),
             },
             parsed.rev,
         ) {
@@ -891,10 +941,149 @@ business. Each entity gets its own database. You can add more entities later.</p
                 pairs.extend(picks.iter().map(|(n, v)| (n.as_str(), v.as_str())));
                 let item_pairs = review_page::amazon_pairs(&item_picks);
                 pairs.extend(item_pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                if let Some((e, c)) = &belongs {
+                    pairs.push(("xe", e.as_str()));
+                    pairs.push(("xc", c.as_str()));
+                }
                 pairs.push(("done", err.code));
                 Ok(Self::review_back_group(&entity.slug, month, &pairs))
             }
         }
+    }
+
+    // ----- reimbursements (ADR 0013) ------------------------------------
+    // Thin handlers: crate::reimburse does the work, reimburse_page renders.
+
+    fn reimbursements_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let view = crate::reimburse::reimbursements(&self.books(), slug)?;
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Reimbursements",
+                &self.nav(Some(&view.entity.slug), "reimbursements"),
+                &crate::reimburse_page::render_reimbursements(&view, done.as_deref()),
+            ),
+        ))
+    }
+
+    fn reimbursements_back(slug: &str, done: &str) -> Response {
+        Response::redirect(&format!(
+            "/e/{}/reimbursements{}",
+            esc(slug),
+            review_page::back_query(None, &[("done", done)])
+        ))
+    }
+
+    fn reimbursements_halves(&self, slug: &str) -> Result<Response, AppError> {
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let done = match crate::reimburse::write_missing_halves(&self.books(), &entity.slug) {
+            Ok(_) => "halves_written",
+            Err(err) => err.code,
+        };
+        Ok(Self::reimbursements_back(&entity.slug, done))
+    }
+
+    /// The settlement key must name this entity as one of its two ends.
+    fn settlement_key_for(slug: &str, key: &str) -> Option<String> {
+        let (debtor, _, creditor, _) = crate::cross_entity::parse_settlement_key(key)?;
+        (debtor == slug || creditor == slug).then(|| key.to_string())
+    }
+
+    fn settlement_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let Some(key) = Self::settlement_key_for(&entity.slug, field(&q, "key")) else {
+            return Ok(Self::reimbursements_back(&entity.slug, "gone"));
+        };
+        let view = match crate::reimburse::settlement(&self.books(), &key) {
+            Ok(view) => view,
+            Err(err) => return Ok(Self::reimbursements_back(&entity.slug, err.code)),
+        };
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Reimbursement",
+                &self.nav(Some(&entity.slug), "reimbursements"),
+                &crate::reimburse_page::render_settlement(&entity.slug, &view, done.as_deref()),
+            ),
+        ))
+    }
+
+    fn settlement_commit(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let Some(key) = Self::settlement_key_for(&entity.slug, field(&form, "key")) else {
+            return Ok(Self::reimbursements_back(&entity.slug, "gone"));
+        };
+        let revision = |name: &str| field(&form, name).parse::<i64>().ok();
+        let (Some(drev), Some(crev)) = (revision("drev"), revision("crev")) else {
+            return Ok(Self::reimbursements_back(&entity.slug, "stale_revision"));
+        };
+        let done = match crate::reimburse::commit_settlement(&self.books(), &key, drev, crev) {
+            Ok(()) => "settled",
+            Err(err) => err.code,
+        };
+        Ok(Self::reimbursements_back(&entity.slug, done))
+    }
+
+    fn pairs_page(&self, slug: &str, query: &str) -> Result<Response, AppError> {
+        let q = parse_urlencoded(query);
+        let (entity, rows) = crate::reimburse::pair_accounts(&self.books(), slug)?;
+        let done = review_page::clean_token(field(&q, "done"));
+        Ok(Response::html(
+            200,
+            page(
+                "Inter-entity accounts",
+                &self.nav(Some(&entity.slug), "reimbursements"),
+                &crate::reimburse_page::render_pairs(&entity, &rows, done.as_deref()),
+            ),
+        ))
+    }
+
+    fn pairs_back(slug: &str, done: &str) -> Response {
+        Response::redirect(&format!(
+            "/e/{}/inter-entity{}",
+            esc(slug),
+            review_page::back_query(None, &[("done", done)])
+        ))
+    }
+
+    fn pairs_save(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let done = match crate::reimburse::save_pair_accounts(
+            &self.books(),
+            &entity.slug,
+            field(&form, "counterpart"),
+            field(&form, "due_from"),
+            field(&form, "due_to"),
+        ) {
+            Ok(()) => "pair_saved",
+            Err(err) => err.code,
+        };
+        Ok(Self::pairs_back(&entity.slug, done))
+    }
+
+    fn pairs_create(&self, slug: &str, request: &Request) -> Result<Response, AppError> {
+        let form = parse_urlencoded(&String::from_utf8_lossy(&request.body));
+        let (entity, kernel) = self.entity_kernel(slug)?;
+        drop(kernel);
+        let done = match crate::reimburse::create_pair_accounts(
+            &self.books(),
+            &entity.slug,
+            field(&form, "counterpart"),
+        ) {
+            Ok(_) => "pair_created",
+            Err(err) => err.code,
+        };
+        Ok(Self::pairs_back(&entity.slug, done))
     }
 
     /// Stored paystubs plus this entity's saved paycheck recipe defaults.
@@ -912,6 +1101,7 @@ business. Each entity gets its own database. You can add more entities later.</p
                 .registry()?
                 .recipe_defaults(&entity.entity_id, accounting_recipes::v2::MORTGAGE_PAYMENT)?,
             amazon: crate::amazon::inputs(&self.registry()?, entity)?,
+            cross: crate::reimburse::cross_inputs(&self.books(), entity)?,
         })
     }
 

@@ -716,6 +716,7 @@ fn at_018_an_over_cap_refund_writes_nothing_and_a_lie_rolls_back() {
         recipe_id: REFUND,
         recipe_version: VERSION,
         settlement_instance_id: None,
+        half: None,
         groups: vec![PlannedGroup {
             role: "refund".to_string(),
             state: PlanState::Reconcile,
@@ -727,12 +728,14 @@ fn at_018_an_over_cap_refund_writes_nothing_and_a_lie_rolls_back() {
                     currency: "USD".to_string(),
                     side: accounting_kernel::v2::Side::Debit,
                     amount_minor: 15_000,
+                    party_id: None,
                 },
                 PlannedPosting {
                     ledger_account_id: books.groceries.clone(),
                     currency: "USD".to_string(),
                     side: accounting_kernel::v2::Side::Credit,
                     amount_minor: 15_000,
+                    party_id: None,
                 },
             ],
             links: vec![PlannedLink {

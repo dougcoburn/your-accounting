@@ -209,6 +209,7 @@ pub fn compile_paycheck(
         recipe_id: PAYCHECK,
         recipe_version: contract::VERSION,
         settlement_instance_id: None,
+        half: None,
         groups,
     })
 }
@@ -544,6 +545,7 @@ fn line(
         currency: currency.to_string(),
         side,
         amount_minor,
+        party_id: None,
     })
 }
 

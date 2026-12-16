@@ -1199,9 +1199,6 @@ impl AmazonDetail {
         if self.legs.iter().any(|l| l.category.is_none()) {
             return Some("item_unresolved");
         }
-        if self.legs.iter().any(|l| l.entity != self.home) {
-            return Some("cross_entity_leg");
-        }
         if self.legs_minor() != self.payment_minor {
             return Some("leg_sum");
         }
@@ -2235,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_blocks_commit_until_every_leg_is_home_and_resolved() {
+    fn a_detail_blocks_commit_until_every_leg_is_resolved() {
         let mut d = AmazonDetail {
             kind: GroupKind::Order,
             observation_ids: vec!["o".into()],
@@ -2259,7 +2256,9 @@ mod tests {
         assert_eq!(d.commit_block(), Some("item_unresolved"));
         assert!(d.flags().contains(&"item_unresolved"));
         d.legs = collapse(&[(3_240, class("dragonfly", Some("C"), ClassSource::Override))]);
-        assert_eq!(d.commit_block(), Some("cross_entity_leg"));
+        // ADR 0013: another entity's leg commits as a cross-entity charge.
+        assert_eq!(d.commit_block(), None);
+        assert!(d.flags().contains(&"cross_entity_leg"));
         d.legs = collapse(&[(3_240, class("household", Some("C"), ClassSource::Override))]);
         assert_eq!(d.commit_block(), None);
         assert!(!d.is_split());

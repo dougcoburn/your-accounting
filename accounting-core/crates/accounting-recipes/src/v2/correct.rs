@@ -331,6 +331,7 @@ mod tests {
             currency: "USD".to_string(),
             side,
             amount_minor: amount,
+            party_id: None,
         }
     }
 
@@ -344,6 +345,7 @@ mod tests {
             recipe_id: contract::TRANSFER,
             recipe_version: contract::VERSION,
             settlement_instance_id: None,
+            half: None,
             groups: vec![PlannedGroup {
                 role: "transfer".to_string(),
                 state: PlanState::Reconcile,

@@ -30,6 +30,7 @@
 pub mod accounts;
 pub mod amazon; // slice 12
 pub mod correct;
+pub mod cross_entity; // ADR 0013: cross-entity charges and reimbursements
 pub mod error;
 pub mod extractor_map;
 pub mod hints;
@@ -44,6 +45,8 @@ pub mod paycheck; // slice 7b: paystub to paycheck settlement groups
 pub mod paystub_json;
 pub mod paystubs;
 pub mod registry;
+pub mod reimburse;
+pub mod reimburse_page;
 pub mod relocate;
 pub mod review;
 pub mod review_gate; // slice 9: ya review-gate

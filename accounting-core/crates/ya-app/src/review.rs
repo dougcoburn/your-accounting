@@ -1147,7 +1147,7 @@ fn planned_lines(kernel: &Kernel, set: &ChangeSet) -> Result<Vec<PreviewLine>, A
 }
 
 /// Unreviewed, non-voided observations: what a new interpretation may use.
-fn free_observations(parts: &crate::worklist::WorklistParts) -> Vec<MatchObservation> {
+pub(crate) fn free_observations(parts: &crate::worklist::WorklistParts) -> Vec<MatchObservation> {
     let unreviewed: BTreeSet<&str> = parts
         .facts
         .observations
@@ -1386,6 +1386,9 @@ pub struct CommitPicks<'a> {
     pub legs: Option<&'a [mortgage::LegEdit]>,
     /// The reviewer's Amazon item picks (slice 12), by line index.
     pub amazon: Option<&'a amazon::Picks>,
+    /// This line belongs to another entity: (entity slug, its category id).
+    /// Commit writes a cross-entity charge (ADR 0013).
+    pub belongs: Option<(&'a str, &'a str)>,
 }
 
 fn commit_found(
@@ -1411,8 +1414,33 @@ fn commit_found(
         let none = amazon::Picks::new();
         let item_picks = picks.amazon.unwrap_or(&none);
         let detail = amazon_state(kernel, hint_feed_ids, paychecks, &key, item_picks)?;
-        let set = amazon_set(kernel, hint_feed_ids, group, &detail, &paychecks.amazon)?;
-        commit_amazon(kernel, expected_revision, &set, &detail)?;
+        let (set, plan) = amazon_set(kernel, hint_feed_ids, group, &detail, paychecks)?;
+        match plan {
+            Some(plan) => {
+                let evidence = match detail.kind {
+                    amazon::GroupKind::Order => vec![(
+                        amazon::classes_marker(&detail.observation_ids, &detail.lines),
+                        amazon::CLASSES_MEDIA_TYPE,
+                        "amazon-item-classes",
+                        detail
+                            .observation_ids
+                            .iter()
+                            .map(|id| EvidenceTarget::Observation(id.clone()))
+                            .collect(),
+                    )],
+                    amazon::GroupKind::Refund => Vec::new(),
+                };
+                crate::reimburse::commit_charge(
+                    kernel,
+                    expected_revision,
+                    &paychecks.cross,
+                    set,
+                    &plan,
+                    evidence,
+                )?;
+            }
+            None => commit_amazon(kernel, expected_revision, &set, &detail)?,
+        }
         // Remember: an overridden item becomes an ASIN rule. The Commit
         // stands even if a rule cannot be written.
         if let Some((registry, entity_id)) = picks.remember {
@@ -1469,6 +1497,17 @@ fn commit_found(
             )?;
         }
         return Ok(());
+    }
+    if let Some(belongs) = picks.belongs {
+        let (set, plan) = cross_charge_set(kernel, hint_feed_ids, paychecks, group, belongs)?;
+        return crate::reimburse::commit_charge(
+            kernel,
+            expected_revision,
+            &paychecks.cross,
+            set,
+            &plan,
+            Vec::new(),
+        );
     }
     let category_id = picks
         .category_id
@@ -2129,14 +2168,18 @@ fn amazon_state(
 }
 
 /// The change set an Amazon group would commit, or why not yet. No write.
+/// The Amazon change set for this entity's books, and the cross-entity plan
+/// when items belong to another entity (ADR 0013): this entity's set then
+/// carries a due-from (order) or due-to (refund) leg for those items.
 fn amazon_set(
     kernel: &Kernel,
     hint_feed_ids: &[String],
     group: &ReviewGroup,
     detail: &amazon::AmazonDetail,
-    inputs: &amazon::AmazonInputs,
-) -> Result<ChangeSet, AppError> {
-    let known = |slug: &str| slug == detail.home || inputs.entities.iter().any(|(s, _)| s == slug);
+    inputs: &ReviewInputs,
+) -> Result<(ChangeSet, Option<crate::cross_entity::ChargePlan>), AppError> {
+    let entities = &inputs.amazon.entities;
+    let known = |slug: &str| slug == detail.home || entities.iter().any(|(s, _)| s == slug);
     if detail.lines.iter().any(|line| !known(&line.class.entity)) {
         return Err(AppError::new("bad_entity", "code=bad_entity"));
     }
@@ -2147,22 +2190,137 @@ fn amazon_set(
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    let mut parts = Vec::new();
+    let mut charge = Vec::new();
     for leg in &detail.legs {
-        let Some(category) = leg.category.clone().filter(|id| expense.contains(id)) else {
-            return Err(AppError::new("bad_category", "code=bad_category"));
+        let Some(category) = leg.category.clone() else {
+            return Err(AppError::new("item_unresolved", "code=item_unresolved"));
         };
-        parts.push(AmazonPart {
-            ledger_account_id: category,
+        if leg.entity == detail.home && !expense.contains(&category) {
+            return Err(AppError::new("bad_category", "code=bad_category"));
+        }
+        charge.push(crate::cross_entity::ChargeLeg {
+            entity: leg.entity.clone(),
+            category,
             amount_minor: leg.amount_minor,
         });
     }
+    let mut cross = inputs.cross.clone();
+    if cross.home_slug.is_empty() {
+        cross.home_slug = detail.home.clone();
+    }
+    let plan =
+        crate::cross_entity::plan_charge(&cross, detail.kind == amazon::GroupKind::Order, &charge)
+            .map_err(|code| AppError::new(code, format!("code={code}")))?;
+    let parts: Vec<AmazonPart> = match &plan {
+        Some(plan) => plan.home_parts.clone(),
+        None => charge
+            .iter()
+            .map(|leg| AmazonPart {
+                ledger_account_id: leg.category.clone(),
+                amount_minor: leg.amount_minor,
+                party_id: None,
+            })
+            .collect(),
+    };
     let legs = legs(kernel, hint_feed_ids, group)?;
-    match detail.kind {
+    let set = match detail.kind {
         amazon::GroupKind::Order => expand_amazon_order(&legs, &parts),
         amazon::GroupKind::Refund => expand_amazon_refund(&legs, &parts),
     }
-    .map_err(fault)
+    .map_err(fault)?;
+    Ok((set, plan))
+}
+
+/// Recipes whose single line may be booked to another entity instead.
+pub const CROSS_ENTITY_SOURCES: [&str; 3] = [CARD_PURCHASE, RECURRING_BILL, REFUND];
+
+/// A Suggested one-line group booked to another entity: the paying half's
+/// set (the line against the due-from or due-to account) and the plan.
+fn cross_charge_set(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    group: &ReviewGroup,
+    belongs: (&str, &str),
+) -> Result<(ChangeSet, crate::cross_entity::ChargePlan), AppError> {
+    if group.kind != GroupKind::Suggested
+        || group.members.len() != 1
+        || !CROSS_ENTITY_SOURCES.contains(&group.recipe_id.as_str())
+    {
+        return Err(AppError::new(
+            "cross_entity_shape",
+            "code=cross_entity_shape",
+        ));
+    }
+    let (slug, category) = belongs;
+    if slug == inputs.cross.home_slug {
+        return Err(AppError::new("cross_entity_self", "code=cross_entity_self"));
+    }
+    let legs = legs(kernel, hint_feed_ids, group)?;
+    let outflow = legs[0].direction == "outflow";
+    let plan = crate::cross_entity::plan_charge(
+        &inputs.cross,
+        outflow,
+        &[crate::cross_entity::ChargeLeg {
+            entity: slug.to_string(),
+            category: category.to_string(),
+            amount_minor: legs[0].amount_minor,
+        }],
+    )
+    .map_err(|code| AppError::new(code, format!("code={code}")))?
+    .ok_or_else(|| AppError::new("cross_entity_self", "code=cross_entity_self"))?;
+    let set = accounting_recipes::v2::expand_cross_entity_charge(&legs, &plan.home_parts)
+        .map_err(fault)?;
+    Ok((set, plan))
+}
+
+/// Both halves' journal lines for a charge plan.
+fn cross_lines(
+    kernel: &Kernel,
+    inputs: &ReviewInputs,
+    set: &ChangeSet,
+    plan: &crate::cross_entity::ChargePlan,
+) -> Result<Vec<PreviewLine>, AppError> {
+    let group = set
+        .groups
+        .first()
+        .ok_or_else(|| AppError::new("commit_refused", "empty"))?;
+    let currency = group
+        .postings
+        .first()
+        .map(|p| p.currency.clone())
+        .unwrap_or_default();
+    crate::reimburse::charge_preview(
+        &inputs.cross,
+        planned_lines(kernel, set)?,
+        set.recipe_id,
+        &group.effective_date,
+        &currency,
+        plan,
+    )
+}
+
+/// The journal a one-line group would write when booked to another entity:
+/// both entities' lines, or why not. None when the group cannot be.
+pub fn cross_view(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    group: &ReviewGroup,
+    belongs: (&str, &str),
+) -> Result<Preview, AppError> {
+    match cross_charge_set(kernel, hint_feed_ids, inputs, group, belongs) {
+        Ok((set, plan)) => Ok(Preview::Lines(cross_lines(kernel, inputs, &set, &plan)?)),
+        Err(err) if err.code == "gone" => Err(err),
+        Err(err) => Ok(Preview::Missing(err.code)),
+    }
+}
+
+/// Can this group be booked to another entity on the review page?
+pub fn cross_eligible(group: &ReviewGroup) -> bool {
+    group.kind == GroupKind::Suggested
+        && group.members.len() == 1
+        && CROSS_ENTITY_SOURCES.contains(&group.recipe_id.as_str())
 }
 
 /// Commit an Amazon group. An order also links a marker of the class each
@@ -2208,8 +2366,12 @@ pub fn amazon_view(
         return Ok(None);
     };
     let detail = amazon_state(kernel, hint_feed_ids, inputs, &key, picks)?;
-    let preview = match amazon_set(kernel, hint_feed_ids, group, &detail, &inputs.amazon) {
-        Ok(set) => Preview::Lines(planned_lines(kernel, &set)?),
+    let preview = match amazon_set(kernel, hint_feed_ids, group, &detail, inputs) {
+        Ok((set, None)) => Preview::Lines(planned_lines(kernel, &set)?),
+        Ok((set, Some(plan))) => match cross_lines(kernel, inputs, &set, &plan) {
+            Ok(lines) => Preview::Lines(lines),
+            Err(err) => Preview::Missing(err.code),
+        },
         Err(err) => Preview::Missing(err.code),
     };
     Ok(Some((detail, preview)))

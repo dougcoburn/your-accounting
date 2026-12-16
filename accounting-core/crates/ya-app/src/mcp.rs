@@ -203,6 +203,8 @@ impl Server {
             "import_mortgage_statement" => self.import_mortgage_statement(args),
             "import_amazon_orders" => self.import_amazon_orders(args),
             "worklist_counts" => self.worklist_counts(args),
+            "list_reimbursements" => self.list_reimbursements(args),
+            "set_inter_entity_accounts" => self.set_inter_entity_accounts(args),
             _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -620,6 +622,57 @@ impl Server {
             "bounded": summary.bounded,
             "next_step": "Open the review page in ya serve: matched card lines are amazon_order or amazon_refund groups with a leg per category and entity.",
         }))
+    }
+
+    /// Counts of one entity's cross-entity claims (ADR 0013): open and
+    /// completed claims, settlement candidates, half findings and how each
+    /// pair's inter-entity accounts resolve. No amounts or dates. Settling
+    /// stays on the review page, where both legs are shown first.
+    fn list_reimbursements(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        let slug = text(args, "entity")?;
+        let counts = crate::reimburse::reimbursement_counts(&self.books, slug)?;
+        Ok(json!({
+            "open_receivable": counts.open_receivable,
+            "open_payable": counts.open_payable,
+            "completed": counts.completed,
+            "settlement_candidates": counts.candidates,
+            "findings": counts.findings.iter().map(|f| json!({
+                "instance": f.instance,
+                "code": f.code,
+                "counterpart": f.counterpart,
+                "writable": f.writable,
+            })).collect::<Vec<_>>(),
+            "pairs": counts.pairs.iter().map(|(slug, from, to)| json!({
+                "counterpart": slug,
+                "due_from": from,
+                "due_to": to,
+            })).collect::<Vec<_>>(),
+            "next_step": "Open the Reimbursements tab in ya serve to see both entities' legs and settle.",
+        }))
+    }
+
+    /// Choose or create the due-from and due-to accounts this entity uses
+    /// with one other entity (saved in recipe_defaults).
+    fn set_inter_entity_accounts(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
+        use crate::reimburse::PairChoice;
+        let slug = text(args, "entity")?;
+        let counterpart = text(args, "counterpart")?;
+        let create = args.get("create").and_then(Value::as_bool).unwrap_or(false);
+        let due_from = optional_text(args, "due_from")?;
+        let due_to = optional_text(args, "due_to")?;
+        let choice = match (create, due_from, due_to) {
+            (true, None, None) => PairChoice::Create,
+            (false, Some(due_from), Some(due_to)) => PairChoice::Accounts { due_from, due_to },
+            _ => {
+                return Err(AppError::new(
+                    "arguments",
+                    "pass create: true, or both due_from and due_to",
+                ))
+            }
+        };
+        let created =
+            crate::reimburse::set_inter_entity_accounts(&self.books, slug, counterpart, choice)?;
+        Ok(json!({ "created_accounts": created, "saved": true }))
     }
 
     /// The owner accepts an open statement chain issue, with a note
@@ -1370,6 +1423,38 @@ pub fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": read_only,
+        },
+        {
+            "name": "list_reimbursements",
+            "title": "Reimbursement counts",
+            "description": "Read-only counts of one entity's cross-entity claims (ADR 0013): open receivables (another entity owes this one) and payables, completed claims, settlement candidates, half findings (missing_half, expectation_mismatch, unknown_counterpart, claims_unattributed) with their claim instance ids, and whether each entity pair's due-from and due-to accounts are saved, named, invalid or missing. No amounts, dates or descriptions. Settlements are reviewed on the Reimbursements page of ya serve.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity short name." },
+                },
+                "required": ["entity"],
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "set_inter_entity_accounts",
+            "title": "Set inter-entity accounts",
+            "description": "Choose the due-from (receivable) and due-to (payable) ledger accounts one entity uses with another entity, or create them as \"Due from <Name>\" and \"Due to <Name>\" with create: true. The choice is saved per entity pair. Cross-entity charges and reimbursements refuse with inter_entity_unresolved until both entities' accounts resolve. Run it for each entity of the pair.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity short name whose accounts are set." },
+                    "counterpart": { "type": "string", "description": "The other entity's short name." },
+                    "create": { "type": "boolean", "description": "Create the default-named accounts where missing." },
+                    "due_from": { "type": "string", "description": "Existing receivable ledger account id." },
+                    "due_to": { "type": "string", "description": "Existing payable ledger account id." },
+                },
+                "required": ["entity", "counterpart"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         },
     ])
 }

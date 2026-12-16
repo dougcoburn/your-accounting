@@ -44,6 +44,21 @@ pub const REQUIRED_RECIPES: [&str; 7] = [
     "paycheck",
 ];
 
+/// The key's recipe type for a reimbursement between entities. Committed,
+/// it is a half of a cross-entity charge or settlement (ADR 0013).
+pub const KEY_REIMBURSEMENT: &str = "reimbursement";
+
+/// Whether a group of this recipe satisfies the key's recipe type.
+fn recipe_satisfies(key_recipe: &str, recipe: &str) -> bool {
+    key_recipe == recipe
+        || (key_recipe == KEY_REIMBURSEMENT
+            && [
+                accounting_recipes::v2::CROSS_ENTITY_CHARGE,
+                accounting_recipes::v2::CROSS_ENTITY_SETTLEMENT,
+            ]
+            .contains(&recipe))
+}
+
 // ---------------------------------------------------------------- the key
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,6 +555,13 @@ pub struct EntityFacts {
     pub month_events: BTreeMap<String, String>,
     /// "seq:commit id" in seq order.
     pub commits: Vec<String>,
+    /// Current cross-entity recipe halves in this entity's books (ADR 0013).
+    pub cross_halves: i64,
+    /// Claims still open (not netted to zero).
+    pub open_claims: i64,
+    /// (claim instance, code) per half problem: missing_half,
+    /// expectation_mismatch, unknown_counterpart, claims_unattributed.
+    pub cross_findings: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -700,6 +722,8 @@ impl Builder {
 struct Unit<'a> {
     slug: &'a str,
     recipe: &'a str,
+    /// The recipe instance of a cross-entity half's group.
+    instance: Option<&'a str>,
     reconciled_all: bool,
     /// Every group that is not reconciled waits on an expected slot.
     open_groups_blocked: bool,
@@ -761,6 +785,7 @@ impl<'a> Index<'a> {
                 let unit = Unit {
                     slug: &entity.slug,
                     recipe: &groups[0].recipe_id,
+                    instance: groups[0].instance_id.as_deref(),
                     reconciled_all: groups.iter().all(|g| g.reconciled),
                     open_groups_blocked: groups
                         .iter()
@@ -1157,12 +1182,25 @@ fn g2_g3(
         };
         matched_units.insert(unit);
         let found = &index.units[unit];
-        if found.recipe != group.recipe {
+        if !recipe_satisfies(&group.recipe, found.recipe) {
             target.fail(group.id.clone(), "wrong_recipe");
             continue;
         }
         if found.slug != group.division {
             target.fail(group.id.clone(), "wrong_division");
+            continue;
+        }
+        // A cross-entity half is committed only with its counterpart half.
+        let half_missing = found.instance.is_some_and(|instance| {
+            input.entities.iter().any(|e| {
+                e.slug == found.slug
+                    && e.cross_findings
+                        .iter()
+                        .any(|(i, code)| i == instance && code == "missing_half")
+            })
+        });
+        if half_missing {
+            target.fail(group.id.clone(), "counterpart_half_missing");
             continue;
         }
         if group.deferred {
@@ -1279,6 +1317,30 @@ fn g2_g3(
     (g2.done(), g3.done())
 }
 
+/// G5 (ADR 0004, ADR 0013): every cross-entity half has its counterpart
+/// half, the two agree on the inter-entity amount, and every due line is
+/// attributed to the claims it opens or settles (INV-021). Counts only.
+fn g5_cross_entity(input: &GateInput) -> GateResult {
+    let mut g5 = Builder::new("G5", "cross_entity_halves_paired");
+    let halves: i64 = input.entities.iter().map(|e| e.cross_halves).sum();
+    let open: i64 = input.entities.iter().map(|e| e.open_claims).sum();
+    g5.set("cross_entity_halves", halves);
+    g5.set("open_claims", open);
+    for entity in &input.entities {
+        for (instance, code) in &entity.cross_findings {
+            let code: &'static str = match code.as_str() {
+                "missing_half" => "missing_half",
+                "expectation_mismatch" => "expectation_mismatch",
+                "unknown_counterpart" => "unknown_counterpart",
+                "claims_unattributed" => "claims_unattributed",
+                _ => "cross_entity",
+            };
+            g5.fail(format!("{}/{instance}", entity.slug), code);
+        }
+    }
+    g5.done()
+}
+
 fn g4_books(key: &ReviewKey, input: &GateInput) -> GateResult {
     let mut gate = Builder::new("G4", "books_sound");
     let unbalanced: i64 = input.entities.iter().map(|e| e.unbalanced_events).sum();
@@ -1387,11 +1449,7 @@ pub fn evaluate(
     let g1 = g1_imported(key, input);
     let (g2, g3) = g2_g3(key, input, &index, &lookup, &placements);
     let g4 = g4_books(key, input);
-    // No cross-entity recipe exists in this slice (U29, U31), so no committed
-    // half can be written; recipe-check findings join G5 once U31 lands.
-    let mut g5 = Builder::new("G5", "no_cross_entity_halves");
-    g5.count("cross_entity_halves", 0);
-    let g5 = g5.done();
+    let g5 = g5_cross_entity(input);
     let snapshot = baseline(key, input);
     let g6 = g6_idempotence(&snapshot, after_reimport);
     let mut g7 = Builder::new("G7", "reversals");
@@ -1801,12 +1859,59 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
                 .iter()
                 .map(|(seq, id)| format!("{seq}:{id}"))
                 .collect(),
+            cross_halves: 0,
+            open_claims: 0,
+            cross_findings: Vec::new(),
         });
     }
+    cross_entity_facts(books, &mut entities)?;
     Ok(GateInput {
         month: month.to_string(),
         entities,
     })
+}
+
+/// Fill each entity's cross-entity half counts and findings: its halves
+/// against every other entity's (ADR 0013). Ids and codes only.
+fn cross_entity_facts(books: &Books, entities: &mut [EntityFacts]) -> Result<(), AppError> {
+    use crate::cross_entity::{half_findings, summaries};
+    let registry = books.registry()?;
+    let listed = registry.list()?;
+    let party_of: BTreeMap<String, String> = listed
+        .iter()
+        .map(|e| (e.entity_id.clone(), e.party_id.clone()))
+        .collect();
+    let mut by_entity = BTreeMap::new();
+    let mut open_claims = BTreeMap::new();
+    for entity in &listed {
+        let (_, kernel) = books.entity_kernel(&entity.slug)?;
+        let facts = accounting_kernel::v2::claim_facts(&kernel)?;
+        open_claims.insert(
+            entity.slug.clone(),
+            facts
+                .claims
+                .iter()
+                .filter(|c| c.remaining_minor > 0)
+                .count(),
+        );
+        by_entity.insert(entity.entity_id.clone(), summaries(&facts, &party_of));
+    }
+    for entity in &listed {
+        let Some(facts) = entities.iter_mut().find(|f| f.slug == entity.slug) else {
+            continue;
+        };
+        let mine = by_entity
+            .get(&entity.entity_id)
+            .cloned()
+            .unwrap_or_default();
+        facts.cross_halves = count(mine.len());
+        facts.open_claims = count(open_claims.get(&entity.slug).copied().unwrap_or(0));
+        facts.cross_findings = half_findings(&entity.entity_id, &mine, &by_entity)
+            .into_iter()
+            .map(|(instance, code)| (instance, code.to_string()))
+            .collect();
+    }
+    Ok(())
 }
 
 /// Slice 11: for each split hint, does the Monarch split agree with the
@@ -2261,6 +2366,38 @@ mod tests {
         assert!(evaluate(&key, &extra, None, None)
             .gate("G3")
             .fails("unassigned", "count_mismatch"));
+    }
+
+    #[test]
+    fn a_reimbursement_key_group_is_satisfied_by_a_cross_entity_half() {
+        assert!(recipe_satisfies("reimbursement", "cross_entity_settlement"));
+        assert!(recipe_satisfies("reimbursement", "cross_entity_charge"));
+        assert!(recipe_satisfies("transfer", "transfer"));
+        assert!(!recipe_satisfies("transfer", "cross_entity_settlement"));
+        assert!(!recipe_satisfies("reimbursement", "card_purchase"));
+    }
+
+    #[test]
+    fn a_cross_entity_half_without_its_counterpart_fails_g2_and_g5() {
+        let key = transfer_key();
+        let mut input = passing_input();
+        input.entities[0].groups[0].instance_id = Some("i1".into());
+        input.entities[0].cross_halves = 1;
+        input.entities[0].open_claims = 1;
+        let report = evaluate(&key, &input, None, None);
+        assert!(!report.gate("G5").fails("acme-corp/i1", "missing_half"));
+        assert_eq!(report.gate("G5").count("cross_entity_halves"), 1);
+        assert_eq!(report.gate("G5").count("open_claims"), 1);
+        input.entities[0].cross_findings = vec![
+            ("i1".into(), "missing_half".into()),
+            ("i2".into(), "expectation_mismatch".into()),
+        ];
+        let report = evaluate(&key, &input, None, None);
+        assert!(report.gate("G2").fails("g01", "counterpart_half_missing"));
+        let g5 = report.gate("G5");
+        assert!(g5.fails("acme-corp/i1", "missing_half"));
+        assert!(g5.fails("acme-corp/i2", "expectation_mismatch"));
+        assert_eq!(report.exit_code(), 1);
     }
 
     #[test]

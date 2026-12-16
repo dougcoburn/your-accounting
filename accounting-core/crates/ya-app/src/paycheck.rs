@@ -145,6 +145,8 @@ pub struct ReviewInputs {
     pub mortgage_defaults: Choices,
     /// This entity's slug, saved Amazon item rules and the entity list (slice 12).
     pub amazon: crate::amazon::AmazonInputs,
+    /// The other entities and the inter-entity accounts (ADR 0013).
+    pub cross: crate::cross_entity::CrossInputs,
 }
 
 /// Deferral account slots: (slot, label, financial kinds that may take it).
@@ -1081,6 +1083,7 @@ mod tests {
             recipe_id: PAYCHECK,
             recipe_version: VERSION,
             settlement_instance_id: None,
+            half: None,
             groups: vec![
                 group(
                     "net_pay",

@@ -17,6 +17,15 @@ pub const PAYCHECK: &str = "paycheck";
 pub const MORTGAGE_PAYMENT: &str = "mortgage_payment";
 pub const AMAZON_ORDER: &str = "amazon_order";
 pub const AMAZON_REFUND: &str = "amazon_refund";
+/// A card or bank line in one entity's books that pays for (or refunds)
+/// another entity's expense: one half per entity, due-to/due-from (ADR 0013).
+pub const CROSS_ENTITY_CHARGE: &str = "cross_entity_charge";
+/// One entity paying another back: a bank outflow in the debtor's books and
+/// the inflow in the creditor's, one half each, settling open claims.
+pub const CROSS_ENTITY_SETTLEMENT: &str = "cross_entity_settlement";
+
+/// Debtor outflow date to creditor inflow date, either way.
+pub const SETTLEMENT_WINDOW_DAYS: i64 = 7;
 
 /// Hard cap on participants in one suggested group, including the anchor (ADR 0006).
 pub const N_SUM_MAX: usize = 4;
@@ -247,6 +256,32 @@ const AMAZON_ORDER_SLOTS: &[Slot] = &[
     },
 ];
 
+const CROSS_ENTITY_CHARGE_SLOTS: &[Slot] = &[
+    Slot {
+        role: "line",
+        required: true,
+        kind: SlotKind::Observation,
+    },
+    Slot {
+        role: "category",
+        required: true,
+        kind: SlotKind::Category,
+    },
+];
+
+const CROSS_ENTITY_SETTLEMENT_SLOTS: &[Slot] = &[
+    Slot {
+        role: "outflow",
+        required: true,
+        kind: SlotKind::Observation,
+    },
+    Slot {
+        role: "inflow",
+        required: true,
+        kind: SlotKind::Observation,
+    },
+];
+
 const AMAZON_REFUND_SLOTS: &[Slot] = &[
     Slot {
         role: "inflow",
@@ -384,6 +419,30 @@ pub fn catalog() -> &'static [RecipeContract] {
                 statement_balance: false,
             },
         },
+        RecipeContract {
+            code: CROSS_ENTITY_CHARGE,
+            version: VERSION,
+            definition: "A card or bank line in one entity's books for another entity's expense (or its refund). The paying half credits the line and debits the due-from account; the other entity's half debits the category and credits its due-to account. Each half opens a claim.",
+            slots: CROSS_ENTITY_CHARGE_SLOTS,
+            hints: MatchHints {
+                window_days: 0,
+                max_participants: 1,
+                amount_tolerance_minor: 0,
+                statement_balance: false,
+            },
+        },
+        RecipeContract {
+            code: CROSS_ENTITY_SETTLEMENT,
+            version: VERSION,
+            definition: "One entity paying another back: the debtor's bank outflow debits its due-to account, the creditor's bank inflow credits its due-from account, and both halves pay the oldest open claims first.",
+            slots: CROSS_ENTITY_SETTLEMENT_SLOTS,
+            hints: MatchHints {
+                window_days: SETTLEMENT_WINDOW_DAYS,
+                max_participants: 1,
+                amount_tolerance_minor: 0,
+                statement_balance: false,
+            },
+        },
     ];
     ALL
 }
@@ -393,8 +452,7 @@ pub fn contract(code: &str) -> Option<&'static RecipeContract> {
 }
 
 /// Both the instance id and the counterpart are set, or neither is.
-/// Expectations belong only to a cross-entity half (ADR 0004). This slice
-/// builds no half, so every ChangeSet here has neither.
+/// Expectations belong only to a cross-entity half (ADR 0004).
 pub fn instance_fields_ok(
     recipe_instance_id: Option<&str>,
     counterpart_entity_id: Option<&str>,
@@ -441,6 +499,8 @@ mod tests {
                 MORTGAGE_PAYMENT,
                 AMAZON_ORDER,
                 AMAZON_REFUND,
+                CROSS_ENTITY_CHARGE,
+                CROSS_ENTITY_SETTLEMENT,
             ]
         );
         for recipe in catalog() {
