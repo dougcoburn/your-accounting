@@ -5,6 +5,7 @@
 
 use accounting_kernel::v2::is_ulid;
 
+use crate::amazon::{AmazonDetail, AmazonInputs, GroupKind as AmazonKind, Picks, RuleKind};
 use crate::html::{esc, hidden, option};
 use crate::mortgage::{
     edit_legs, DisbursementStatus, LegEdit, LegProblem, LegRole, LegSource, MortgageDetail, Stored,
@@ -489,7 +490,21 @@ pub fn notice_text(code: &str) -> &'static str {
         "no_loan" => "No loan account has the statement's last 4. Create the loan account first. Nothing was stored.",
         "loan_tie" => "More than one loan account has the statement's last 4. Nothing was stored.",
         "debit_tie" => "More than one bank debit fits this statement equally. Nothing was stored or linked.",
-        "monarch_split_differs" => "The Monarch split differs from the statement legs; the statement wins.",
+        "monarch_split_differs" => "The Monarch split differs from the evidence legs; the evidence wins.",
+        "amazon_imported" => "Amazon export stored as evidence. Matched orders and refunds are on the review page.",
+        "amazon_choose" => "Choose one or more Amazon export CSV files.",
+        "amazon_file" => "A file is not an Amazon order export (Order History, Digital Content Orders or Refund Details), or a row could not be read. Nothing was stored.",
+        "amazon_rule_saved" => "Item rule saved. Amazon groups use it now.",
+        "amazon_rule_kind" => "Pick what the rule matches.",
+        "amazon_rule_pattern" => "A rule needs a pattern of at most 200 characters.",
+        "amazon_rule_entity" => "Pick a registered entity for the rule.",
+        "amazon_no_items" => "No order items explain this card line.",
+        "amazon_tie" => "Two or more Amazon charges fit these card lines equally, so none is proposed. Commit them by hand.",
+        "item_unresolved" => "An item has no category yet. Pick one in the items table, or save an item rule.",
+        "cross_entity_leg" => "An item belongs to another entity. Cross-entity reimbursement is not built yet, so this cannot be committed here; pick this entity for it or leave it.",
+        "bad_category" => "Pick an expense category of this entity.",
+        "bad_entity" => "Pick a registered entity.",
+        "bad_pick" => "An item pick was not understood. Reload the group.",
         "expected_slot" => "Some lines wait for an Expected movement; they stay open after Commit.",
         _ => "That did not go through. Nothing was written.",
     }
@@ -556,6 +571,8 @@ fn notice_html(code: Option<&str>) -> String {
                     | "mortgage_linked"
                     | "mortgage_unmatched"
                     | "mortgage_already_linked"
+                    | "amazon_imported"
+                    | "amazon_rule_saved"
             );
             format!(
                 "<div class=\"notice{}\">{}</div>",
@@ -761,6 +778,7 @@ pub fn render_group(
     rule_scopes: &[(&str, &str)],
     split_picks: &[String],
     mortgage: Option<&MortgageDetail>,
+    amazon: Option<&AmazonSection>,
     notice: Option<&str>,
 ) -> String {
     let month = board.month.as_deref();
@@ -874,6 +892,9 @@ pub fn render_group(
 
     if let Some(detail) = mortgage {
         body.push_str(&mortgage_section(slug, month, group, slots, detail));
+    }
+    if let Some(section) = amazon {
+        body.push_str(&amazon_section(slug, month, group, section));
     }
 
     if !slots.is_empty() && group.kind != GroupKind::Reconciled {
@@ -992,6 +1013,18 @@ pub fn render_group(
             }
             if !slots.is_empty() {
                 picks.push_str("<label><input type=\"checkbox\" name=\"save_default\" value=\"1\"> Also save these accounts as defaults</label>");
+            }
+            if let Some(section) = amazon {
+                for (name, value) in amazon_pairs(section.picks) {
+                    picks.push_str(&hidden(&name, &value));
+                }
+                if section
+                    .picks
+                    .values()
+                    .any(|p| p.category.is_some() || p.entity.is_some())
+                {
+                    picks.push_str("<label><input type=\"checkbox\" name=\"save_default\" value=\"1\"> Remember my picks as ASIN rules</label>");
+                }
             }
             body.push_str(&format!(
                 "<form method=\"post\" action=\"/e/{}/review/commit\">{}{}{}{}{}{}<button>Commit</button></form>",
@@ -1445,6 +1478,258 @@ pub fn render_mortgage_statements(
     body
 }
 
+// ----- Amazon orders (slice 12) -------------------------------------------
+
+/// What the Amazon section of a group page shows.
+pub struct AmazonSection<'a> {
+    pub detail: &'a AmazonDetail,
+    /// Expense categories of this entity: (id, name).
+    pub categories: &'a [(String, String)],
+    /// Registered entities: (slug, name).
+    pub entities: &'a [(String, String)],
+    pub picks: &'a Picks,
+}
+
+/// The most items one group's form may name.
+const MAX_ITEM_PICKS: usize = 500;
+
+/// Item picks from a form or query: ai.N.category=<ledger id> and
+/// ai.N.entity=<slug>. Empty values are skipped; anything else refuses.
+pub fn parse_amazon_picks(form: &Form) -> Result<Picks, &'static str> {
+    let mut out = Picks::new();
+    for (key, value) in form {
+        let Some(rest) = key.strip_prefix("ai.") else {
+            continue;
+        };
+        let (index, what) = rest.split_once('.').ok_or("bad_pick")?;
+        let index: usize = index
+            .parse()
+            .ok()
+            .filter(|i| *i < MAX_ITEM_PICKS)
+            .ok_or("bad_pick")?;
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let pick = out.entry(index).or_default();
+        match what {
+            "category" if is_ulid(value) => pick.category = Some(value.to_string()),
+            "entity" if crate::registry::valid_slug(value) => pick.entity = Some(value.to_string()),
+            _ => return Err("bad_pick"),
+        }
+    }
+    out.retain(|_, p| p.category.is_some() || p.entity.is_some());
+    Ok(out)
+}
+
+/// Item picks as form pairs, for hidden fields and redirects.
+pub fn amazon_pairs(picks: &Picks) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (index, pick) in picks {
+        if let Some(category) = &pick.category {
+            out.push((format!("ai.{index}.category"), category.clone()));
+        }
+        if let Some(entity) = &pick.entity {
+            out.push((format!("ai.{index}.entity"), entity.clone()));
+        }
+    }
+    out
+}
+
+fn name_of<'a>(list: &'a [(String, String)], id: &'a str) -> &'a str {
+    list.iter()
+        .find(|(found, _)| found == id)
+        .map(|(_, name)| name.as_str())
+        .unwrap_or(id)
+}
+
+/// The Amazon section: the items with a category and entity pick each
+/// (GET preview, no JS), then the legs they collapse into.
+fn amazon_section(
+    slug: &str,
+    month: Option<&str>,
+    group: &ReviewGroup,
+    section: &AmazonSection,
+) -> String {
+    let detail = section.detail;
+    let currency = detail.currency.as_str();
+    let title = match detail.kind {
+        AmazonKind::Order => "Amazon order items",
+        AmazonKind::Refund => "Amazon refund",
+    };
+    let mut body = format!(
+        "<section><h2>{title}</h2><p class=\"muted\">From the stored Amazon export (<a href=\"/e/{}/amazon\">Amazon orders</a>). Each item takes its category and entity from a saved item rule, or from your pick. Amazon evidence outranks a Monarch split.</p>",
+        esc(slug)
+    );
+    body.push_str(&format!(
+        "<form method=\"get\" action=\"/e/{}/review/group\">{}{}",
+        esc(slug),
+        hidden("key", &group.key),
+        hidden("month", month.unwrap_or(""))
+    ));
+    body.push_str("<table><thead><tr><th>Order</th><th>Date</th><th>Product</th><th>ASIN</th><th>Department</th><th class=\"num\">Amount</th><th>Category</th><th>Entity</th><th>Source</th></tr></thead><tbody>");
+    for (index, line) in detail.lines.iter().enumerate() {
+        let picked = section.picks.get(&index);
+        let chosen_category = line.class.category.as_deref();
+        let mut categories = option("", "(pick one)", chosen_category.is_none());
+        for (id, name) in section.categories {
+            categories.push_str(&option(id, name, chosen_category == Some(id.as_str())));
+        }
+        let mut entities = String::new();
+        let mut listed = false;
+        for (entity_slug, name) in section.entities {
+            listed |= *entity_slug == line.class.entity;
+            entities.push_str(&option(
+                entity_slug,
+                name,
+                *entity_slug == line.class.entity,
+            ));
+        }
+        if !listed {
+            entities.push_str(&option(&line.class.entity, &line.class.entity, true));
+        }
+        body.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td><select name=\"ai.{index}.category\">{}</select></td><td><select name=\"ai.{index}.entity\">{}</select></td><td>{}{}</td></tr>",
+            esc(&line.order_id),
+            esc(&line.date),
+            esc(&line.product),
+            esc(&line.asin),
+            esc(&line.department),
+            esc(&amount_text(Some(line.amount_minor), Some(currency))),
+            categories,
+            entities,
+            esc(line.class.source.code()),
+            if picked.is_some() { " (your pick)" } else { "" }
+        ));
+    }
+    body.push_str("</tbody></table><p><button>Preview these picks</button></p></form>");
+    body.push_str(&format!(
+        "<h3>Legs</h3><p class=\"muted\">{}</p><table><thead><tr><th>Category</th><th>Entity</th><th class=\"num\">Amount</th><th>Source</th></tr></thead><tbody>",
+        if detail.is_split() {
+            "Split: the items differ in category or entity, so each leg posts on its own."
+        } else {
+            "One leg: every item shares category and entity, so the charge stays single-leg."
+        }
+    ));
+    for leg in &detail.legs {
+        body.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            esc(leg
+                .category
+                .as_deref()
+                .map(|id| name_of(section.categories, id))
+                .unwrap_or("(unresolved)")),
+            esc(name_of(section.entities, &leg.entity)),
+            esc(&amount_text(Some(leg.amount_minor), Some(currency))),
+            esc(leg.source.code())
+        ));
+    }
+    body.push_str(&format!(
+        "</tbody></table><p>Card lines total {}.</p>",
+        esc(&amount_text(Some(detail.payment_minor), Some(currency)))
+    ));
+    if let Some(agrees) = detail.monarch_agrees {
+        body.push_str(&format!(
+            "<p class=\"muted\">Monarch split on this card line: {}.</p>",
+            if agrees {
+                "agrees with the items or legs"
+            } else {
+                "differs; the Amazon evidence wins"
+            }
+        ));
+    }
+    body.push_str("</section>");
+    body
+}
+
+/// The Amazon orders page: import the export, counts, and the saved item
+/// rules with a form to add one. Counts only: no order text.
+pub fn render_amazon_page(
+    slug: &str,
+    division: &str,
+    summary: &crate::amazon::Summary,
+    files: usize,
+    inputs: &AmazonInputs,
+    categories: &[(String, String)],
+    notice: Option<&str>,
+) -> String {
+    let mut body = format!(
+        "<h1>Amazon orders \u{b7} {}</h1>{}<p class=\"muted\">Import the Amazon Request Your Data export (Your Orders.zip, unzipped): Your Amazon Orders/Order History.csv, Digital Content Orders.csv and Your Returns &amp; Refunds/Refund Details.csv. The files are stored as evidence. Charges are inferred per shipment (Order ID and Ship Date) and matched to Amazon card lines within {} days; a tie is never guessed.</p>",
+        esc(division),
+        notice_html(notice),
+        accounting_recipes::v2::AMAZON_WINDOW_DAYS
+    );
+    body.push_str(&format!(
+        "<form method=\"post\" action=\"/e/{}/amazon\" enctype=\"multipart/form-data\" class=\"filters\"><label><span>Export files</span><input type=\"file\" name=\"file\" multiple required></label><button>Import</button></form>",
+        esc(slug)
+    ));
+    body.push_str(&format!(
+        "<section><h2>Evidence</h2><table><tbody>\
+<tr><td>Stored files</td><td class=\"num\">{files}</td></tr>\
+<tr><td>Items</td><td class=\"num\">{}</td></tr>\
+<tr><td>Inferred charges</td><td class=\"num\">{}</td></tr>\
+<tr><td>Charges matched to card lines</td><td class=\"num\">{}</td></tr>\
+<tr><td>Charges in a tie (not proposed)</td><td class=\"num\">{}</td></tr>\
+<tr><td>Refunds</td><td class=\"num\">{}</td></tr>\
+<tr><td>Refunds matched</td><td class=\"num\">{}</td></tr>\
+<tr><td>Searches stopped at the bound</td><td class=\"num\">{}</td></tr>\
+<tr><td>Stored files that no longer parse</td><td class=\"num\">{}</td></tr>\
+</tbody></table><p><a href=\"/e/{}/review\">Review matched orders</a></p></section>",
+        summary.items,
+        summary.charges,
+        summary.matched_charges,
+        summary.tied_charges,
+        summary.refunds,
+        summary.matched_refunds,
+        summary.bounded,
+        summary.unreadable,
+        esc(slug)
+    ));
+    body.push_str("<section><h2>Item rules</h2><p class=\"muted\">The narrowest match decides: ASIN, then product-name regex, then seller, then department. Rules that disagree at that level leave the item unresolved.</p>");
+    if inputs.rules.is_empty() {
+        body.push_str("<p class=\"muted\">No item rules yet.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Matches</th><th>Pattern</th><th>Entity</th><th>Category</th></tr></thead><tbody>");
+        for rule in &inputs.rules {
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(rule.kind.label()),
+                esc(&rule.pattern),
+                esc(name_of(&inputs.entities, &rule.entity)),
+                esc(rule
+                    .category_id
+                    .as_deref()
+                    .map(|id| name_of(categories, id))
+                    .unwrap_or("\u{2014}"))
+            ));
+        }
+        body.push_str("</tbody></table>");
+    }
+    let mut kinds = String::new();
+    for kind in RuleKind::ALL {
+        kinds.push_str(&option(kind.code(), kind.label(), kind == RuleKind::Asin));
+    }
+    let mut entities = String::new();
+    for (entity_slug, name) in &inputs.entities {
+        entities.push_str(&option(entity_slug, name, *entity_slug == inputs.home));
+    }
+    if inputs.entities.is_empty() {
+        entities.push_str(&option(&inputs.home, &inputs.home, true));
+    }
+    let mut category_options = option("", "(none)", true);
+    for (id, name) in categories {
+        category_options.push_str(&option(id, name, false));
+    }
+    body.push_str(&format!(
+        "<form method=\"post\" action=\"/e/{}/amazon/rules\" class=\"filters\"><label><span>Matches</span><select name=\"kind\">{}</select></label><label><span>Pattern</span><input name=\"pattern\" maxlength=\"200\" required autocomplete=\"off\"></label><label><span>Entity</span><select name=\"entity\">{}</select></label><label><span>Category (this entity)</span><select name=\"category\">{}</select></label><button>Save rule</button></form></section>",
+        esc(slug),
+        kinds,
+        entities,
+        category_options
+    ));
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,5 +1912,38 @@ mod tests {
         assert!(pairs
             .iter()
             .all(|(_, v)| v.is_empty() || clean_token(v).is_some()));
+    }
+
+    #[test]
+    fn amazon_item_picks_parse_and_round_trip() {
+        let form: Form = vec![
+            ("ai.0.category".into(), "01JAAAAAAAAAAAAAAAAAAAAAAA".into()),
+            ("ai.2.entity".into(), "household".into()),
+            ("ai.3.category".into(), "".into()),
+            ("key".into(), "a.x".into()),
+        ];
+        let picks = parse_amazon_picks(&form).expect("picks");
+        assert_eq!(picks.len(), 2);
+        assert_eq!(picks[&2].entity.as_deref(), Some("household"));
+        assert_eq!(
+            amazon_pairs(&picks),
+            vec![
+                (
+                    "ai.0.category".to_string(),
+                    "01JAAAAAAAAAAAAAAAAAAAAAAA".to_string()
+                ),
+                ("ai.2.entity".to_string(), "household".to_string()),
+            ]
+        );
+        for bad in [
+            ("ai.0.category", "<script>"),
+            ("ai.0.entity", "Bad Slug"),
+            ("ai.x.category", "01JAAAAAAAAAAAAAAAAAAAAAAA"),
+            ("ai.9999.entity", "household"),
+            ("ai.0.other", "household"),
+        ] {
+            let form: Form = vec![(bad.0.into(), bad.1.into())];
+            assert_eq!(parse_amazon_picks(&form), Err("bad_pick"), "{bad:?}");
+        }
     }
 }

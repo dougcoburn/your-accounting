@@ -36,13 +36,15 @@ use accounting_kernel::v2::{
     NewLedgerAccount, Side, HINT_JOIN_WINDOW_DAYS,
 };
 use accounting_recipes::v2::{
-    add_escrow_disbursements, commit_recipe, contract, expand_card_payoff, expand_card_purchase,
-    expand_card_purchase_split, expand_dividend, expand_mortgage_payment, expand_recurring_bill,
-    expand_recurring_bill_split, expand_refund, expand_transfer, stage_changeset, CategoryAccount,
-    ChangeSet, Leg, MortgagePart, RecipeFault, SlotKind, SplitPart, CARD_PAYOFF, CARD_PURCHASE,
+    add_escrow_disbursements, commit_recipe, contract, expand_amazon_order, expand_amazon_refund,
+    expand_card_payoff, expand_card_purchase, expand_card_purchase_split, expand_dividend,
+    expand_mortgage_payment, expand_recurring_bill, expand_recurring_bill_split, expand_refund,
+    expand_transfer, stage_changeset, AmazonPart, CategoryAccount, ChangeSet, Leg, MortgagePart,
+    RecipeFault, SlotKind, SplitPart, AMAZON_ORDER, AMAZON_REFUND, CARD_PAYOFF, CARD_PURCHASE,
     DIVIDEND_INTEREST, MORTGAGE_PAYMENT, PAYCHECK, RECURRING_BILL, REFUND, TRANSFER,
 };
 
+use crate::amazon;
 use crate::error::AppError;
 use crate::mortgage;
 use crate::paycheck::{self, Choices, ReviewInputs, SlotChoice, StubInput};
@@ -99,6 +101,10 @@ pub enum GroupKey {
     Paycheck(String),
     /// A mortgage payment debit (slice 11), by its observation id.
     Mortgage(String),
+    /// An Amazon order block (slice 12), by its card lines (sorted).
+    Amazon(Vec<String>),
+    /// An Amazon refund (slice 12), by its card or bank inflow.
+    AmazonRefund(String),
 }
 
 impl GroupKey {
@@ -130,6 +136,16 @@ impl GroupKey {
             }
             "p" if rest.len() == 1 && is_ulid(rest[0]) => Some(Self::Paycheck(rest[0].to_string())),
             "m" if rest.len() == 1 && is_ulid(rest[0]) => Some(Self::Mortgage(rest[0].to_string())),
+            "a" if !rest.is_empty() && rest.iter().all(|id| is_ulid(id)) => {
+                let ids: Vec<String> = rest.iter().map(|id| id.to_string()).collect();
+                let mut sorted = ids.clone();
+                sorted.sort();
+                sorted.dedup();
+                (sorted == ids).then_some(Self::Amazon(ids))
+            }
+            "ar" if rest.len() == 1 && is_ulid(rest[0]) => {
+                Some(Self::AmazonRefund(rest[0].to_string()))
+            }
             _ => None,
         }
     }
@@ -144,6 +160,8 @@ impl GroupKey {
             Self::Reconciled(id) => format!("r.{id}"),
             Self::Paycheck(id) => format!("p.{id}"),
             Self::Mortgage(id) => format!("m.{id}"),
+            Self::Amazon(ids) => format!("a.{}", ids.join(".")),
+            Self::AmazonRefund(id) => format!("ar.{id}"),
         }
     }
 }
@@ -435,6 +453,54 @@ pub fn load(
         mortgage_list.push(mortgage_group(proposal, row, &detail));
         claimed.insert(proposal.observation_id.clone());
     }
+    // Amazon orders and refunds (slice 12): card lines a stored export
+    // explains. A block is offered only when every line is free and
+    // unclaimed; it claims them, so no Monarch split or card purchase is
+    // offered for them. Amazon evidence outranks a Monarch hint.
+    let amazon_books = amazon::books(kernel, hint_feed_ids)?;
+    let free_by_id: BTreeMap<&str, &MatchObservation> =
+        free.iter().map(|row| (row.id.as_str(), row)).collect();
+    let mut amazon_list = Vec::new();
+    for (key, block, kind) in amazon_blocks(&amazon_books) {
+        let rows: Option<Vec<&MatchObservation>> = block
+            .lines
+            .iter()
+            .map(|id| {
+                if claimed.contains(id) {
+                    None
+                } else {
+                    free_by_id.get(id.as_str()).copied()
+                }
+            })
+            .collect();
+        let Some(rows) = rows else {
+            continue;
+        };
+        let monarch = match block.lines.as_slice() {
+            [only] => monarch_rows(only, &split_of, &split_facts)
+                .into_iter()
+                .map(|(_, amount)| amount)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let detail = amazon_detail_of(
+            &amazon_books,
+            block,
+            kind,
+            &paychecks.amazon,
+            &amazon::Picks::new(),
+            &monarch,
+        );
+        amazon_list.push(amazon_group(&key, &rows, &detail));
+        claimed.extend(block.lines.iter().cloned());
+    }
+    let amazon_tied: BTreeSet<&str> = amazon_books
+        .orders
+        .tied_lines
+        .iter()
+        .chain(amazon_books.refunds.tied_lines.iter())
+        .map(String::as_str)
+        .collect();
     let expense_leaves = if join.split.is_empty() {
         Vec::new()
     } else {
@@ -468,6 +534,9 @@ pub fn load(
         let mut flags = Vec::new();
         if ids.iter().any(|id| tied.contains(id.as_str())) {
             flags.push("hint_tie");
+        }
+        if ids.iter().any(|id| amazon_tied.contains(id.as_str())) {
+            flags.push("amazon_tie");
         }
         if ids.iter().any(|id| split_of.contains_key(id.as_str())) {
             flags.push("split_hint");
@@ -643,6 +712,7 @@ pub fn load(
     }
     groups.extend(paycheck_list);
     groups.extend(mortgage_list);
+    groups.extend(amazon_list);
     groups.retain(|group| match month {
         None => true,
         Some(month) => {
@@ -1033,6 +1103,15 @@ pub fn preview(
     {
         return Ok(preview);
     }
+    if let Some((_, preview)) = amazon_view(
+        kernel,
+        hint_feed_ids,
+        paychecks,
+        group,
+        &amazon::Picks::new(),
+    )? {
+        return Ok(preview);
+    }
     if let Some(GroupKey::Paycheck(instance)) = GroupKey::parse(&group.key) {
         let set = match paycheck_set(kernel, hint_feed_ids, paychecks, &instance, overrides) {
             Ok((set, _)) => set,
@@ -1305,6 +1384,8 @@ pub struct CommitPicks<'a> {
     pub split_categories: Option<&'a [String]>,
     /// The reviewer's mortgage leg edits (slice 11); None keeps the proposed legs.
     pub legs: Option<&'a [mortgage::LegEdit]>,
+    /// The reviewer's Amazon item picks (slice 12), by line index.
+    pub amazon: Option<&'a amazon::Picks>,
 }
 
 fn commit_found(
@@ -1323,6 +1404,35 @@ fn commit_found(
             }
         }
         GroupKind::Suggested => {}
+    }
+    if let Some(key @ (GroupKey::Amazon(_) | GroupKey::AmazonRefund(_))) =
+        GroupKey::parse(&group.key)
+    {
+        let none = amazon::Picks::new();
+        let item_picks = picks.amazon.unwrap_or(&none);
+        let detail = amazon_state(kernel, hint_feed_ids, paychecks, &key, item_picks)?;
+        let set = amazon_set(kernel, hint_feed_ids, group, &detail, &paychecks.amazon)?;
+        commit_amazon(kernel, expected_revision, &set, &detail)?;
+        // Remember: an overridden item becomes an ASIN rule. The Commit
+        // stands even if a rule cannot be written.
+        if let Some((registry, entity_id)) = picks.remember {
+            for rule in amazon::remembered_rules(entity_id, &detail) {
+                let _ = registry.insert_amazon_rule(entity_id, &rule);
+            }
+        }
+        if let Some((registry, entity_id)) = picks.rules {
+            let used: Vec<String> = detail
+                .lines
+                .iter()
+                .flat_map(|line| line.class.rule_ids.iter().cloned())
+                .collect::<BTreeSet<String>>()
+                .into_iter()
+                .collect();
+            if !used.is_empty() {
+                let _ = registry.record_amazon_rule_hits(entity_id, &used);
+            }
+        }
+        return Ok(());
     }
     if let Some(GroupKey::Mortgage(observation_id)) = GroupKey::parse(&group.key) {
         let none = Choices::new();
@@ -1868,6 +1978,241 @@ fn save_mortgage_defaults(
         MORTGAGE_PAYMENT,
         &mortgage::defaults_to_save(&detail.loan.id, &detail.slots),
     )
+}
+
+// ----- Amazon orders and refunds (slice 12) --------------------------------
+
+/// Every block of the Amazon matching with its group key: orders, then refunds.
+fn amazon_blocks(
+    books: &amazon::AmazonBooks,
+) -> Vec<(GroupKey, &amazon::Block, amazon::GroupKind)> {
+    let orders = books.orders.blocks.iter().map(|block| {
+        (
+            GroupKey::Amazon(block.lines.clone()),
+            block,
+            amazon::GroupKind::Order,
+        )
+    });
+    let refunds = books
+        .refunds
+        .blocks
+        .iter()
+        .filter_map(|block| match block.lines.as_slice() {
+            [only] => Some((
+                GroupKey::AmazonRefund(only.clone()),
+                block,
+                amazon::GroupKind::Refund,
+            )),
+            _ => None,
+        });
+    orders.chain(refunds).collect()
+}
+
+fn amazon_detail_of(
+    books: &amazon::AmazonBooks,
+    block: &amazon::Block,
+    kind: amazon::GroupKind,
+    inputs: &amazon::AmazonInputs,
+    picks: &amazon::Picks,
+    monarch: &[i64],
+) -> amazon::AmazonDetail {
+    match kind {
+        amazon::GroupKind::Order => amazon::order_detail(books, block, inputs, picks, monarch),
+        amazon::GroupKind::Refund => amazon::refund_detail(books, block, inputs, picks),
+    }
+}
+
+fn amazon_group(
+    key: &GroupKey,
+    rows: &[&MatchObservation],
+    detail: &amazon::AmazonDetail,
+) -> ReviewGroup {
+    let (recipe, hint) = match detail.kind {
+        amazon::GroupKind::Order => (AMAZON_ORDER, "amazon_order"),
+        amazon::GroupKind::Refund => (AMAZON_REFUND, "amazon_refund"),
+    };
+    let mut why = vec![hint, "amount", "window"];
+    if detail.monarch_agrees == Some(true) {
+        why.push("monarch_hint");
+    }
+    let members: Vec<ReviewMember> = rows.iter().map(|row| member_of(row)).collect();
+    ReviewGroup {
+        key: key.format(),
+        kind: GroupKind::Suggested,
+        recipe_id: recipe.to_string(),
+        tier: Some(if detail.commit_block().is_none() {
+            Tier::T2
+        } else {
+            Tier::T3
+        }),
+        why,
+        substate: None,
+        flags: detail.flags(),
+        occurred_date: members
+            .iter()
+            .map(|m| m.occurred_date.clone())
+            .min()
+            .unwrap_or_default(),
+        members,
+        expected_roles: Vec::new(),
+        rule_ids: Vec::new(),
+        category_id: None,
+        preferred_categories: Vec::new(),
+        split_legs: Vec::new(),
+    }
+}
+
+/// Monarch split amounts on one statement line, if it has a split hint.
+fn monarch_amounts(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    observation_id: &str,
+) -> Result<Vec<i64>, AppError> {
+    let join = hint_join(kernel, hint_feed_ids, HINT_JOIN_WINDOW_DAYS)?;
+    let split_of: BTreeMap<&str, &[String]> = join
+        .split
+        .iter()
+        .map(|s| {
+            (
+                s.statement_observation_id.as_str(),
+                s.hint_observation_ids.as_slice(),
+            )
+        })
+        .collect();
+    let facts = match split_of.get(observation_id) {
+        Some(ids) => hint_leg_facts(kernel, ids)?
+            .into_iter()
+            .map(|fact| (fact.id.clone(), fact))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    Ok(monarch_rows(observation_id, &split_of, &facts)
+        .into_iter()
+        .map(|(_, amount)| amount)
+        .collect())
+}
+
+/// One Amazon group recomputed from the books with the reviewer's picks.
+fn amazon_state(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    key: &GroupKey,
+    picks: &amazon::Picks,
+) -> Result<amazon::AmazonDetail, AppError> {
+    let gone = || AppError::new("gone", "that Amazon group is no longer on the board");
+    let parts = load_parts(kernel, hint_feed_ids, None)?;
+    let free: BTreeSet<String> = free_observations(&parts)
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    let books = amazon::books(kernel, hint_feed_ids)?;
+    let (_, block, kind) = amazon_blocks(&books)
+        .into_iter()
+        .find(|(found, _, _)| found == key)
+        .ok_or_else(gone)?;
+    if !block.lines.iter().all(|id| free.contains(id)) {
+        return Err(gone());
+    }
+    let monarch = match (kind, block.lines.as_slice()) {
+        (amazon::GroupKind::Order, [only]) => monarch_amounts(kernel, hint_feed_ids, only)?,
+        _ => Vec::new(),
+    };
+    Ok(amazon_detail_of(
+        &books,
+        block,
+        kind,
+        &inputs.amazon,
+        picks,
+        &monarch,
+    ))
+}
+
+/// The change set an Amazon group would commit, or why not yet. No write.
+fn amazon_set(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    group: &ReviewGroup,
+    detail: &amazon::AmazonDetail,
+    inputs: &amazon::AmazonInputs,
+) -> Result<ChangeSet, AppError> {
+    let known = |slug: &str| slug == detail.home || inputs.entities.iter().any(|(s, _)| s == slug);
+    if detail.lines.iter().any(|line| !known(&line.class.entity)) {
+        return Err(AppError::new("bad_entity", "code=bad_entity"));
+    }
+    if let Some(code) = detail.commit_block() {
+        return Err(AppError::new(code, format!("code={code}")));
+    }
+    let expense: BTreeSet<String> = categories(kernel, "expense")?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut parts = Vec::new();
+    for leg in &detail.legs {
+        let Some(category) = leg.category.clone().filter(|id| expense.contains(id)) else {
+            return Err(AppError::new("bad_category", "code=bad_category"));
+        };
+        parts.push(AmazonPart {
+            ledger_account_id: category,
+            amount_minor: leg.amount_minor,
+        });
+    }
+    let legs = legs(kernel, hint_feed_ids, group)?;
+    match detail.kind {
+        amazon::GroupKind::Order => expand_amazon_order(&legs, &parts),
+        amazon::GroupKind::Refund => expand_amazon_refund(&legs, &parts),
+    }
+    .map_err(fault)
+}
+
+/// Commit an Amazon group. An order also links a marker of the class each
+/// item was booked to, so a later refund maps back. One transaction.
+fn commit_amazon(
+    kernel: &mut Kernel,
+    expected_revision: i64,
+    set: &ChangeSet,
+    detail: &amazon::AmazonDetail,
+) -> Result<(), AppError> {
+    let mut tx = kernel
+        .begin_transaction(Some(expected_revision))
+        .map_err(kernel_err)?;
+    stage_changeset(&mut tx, set).map_err(kernel_err)?;
+    if detail.kind == amazon::GroupKind::Order {
+        let record = tx
+            .put_evidence(NewEvidence {
+                bytes: amazon::classes_marker(&detail.observation_ids, &detail.lines),
+                filename: Some("amazon-item-classes".to_string()),
+                media_type: Some(amazon::CLASSES_MEDIA_TYPE.to_string()),
+            })
+            .map_err(kernel_err)?;
+        for id in &detail.observation_ids {
+            tx.link_evidence(&record.document_id, EvidenceTarget::Observation(id.clone()))
+                .map_err(kernel_err)?;
+        }
+    }
+    tx.commit().map_err(kernel_err)?;
+    Ok(())
+}
+
+/// The Amazon view of a group: its detail with the reviewer's picks and the
+/// journal Commit would write, or why not yet. None for any other group.
+pub fn amazon_view(
+    kernel: &Kernel,
+    hint_feed_ids: &[String],
+    inputs: &ReviewInputs,
+    group: &ReviewGroup,
+    picks: &amazon::Picks,
+) -> Result<Option<(amazon::AmazonDetail, Preview)>, AppError> {
+    let Some(key @ (GroupKey::Amazon(_) | GroupKey::AmazonRefund(_))) = GroupKey::parse(&group.key)
+    else {
+        return Ok(None);
+    };
+    let detail = amazon_state(kernel, hint_feed_ids, inputs, &key, picks)?;
+    let preview = match amazon_set(kernel, hint_feed_ids, group, &detail, &inputs.amazon) {
+        Ok(set) => Preview::Lines(planned_lines(kernel, &set)?),
+        Err(err) => Preview::Missing(err.code),
+    };
+    Ok(Some((detail, preview)))
 }
 
 #[cfg(test)]

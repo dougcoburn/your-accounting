@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use accounting_kernel::v2::Side;
 
 use crate::v2::contract::{
-    self, fault, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST, MORTGAGE_PAYMENT, RECURRING_BILL,
-    REFUND, TRANSFER,
+    self, fault, AMAZON_ORDER, AMAZON_REFUND, CARD_PAYOFF, CARD_PURCHASE, DIVIDEND_INTEREST,
+    MORTGAGE_PAYMENT, N_SUM_MAX, RECURRING_BILL, REFUND, TRANSFER,
 };
 use crate::v2::model::{
     postings_balance, ChangeSet, PlanState, PlannedGroup, PlannedLink, PlannedPosting,
@@ -318,6 +318,99 @@ pub fn add_escrow_disbursements(
 
 /// Role and description of a disbursement group inside a mortgage change set.
 pub const ESCROW_DISBURSEMENT_ROLE: &str = "escrow_disbursement";
+
+/// One category leg of an Amazon charge or refund: the ledger account and amount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmazonPart {
+    pub ledger_account_id: String,
+    pub amount_minor: i64,
+}
+
+/// Amazon charges paid by one or more card or bank outflows (n:1 or 1:n):
+/// one debit per leg, one credit per outflow, each credit linked to its
+/// observation. The legs must sum exactly to the outflows.
+pub fn expand_amazon_order(
+    outflows: &[Leg],
+    parts: &[AmazonPart],
+) -> Result<ChangeSet, RecipeFault> {
+    amazon_lines(AMAZON_ORDER, "outflow", outflows, parts)
+}
+
+/// An Amazon refund: one debit per inflow (linked), one credit per leg back
+/// to the refunded item's category. The legs must sum exactly to the inflows.
+pub fn expand_amazon_refund(
+    inflows: &[Leg],
+    parts: &[AmazonPart],
+) -> Result<ChangeSet, RecipeFault> {
+    amazon_lines(AMAZON_REFUND, "inflow", inflows, parts)
+}
+
+fn amazon_lines(
+    code: &'static str,
+    direction: &str,
+    legs: &[Leg],
+    parts: &[AmazonPart],
+) -> Result<ChangeSet, RecipeFault> {
+    let Some(first) = legs.first() else {
+        return Err(fault("shape"));
+    };
+    if legs.len() > N_SUM_MAX || parts.is_empty() {
+        return Err(fault("shape"));
+    }
+    for leg in legs {
+        let kind_ok = leg.account_kind == "credit_card" || cash_like(&leg.account_kind);
+        if leg.direction != direction
+            || !kind_ok
+            || !transparent(leg)
+            || leg.currency != first.currency
+            || leg.amount_minor <= 0
+        {
+            return Err(fault("shape"));
+        }
+    }
+    let legs_total = legs
+        .iter()
+        .try_fold(0i64, |acc, l| acc.checked_add(l.amount_minor))
+        .ok_or_else(|| fault("shape"))?;
+    let parts_total = parts
+        .iter()
+        .try_fold(0i64, |acc, p| acc.checked_add(p.amount_minor))
+        .ok_or_else(|| fault("shape"))?;
+    if legs_total != parts_total {
+        return Err(fault("unbalanced"));
+    }
+    let (part_side, leg_side) = if direction == "outflow" {
+        (Side::Debit, Side::Credit)
+    } else {
+        (Side::Credit, Side::Debit)
+    };
+    let mut postings = Vec::with_capacity(parts.len() + legs.len());
+    for part in parts {
+        postings.push(posting(
+            &part.ledger_account_id,
+            &first.currency,
+            part_side,
+            part.amount_minor,
+        )?);
+    }
+    let mut links = Vec::with_capacity(legs.len());
+    for leg in legs {
+        links.push(PlannedLink {
+            line_index: postings.len(),
+            observation_id: leg.observation_id.clone(),
+        });
+        postings.push(posting(
+            &leg.ledger_account_id,
+            &leg.currency,
+            leg_side,
+            leg.amount_minor,
+        )?);
+    }
+    if !postings_balance(&postings) {
+        return Err(fault("unbalanced"));
+    }
+    Ok(one(code, earliest(legs), code, postings, links, None))
+}
 
 fn split_outflow(
     code: &'static str,
@@ -905,5 +998,68 @@ mod tests {
                 "shape"
             );
         }
+    }
+
+    #[test]
+    fn an_amazon_order_debits_each_leg_and_credits_each_card_line() {
+        let a = leg("o1", "card", "credit_card", "outflow", 4_000, "2025-10-13");
+        let b = leg("o2", "card", "credit_card", "outflow", 2_480, "2025-10-14");
+        let parts = [
+            AmazonPart {
+                ledger_account_id: "home".into(),
+                amount_minor: 5_000,
+            },
+            AmazonPart {
+                ledger_account_id: "books".into(),
+                amount_minor: 1_480,
+            },
+        ];
+        let set = expand_amazon_order(&[a.clone(), b.clone()], &parts).expect("order");
+        assert_eq!(set.recipe_id, AMAZON_ORDER);
+        let group = &set.groups[0];
+        assert_eq!(group.effective_date, "2025-10-13");
+        assert_eq!(group.postings.len(), 4);
+        assert!(postings_balance(&group.postings));
+        assert_eq!(group.postings[0].side, Side::Debit);
+        assert_eq!(group.postings[2].side, Side::Credit);
+        let links: Vec<(usize, &str)> = group
+            .links
+            .iter()
+            .map(|l| (l.line_index, l.observation_id.as_str()))
+            .collect();
+        assert_eq!(links, vec![(2, "o1"), (3, "o2")]);
+        // The legs must sum to the card lines exactly.
+        assert_eq!(
+            expand_amazon_order(std::slice::from_ref(&a), &parts)
+                .unwrap_err()
+                .code,
+            "unbalanced"
+        );
+        assert_eq!(expand_amazon_order(&[], &parts).unwrap_err().code, "shape");
+        assert_eq!(
+            expand_amazon_order(std::slice::from_ref(&a), &[])
+                .unwrap_err()
+                .code,
+            "shape"
+        );
+        // A refund runs the other way: card debit, category credit.
+        let back = leg("o3", "card", "credit_card", "inflow", 1_944, "2025-10-27");
+        let refund = expand_amazon_refund(
+            &[back],
+            &[AmazonPart {
+                ledger_account_id: "home".into(),
+                amount_minor: 1_944,
+            }],
+        )
+        .expect("refund");
+        assert_eq!(refund.recipe_id, AMAZON_REFUND);
+        assert_eq!(refund.groups[0].postings[0].side, Side::Credit);
+        assert_eq!(refund.groups[0].postings[1].side, Side::Debit);
+        assert_eq!(refund.groups[0].links[0].line_index, 1);
+        // An outflow is not a refund.
+        assert_eq!(
+            expand_amazon_refund(&[a], &parts[..1]).unwrap_err().code,
+            "shape"
+        );
     }
 }

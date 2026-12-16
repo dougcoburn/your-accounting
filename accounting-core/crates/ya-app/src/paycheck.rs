@@ -143,6 +143,8 @@ pub struct ReviewInputs {
     pub rules: Vec<crate::rules::SavedRule>,
     /// Saved mortgage_payment recipe defaults, keyed "<slot>.<loan id>" (slice 11).
     pub mortgage_defaults: Choices,
+    /// This entity's slug, saved Amazon item rules and the entity list (slice 12).
+    pub amazon: crate::amazon::AmazonInputs,
 }
 
 /// Deferral account slots: (slot, label, financial kinds that may take it).

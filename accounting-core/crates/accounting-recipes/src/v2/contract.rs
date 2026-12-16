@@ -15,6 +15,8 @@ pub const DIVIDEND_INTEREST: &str = "dividend_interest";
 pub const RECURRING_BILL: &str = "recurring_bill";
 pub const PAYCHECK: &str = "paycheck";
 pub const MORTGAGE_PAYMENT: &str = "mortgage_payment";
+pub const AMAZON_ORDER: &str = "amazon_order";
+pub const AMAZON_REFUND: &str = "amazon_refund";
 
 /// Hard cap on participants in one suggested group, including the anchor (ADR 0006).
 pub const N_SUM_MAX: usize = 4;
@@ -27,6 +29,9 @@ pub const PAYCHECK_WINDOW_DAYS: i64 = 7;
 
 /// Servicer statement payment date to the bank debit, either way.
 pub const MORTGAGE_WINDOW_DAYS: i64 = 5;
+
+/// Inferred Amazon charge (ship date) or refund date to the card line, either way.
+pub const AMAZON_WINDOW_DAYS: i64 = 7;
 
 /// One declared role on a recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +234,32 @@ const MORTGAGE_SLOTS: &[Slot] = &[
     },
 ];
 
+const AMAZON_ORDER_SLOTS: &[Slot] = &[
+    Slot {
+        role: "outflow",
+        required: true,
+        kind: SlotKind::Observation,
+    },
+    Slot {
+        role: "category",
+        required: true,
+        kind: SlotKind::Category,
+    },
+];
+
+const AMAZON_REFUND_SLOTS: &[Slot] = &[
+    Slot {
+        role: "inflow",
+        required: true,
+        kind: SlotKind::Observation,
+    },
+    Slot {
+        role: "category",
+        required: true,
+        kind: SlotKind::Category,
+    },
+];
+
 /// Own-account transfer, card payoff, card purchase, refund, dividend or
 /// interest, recurring bill, paycheck, and mortgage payment. Cross-entity recipes are not here.
 pub fn catalog() -> &'static [RecipeContract] {
@@ -329,6 +360,30 @@ pub fn catalog() -> &'static [RecipeContract] {
                 statement_balance: false,
             },
         },
+        RecipeContract {
+            code: AMAZON_ORDER,
+            version: VERSION,
+            definition: "Card or bank outflows paying inferred Amazon shipment charges, one debit per category leg. Legs come from the order export (evidence) and collapse when every item shares category and entity.",
+            slots: AMAZON_ORDER_SLOTS,
+            hints: MatchHints {
+                window_days: AMAZON_WINDOW_DAYS,
+                max_participants: N_SUM_MAX,
+                amount_tolerance_minor: 0,
+                statement_balance: false,
+            },
+        },
+        RecipeContract {
+            code: AMAZON_REFUND,
+            version: VERSION,
+            definition: "A card or bank inflow refunding an Amazon order, credited back to the refunded item's category.",
+            slots: AMAZON_REFUND_SLOTS,
+            hints: MatchHints {
+                window_days: AMAZON_WINDOW_DAYS,
+                max_participants: 1,
+                amount_tolerance_minor: 0,
+                statement_balance: false,
+            },
+        },
     ];
     ALL
 }
@@ -384,6 +439,8 @@ mod tests {
                 RECURRING_BILL,
                 PAYCHECK,
                 MORTGAGE_PAYMENT,
+                AMAZON_ORDER,
+                AMAZON_REFUND,
             ]
         );
         for recipe in catalog() {
