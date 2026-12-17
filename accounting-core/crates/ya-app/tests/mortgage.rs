@@ -1563,6 +1563,47 @@ fn render_synthetic_pdf(lines: &[&str]) -> Vec<u8> {
     pdf
 }
 
+/// Return "pdftotext" when poppler-utils is installed on PATH, or write a tiny
+/// local executable shim that asserts -layout and extracts (...) Tj lines
+/// from our minimal synthetic PDF 1.4 stream (for CI runners without poppler).
+fn pdftotext_cmd_for_test(dir: &Path) -> String {
+    if std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok()
+    {
+        return "pdftotext".to_string();
+    }
+    let script = dir.join("test-pdftotext.sh");
+    let body = r#"#!/bin/sh
+set -eu
+has_layout=0
+pdf=""
+for arg in "$@"; do
+  case "$arg" in
+    -layout) has_layout=1 ;;
+    *.pdf|*.PDF) pdf="$arg" ;;
+  esac
+done
+[ "$has_layout" = "1" ] || { echo "missing -layout" >&2; exit 2; }
+python3 - "$pdf" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().decode("latin1")
+for line in data.splitlines():
+    if line.endswith(") Tj") and "(" in line:
+        s = line[line.index("(") + 1 : -4]
+        print(s.replace(chr(92) + "(", "(").replace(chr(92) + ")", ")").replace(chr(92) * 2, chr(92)))
+PY
+"#;
+    fs::write(&script, body).expect("write test pdftotext");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    script.to_str().unwrap().to_string()
+}
+
 fn upload_bytes(app: &App, name: &str, bytes: &[u8]) -> Response {
     let mut body = format!(
         "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n"
@@ -1620,8 +1661,9 @@ fn phh_pdf_multi_payment_and_zero_payment_import_end_to_end() {
     ]);
 
     let books = Books::new(tmp.0.clone());
-    let first =
-        mortgage::import_file_into(&books, "household", &phh_multi, None).expect("import phh");
+    let pdftotext = pdftotext_cmd_for_test(&tmp.0);
+    let first = mortgage::import_file_into(&books, "household", &phh_multi, Some(&pdftotext))
+        .expect("import phh");
     assert_eq!(first.servicer, Some("phh"));
     assert_eq!(first.loan_last4, "7310");
     assert_eq!(first.statements.len(), 2);
@@ -1646,8 +1688,8 @@ fn phh_pdf_multi_payment_and_zero_payment_import_end_to_end() {
     assert_eq!(nov.statement.escrow_disbursements[0].amount_minor, 222_222);
 
     // Re-importing the exact same PDF is idempotent.
-    let again =
-        mortgage::import_file_into(&books, "household", &phh_multi, None).expect("reimport");
+    let again = mortgage::import_file_into(&books, "household", &phh_multi, Some(&pdftotext))
+        .expect("reimport");
     assert_eq!(again.summary_outcome(), "already_linked");
     assert!(again.statements.iter().all(|r| !r.new_document));
 
@@ -1668,7 +1710,8 @@ fn phh_pdf_multi_payment_and_zero_payment_import_end_to_end() {
         "Posted   Received/   Description        Principal ($)  Interest ($)  Escrow ($)  Late Charges, Suspense &  Optional     Total ($)",
         " 10/01               Escrow Deposit       $0.00          $0.00      $500.00         $0.00       $0.00       $0.00       $500.00",
     ]);
-    let app = App::new(tmp.0.clone(), PORT);
+    let mut app = App::new(tmp.0.clone(), PORT);
+    app.pdftotext_cmd = Some(pdftotext.clone());
     let resp = upload_bytes(&app, "phh-welcome.pdf", &phh_zero);
     assert_eq!(
         location(&resp),
@@ -1715,7 +1758,9 @@ fn mr_cooper_pdf_uploads_over_http_and_cli_handles_pdfs() {
         "Mr. Cooper is a brand name for Nationstar Mortgage LLC",
     ]);
 
-    let app = App::new(tmp.0.clone(), PORT);
+    let pdftotext = pdftotext_cmd_for_test(&tmp.0);
+    let mut app = App::new(tmp.0.clone(), PORT);
+    app.pdftotext_cmd = Some(pdftotext.clone());
     let resp = upload_bytes(&app, "cooper-2025-10.pdf", &cooper_pdf);
     assert_eq!(
         location(&resp),
@@ -1754,6 +1799,7 @@ fn mr_cooper_pdf_uploads_over_http_and_cli_handles_pdfs() {
             zero_path.to_str().unwrap(),
         ])
         .env("YA_DATA_DIR", &tmp.0)
+        .env("YA_PDFTOTEXT", &pdftotext)
         .output()
         .expect("run ya");
     assert!(

@@ -2576,7 +2576,46 @@ fn mcp_imports_phh_and_mr_cooper_pdfs_via_pdftotext() {
     )
     .unwrap();
 
-    let mut mcp = Mcp::spawn(&data, &[&root], &[("YA_PDFTOTEXT", Path::new("pdftotext"))]);
+    let pdftotext = if std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok()
+    {
+        PathBuf::from("pdftotext")
+    } else {
+        let script = tmp.path().join("test-pdftotext.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+has_layout=0
+pdf=""
+for arg in "$@"; do
+  case "$arg" in
+    -layout) has_layout=1 ;;
+    *.pdf|*.PDF) pdf="$arg" ;;
+  esac
+done
+[ "$has_layout" = "1" ] || { echo "missing -layout" >&2; exit 2; }
+python3 - "$pdf" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().decode("latin1")
+for line in data.splitlines():
+    if line.endswith(") Tj") and "(" in line:
+        s = line[line.index("(") + 1 : -4]
+        print(s.replace(chr(92) + "(", "(").replace(chr(92) + ")", ")").replace(chr(92) * 2, chr(92)))
+PY
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    };
+    let mut mcp = Mcp::spawn(&data, &[&root], &[("YA_PDFTOTEXT", pdftotext.as_path())]);
     mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
 
     let multi = mcp.call(
