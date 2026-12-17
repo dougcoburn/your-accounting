@@ -39,7 +39,8 @@ insurance, and anything else (or both) is refused (`disbursement_kind`). Errors 
 
 `ya serve` (/e/ENTITY/mortgage), `ya import-mortgage-statement --entity SLUG
 FILE...` and the MCP tool `import_mortgage_statement` share
-`ya_app::mortgage::import_into`:
+`ya_app::mortgage::import_file_into` (which routes PDFs through
+`ya_app::mortgage_pdf` and JSON/text files through `import_statement`):
 
 1. The loan is the one loan account in the entity whose last 4 the statement
    names (`no_loan` or `loan_tie` otherwise; nothing is written).
@@ -139,16 +140,45 @@ statement's legs. G0 counts `split_recipe_agree`, `split_recipe_mismatch`
 (a failure, class `split_recipe_mismatch`) and `split_recipe_none` (nothing
 to compare yet). Keys are unchanged; old keys stay valid.
 
-## Not built: real PDF statements
+## Supported PDF layouts (PHH & Mr. Cooper)
 
-This slice reads only the synthetic format above. Real servicer PDFs would
-need:
+PDF statements are extracted locally with `pdftotext -layout` (override binary
+with `YA_PDFTOTEXT`; plain `pdftotext` without `-layout` scrambles columns).
+Each payment row in the statement's Transaction Activity table is normalized to
+canonical `ya-mortgage-statement/1` JSON containing only the loan's last 4
+digits before it is stored as evidence — full loan numbers, names, and raw PDF
+bytes are never persisted or logged.
 
-- a text layer (pdftotext, as paystubs use) and OCR for scanned statements;
-- a per-servicer layout map kept outside git, like the paystub label map, since
-  servicers name and order the blocks differently and change them over time;
-- telling the payment that was received apart from the next payment due, and
-  handling a statement that covers several payments, partial payments,
-  suspense or unapplied funds, and principal curtailments;
-- escrow disbursements and escrow analysis pages, which are not payment legs;
-- a fixture policy: real statements never enter git, so tests stay synthetic.
+- **PHH Mortgage Services** (`PHH Mortgage Services` / `www.PHHMortgage.com`):
+  - Loan number: `Account Number: NNNNNNNNNN` (last 4 digits only).
+  - Statement date: `Monthly mortgage statement dated: <Month Day, Year>`, used
+    to resolve the year for `MM/DD` activity rows including Dec/Jan rollover
+    (e.g., a January statement listing December activity).
+  - Parses only the `Transaction Activity` table (ignores `Explanation of Amount
+    Due` and `Past Payments Breakdown`).
+  - Supports 0..N `Payment` rows per PDF (e.g., a servicing-transfer welcome
+    statement with 0 payments returns `no_payments` cleanly without writing
+    documents; a statement with multiple payments imports each one).
+  - Negative-escrow tax and insurance disbursement rows (such as `County Tax
+    <NAME>`) map to positive `escrow_disbursements` entries.
+- **Mr. Cooper (Nationstar Mortgage LLC)** (`www.mrcooper.com` and footer
+  `Mr. Cooper is a brand name for Nationstar Mortgage LLC`, title
+  `MORTGAGE LOAN STATEMENT`):
+  - Loan number: `LOAN NUMBER` followed by `NNNNNNNNNN` (last 4 digits only).
+  - Parses only `TRANSACTION ACTIVITY (MM/DD/YYYY to MM/DD/YYYY)` (ignores
+    `EXPLANATION OF AMOUNT DUE` and the summary graphic).
+  - Uses full `MM/DD/YYYY` activity dates and horizontal column alignment from
+    the table header, tolerating stray whitespace inserted by `pdftotext`.
+  - Maps `County Tax Disbursed` (property tax) and `Disbursement-Insurance`
+    (hazard insurance) to positive `escrow_disbursements`.
+  - Non-payment, non-tax/insurance rows (`Principal Payment`, `Reversal-Payment`,
+    `Disbursement-Escrow Overage`, `Payment-Int on Escrow`) are skipped cleanly
+    without failing the import.
+
+### Not yet implemented
+
+- **2026 Onity rebrand layout**: statements issued under the 2026 Onity
+  rebrand are not yet implemented.
+- Scanned / image-only PDFs without a text layer (OCR is not built).
+- Other mortgage servicers; real statements never enter git, so all tests use
+  synthetic fixtures.

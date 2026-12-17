@@ -271,15 +271,24 @@ fn import_mortgage(args: Vec<String>) -> ExitCode {
     for (index, path) in paths.iter().enumerate() {
         let result = std::fs::read(path)
             .map_err(|_| ya_app::error::AppError::new("file", "cannot read the file"))
-            .and_then(|bytes| ya_app::mortgage::import_into(&books, &entity, &bytes));
+            .and_then(|bytes| ya_app::mortgage::import_file_into(&books, &entity, &bytes, None));
         match result {
-            Ok(report) => println!(
-                "file={} loan_last4={} payment_date={} outcome={}",
+            Ok(report) if report.statements.is_empty() => println!(
+                "file={} loan_last4={} payments=0 outcome=no_payments",
                 index + 1,
-                report.loan_last4,
-                report.payment_date,
-                report.outcome
+                report.loan_last4
             ),
+            Ok(report) => {
+                for stmt in &report.statements {
+                    println!(
+                        "file={} loan_last4={} payment_date={} outcome={}",
+                        index + 1,
+                        stmt.loan_last4,
+                        stmt.payment_date,
+                        stmt.outcome
+                    );
+                }
+            }
             Err(err) => {
                 failed = true;
                 eprintln!("file={} {err}", index + 1);

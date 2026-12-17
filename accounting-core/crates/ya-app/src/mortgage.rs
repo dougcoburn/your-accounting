@@ -133,7 +133,7 @@ pub struct StatementError {
 }
 
 impl StatementError {
-    fn new(code: &'static str, column: &'static str) -> Self {
+    pub(crate) fn new(code: &'static str, column: &'static str) -> Self {
         Self { code, column }
     }
 }
@@ -1527,8 +1527,97 @@ pub fn import_statement(
     Ok(report(document_id, outcome, new_document))
 }
 
-/// import_statement into a registered entity: the web upload, the CLI and the
-/// MCP tool share it.
+/// Outcome of importing one statement file (JSON, text layout A/B, or a PHH /
+/// Mr. Cooper PDF). A single PDF can yield 0..N payment statements. No amounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileImportReport {
+    pub servicer: Option<&'static str>,
+    pub loan_last4: String,
+    pub statements: Vec<ImportReport>,
+    pub skipped_activity_rows: usize,
+}
+
+impl FileImportReport {
+    /// Summary outcome token for web notices and multi-statement MCP replies.
+    pub fn summary_outcome(&self) -> &'static str {
+        if self.statements.is_empty() {
+            "no_payments"
+        } else if self.statements.iter().any(|r| r.outcome == "linked") {
+            "linked"
+        } else if self
+            .statements
+            .iter()
+            .all(|r| r.outcome == "already_linked")
+        {
+            "already_linked"
+        } else {
+            "unmatched"
+        }
+    }
+}
+
+/// Import one statement file into this entity: JSON, text layout A/B, or a
+/// PHH / Mr. Cooper PDF (extracted via `pdftotext -layout`). For PDFs, each
+/// payment in Transaction Activity is serialized as canonical
+/// `ya-mortgage-statement/1` JSON (last-4 only) and imported via
+/// [`import_statement`]. A 0-payment PDF verifies the loan exists and returns
+/// an empty `statements` list cleanly.
+pub fn import_file(
+    kernel: &mut Kernel,
+    hint_feed_ids: &[String],
+    bytes: &[u8],
+    pdftotext_cmd: Option<&str>,
+) -> Result<FileImportReport, AppError> {
+    if crate::mortgage_pdf::is_pdf(bytes) {
+        let text = crate::mortgage_pdf::extract_pdf_text(bytes, pdftotext_cmd)?;
+        let parsed = crate::mortgage_pdf::parse_pdf_text(&text)?;
+        // Verify the loan exists even when the PDF has 0 payments.
+        let accounts = crate::paycheck::entity_accounts(kernel)?;
+        let loans = loans(&accounts);
+        match loan_for(&loans, &parsed.loan_last4) {
+            Ok(_) => {}
+            Err("loan_tie") => {
+                return Err(AppError::new(
+                    "loan_tie",
+                    format!(
+                        "more than one loan account ends in {}; give each loan its own last 4",
+                        parsed.loan_last4
+                    ),
+                ))
+            }
+            Err(_) => {
+                return Err(AppError::new(
+                    "no_loan",
+                    format!(
+                        "no loan account ends in {}; create the loan account first",
+                        parsed.loan_last4
+                    ),
+                ))
+            }
+        }
+        let mut statements = Vec::with_capacity(parsed.statements.len());
+        for stmt in &parsed.statements {
+            let json_bytes = crate::mortgage_pdf::serialize_statement_json(stmt);
+            statements.push(import_statement(kernel, hint_feed_ids, &json_bytes)?);
+        }
+        Ok(FileImportReport {
+            servicer: Some(parsed.servicer.code()),
+            loan_last4: parsed.loan_last4,
+            statements,
+            skipped_activity_rows: parsed.skipped_activity_rows,
+        })
+    } else {
+        let report = import_statement(kernel, hint_feed_ids, bytes)?;
+        Ok(FileImportReport {
+            servicer: None,
+            loan_last4: report.loan_last4.clone(),
+            statements: vec![report],
+            skipped_activity_rows: 0,
+        })
+    }
+}
+
+/// import_statement into a registered entity (single JSON/text statement).
 pub fn import_into(
     books: &crate::service::Books,
     slug: &str,
@@ -1541,6 +1630,23 @@ pub fn import_into(
         .collect();
     let (_, mut kernel) = books.entity_kernel(slug)?;
     import_statement(&mut kernel, &hint_ids, bytes)
+}
+
+/// Import one statement file (JSON, text layout A/B, or PHH / Mr. Cooper PDF)
+/// into a registered entity: the web upload, the CLI and the MCP tool share it.
+pub fn import_file_into(
+    books: &crate::service::Books,
+    slug: &str,
+    bytes: &[u8],
+    pdftotext_cmd: Option<&str>,
+) -> Result<FileImportReport, AppError> {
+    let hint_ids: Vec<String> = books
+        .config()?
+        .and_then(|config| config.hint_feed_id)
+        .into_iter()
+        .collect();
+    let (_, mut kernel) = books.entity_kernel(slug)?;
+    import_file(&mut kernel, &hint_ids, bytes, pdftotext_cmd)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
