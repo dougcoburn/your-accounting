@@ -12,7 +12,7 @@ Unzip Your Orders.zip and import the folder, or any of these files (extra column
 | Your Amazon Orders/Digital Content Orders.csv | Order ID, Order Date, Product Name, Transaction Amount (ASIN, Seller Of Record when present) |
 | Your Returns & Refunds/Refund Details.csv | Order ID, Refund Amount, Refund Date, Disbursement Type, Reversal Reason |
 
-Cancelled rows, items with no positive amount, and refunds paid to a gift card balance are left out. A row that is not money fails the import with the column name, never the value, and nothing is stored. Files are stored in the importing entity as evidence (media types `application/vnd.ya.amazon-*+csv`); the same file again is not stored twice, and for an order that appears in two exports the newest file wins. There is no zip support: unzip first.
+Cancelled rows, items with no positive amount, and refunds paid to a gift card balance are left out. An empty amount, or `Not Available`, `Not Applicable`, `n/a`, or `-` (trimmed, any case, spaces ignored), is a missing amount on every money column the importer reads (Shipment Item Subtotal, Shipment Item Subtotal Tax, Shipping Charge, Total Discounts, Transaction Amount, and Refund Amount) and is read as zero. Any other cell that is not money fails the import with `code=amount` and the column name, never the value, and nothing is stored. Files are stored in the importing entity as evidence (media types `application/vnd.ya.amazon-*+csv`); the same file again is not stored twice, and for an order that appears in two exports the newest file wins. There is no zip support: unzip first.
 
 - Web: `/e/ENTITY/amazon` (upload several files at once; Post/Redirect/Get).
 - CLI: `ya import-amazon-orders --entity ENTITY "Your Orders"` prints counts only.

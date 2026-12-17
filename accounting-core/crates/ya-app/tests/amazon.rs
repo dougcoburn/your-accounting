@@ -913,3 +913,55 @@ fn the_cli_imports_the_export_folder_and_prints_counts_only() {
         "{stderr}"
     );
 }
+
+/// Digital Content Orders.csv used to fail the whole file (`code=amount
+/// column=transaction amount`) when a row said "Not Applicable". Those rows
+/// are a missing amount, the same as empty and "Not Available", and the paid
+/// rows are stored.
+#[test]
+fn digital_content_orders_with_not_applicable_amounts_import_and_store() {
+    let tmp = Tmp::new("digital-na");
+    Books::new(tmp.0.clone())
+        .registry()
+        .expect("registry")
+        .create_entity("Household")
+        .expect("entity");
+    let csv = "\
+# synthetic
+Order ID,Order Date,Product Name,ASIN,Seller Of Record,Base Currency Code,Transaction Amount
+D01-SYNTH00-0092,2025-11-03T10:00:00Z,Synthetic Preview Clip,B0SYNTHDG2,Example Digital Seller (synthetic),USD,Not Applicable
+D01-SYNTH00-0091,2025-11-02T10:00:00Z,Synthetic Audio Guide,B0SYNTHDG1,Example Digital Seller (synthetic),USD,4.50
+D01-SYNTH00-0093,2025-11-04T10:00:00Z,Synthetic Bonus Track,B0SYNTHDG3,Example Digital Seller (synthetic),USD,not applicable
+D01-SYNTH00-0094,2025-11-05T10:00:00Z,Synthetic Liner Notes,B0SYNTHDG4,Example Digital Seller (synthetic),USD,\"  NOT APPLICABLE  \"
+";
+    let (reports, summary) = amazon::import_into(
+        &Books::new(tmp.0.clone()),
+        "household",
+        &[csv.as_bytes().to_vec()],
+    )
+    .expect("Not Applicable rows must not fail the import");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].kind, amazon::FileKind::DigitalOrders);
+    assert!(reports[0].new_document);
+    assert_eq!(reports[0].rows, 1);
+    assert_eq!(summary.items, 1);
+    assert_eq!(summary.charges, 1);
+    assert_eq!(summary.unreadable, 0);
+
+    let (files, unreadable) = amazon::stored(&kernel(&tmp.0)).expect("stored");
+    assert_eq!(unreadable, 0);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].kind, amazon::FileKind::DigitalOrders);
+    let items = &files[0].export.items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].order_id, "D01-SYNTH00-0091");
+    assert_eq!(items[0].asin, "B0SYNTHDG1");
+    assert_eq!(items[0].product, "Synthetic Audio Guide");
+    assert_eq!(items[0].amount_minor, 450);
+    assert_eq!(items[0].order_date, "2025-11-02");
+    assert_eq!(items[0].ship_date.as_deref(), Some("2025-11-02"));
+    assert!(items[0].digital);
+    assert_eq!(items[0].currency, "USD");
+    let stored_ids: Vec<&str> = items.iter().map(|item| item.order_id.as_str()).collect();
+    assert_eq!(stored_ids, ["D01-SYNTH00-0091"]);
+}
