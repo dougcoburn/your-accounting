@@ -243,20 +243,38 @@ impl Table {
     }
 }
 
-/// A money amount in minor units: optional quotes, $, commas and sign, up to
-/// two decimals. Empty or "Not Available" is Ok(None); anything else that is
-/// not money is Err. Pure.
-pub fn parse_amount(raw: &str) -> Result<Option<i64>, BadAmount> {
-    let mut text: String = raw
-        .trim()
+/// The amount cell with surrounding quotes, `$`, commas and whitespace
+/// removed. Pure.
+fn amount_token(raw: &str) -> String {
+    raw.trim()
         .trim_matches(|c| c == '\'' || c == '"')
         .chars()
         .filter(|c| *c != '$' && *c != ',' && !c.is_whitespace())
-        .collect();
-    let lower = text.to_ascii_lowercase();
-    if text.is_empty() || lower == "notavailable" || lower == "n/a" || lower == "-" {
+        .collect()
+}
+
+/// True when `raw` is a missing Amazon amount: empty, or a placeholder
+/// (`-`, `n/a`, `Not Available`, `Not Applicable`). Comparison ignores
+/// quotes, `$`, commas and whitespace, and is case-insensitive. Pure.
+///
+/// Every money column the importer reads uses this through [`parse_amount`]:
+/// Shipment Item Subtotal, Shipment Item Subtotal Tax, Shipping Charge,
+/// Total Discounts, Transaction Amount and Refund Amount.
+pub fn is_amount_placeholder(raw: &str) -> bool {
+    matches!(
+        amount_token(raw).to_ascii_lowercase().as_str(),
+        "" | "-" | "n/a" | "notavailable" | "notapplicable"
+    )
+}
+
+/// A money amount in minor units: optional quotes, $, commas and sign, up to
+/// two decimals. A missing amount ([`is_amount_placeholder`]) is `Ok(None)`;
+/// anything else that is not money is `Err`. Pure.
+pub fn parse_amount(raw: &str) -> Result<Option<i64>, BadAmount> {
+    if is_amount_placeholder(raw) {
         return Ok(None);
     }
+    let mut text = amount_token(raw);
     let negative = text.starts_with('-') || (text.starts_with('(') && text.ends_with(')'));
     text = text
         .trim_start_matches('-')
@@ -1870,6 +1888,120 @@ mod tests {
         let rows = parse_csv("# synthetic\na,b\n1,2\n").unwrap();
         assert_eq!(rows, vec![vec!["a", "b"], vec!["1", "2"]]);
         assert_eq!(parse_csv("a,\"b\n").unwrap_err().code, "csv");
+    }
+
+    #[test]
+    fn not_applicable_is_a_missing_amount_like_not_available_and_empty() {
+        for raw in [
+            "Not Applicable",
+            "not applicable",
+            "NOT APPLICABLE",
+            "  Not Applicable  ",
+            "\tNOT APPLICABLE\n",
+            "'Not Applicable'",
+            "\"Not Applicable\"",
+            "Not Available",
+            "not available",
+            "  NOT AVAILABLE  ",
+            "",
+            "   ",
+            "n/a",
+            "N/A",
+            "-",
+            " - ",
+        ] {
+            assert!(is_amount_placeholder(raw), "{raw:?}");
+            assert_eq!(parse_amount(raw), Ok(None), "{raw:?}");
+        }
+        assert!(!is_amount_placeholder("0"));
+        assert!(!is_amount_placeholder("12.34"));
+        assert!(!is_amount_placeholder("twelve"));
+        assert!(!is_amount_placeholder("Not Applicabl"));
+        assert_eq!(parse_amount("0"), Ok(Some(0)));
+        assert_eq!(parse_amount("twelve"), Err(BadAmount));
+        assert_eq!(parse_amount("Not Applicabl"), Err(BadAmount));
+    }
+
+    #[test]
+    fn not_applicable_is_zero_on_every_money_column_and_junk_still_fails() {
+        let digital = "\
+# synthetic
+Order ID,Order Date,Product Name,ASIN,Transaction Amount
+D01-SYNTH00-0092,2025-11-03T10:00:00Z,Synthetic Preview Clip,B0SYNTHDG2,Not Applicable
+D01-SYNTH00-0091,2025-11-02T10:00:00Z,Synthetic Audio Guide,B0SYNTHDG1,4.50
+D01-SYNTH00-0093,2025-11-04T10:00:00Z,Synthetic Bonus Track,B0SYNTHDG3,not applicable
+D01-SYNTH00-0094,2025-11-05T10:00:00Z,Synthetic Liner Notes,B0SYNTHDG4,\"  NOT APPLICABLE  \"
+";
+        let (_, export) = parse_file(digital.as_bytes()).expect("digital");
+        assert_eq!(export.items.len(), 1);
+        assert_eq!(export.items[0].order_id, "D01-SYNTH00-0091");
+        assert_eq!(export.items[0].amount_minor, 450);
+        assert!(export.items[0].digital);
+
+        let orders = "\
+# synthetic
+Order ID,Order Date,Ship Date,ASIN,Product Name,Currency,Shipment Item Subtotal,Shipment Item Subtotal Tax,Shipping Charge,Total Discounts
+900-SYNTH00-0201,2025-11-01T09:00:00Z,2025-11-02T09:00:00Z,B0SYNTHNA1,Synthetic Notebook,USD,10.00,Not Applicable, not applicable ,NOT APPLICABLE
+900-SYNTH00-0202,2025-11-01T09:00:00Z,2025-11-02T09:00:00Z,B0SYNTHNA2,Synthetic Pencil,USD,Not Applicable,1.25,0,0
+900-SYNTH00-0203,2025-11-01T09:00:00Z,2025-11-02T09:00:00Z,B0SYNTHNA3,Synthetic Eraser,USD,Not Applicable,Not Available,,-
+";
+        let (_, export) = parse_file(orders.as_bytes()).expect("orders");
+        let amounts: Vec<(&str, i64)> = export
+            .items
+            .iter()
+            .map(|item| (item.order_id.as_str(), item.amount_minor))
+            .collect();
+        assert_eq!(
+            amounts,
+            vec![("900-SYNTH00-0201", 1_000), ("900-SYNTH00-0202", 125)]
+        );
+
+        let refunds = "\
+# synthetic
+Order ID,Refund Amount,Refund Date,Currency
+900-SYNTH00-0201,Not Applicable,2025-11-03T09:00:00Z,USD
+900-SYNTH00-0202,3.25,2025-11-04T09:00:00Z,USD
+";
+        let (_, export) = parse_file(refunds.as_bytes()).expect("refunds");
+        assert_eq!(export.refunds.len(), 1);
+        assert_eq!(export.refunds[0].order_id, "900-SYNTH00-0202");
+        assert_eq!(export.refunds[0].amount_minor, 325);
+
+        let junk = "\
+# synthetic
+Order ID,Order Date,Product Name,Transaction Amount
+D01-SYNTH00-0299,2025-11-01T10:00:00Z,Synthetic Album,twelve
+";
+        let err = parse_file(junk.as_bytes()).unwrap_err();
+        assert_eq!((err.code, err.column), ("amount", "transaction amount"));
+
+        let order = |subtotal, tax, shipping, discounts| {
+            format!(
+                "# synthetic\n\
+Order ID,Order Date,Ship Date,ASIN,Product Name,Currency,Shipment Item Subtotal,Shipment Item Subtotal Tax,Shipping Charge,Total Discounts\n\
+900-SYNTH00-0298,2025-11-01T09:00:00Z,2025-11-02T09:00:00Z,B0SYNTHNA9,Synthetic Notebook,USD,{subtotal},{tax},{shipping},{discounts}\n"
+            )
+        };
+        for (csv, column) in [
+            (order("twelve", "0", "0", "0"), "shipment item subtotal"),
+            (
+                order("10.00", "twelve", "0", "0"),
+                "shipment item subtotal tax",
+            ),
+            (order("10.00", "0", "twelve", "0"), "shipping charge"),
+            (order("10.00", "0", "0", "twelve"), "total discounts"),
+        ] {
+            let err = parse_file(csv.as_bytes()).unwrap_err();
+            assert_eq!((err.code, err.column), ("amount", column));
+        }
+
+        let junk_refund = "\
+# synthetic
+Order ID,Refund Amount,Refund Date
+900-SYNTH00-0297,twelve,2025-11-03T09:00:00Z
+";
+        let err = parse_file(junk_refund.as_bytes()).unwrap_err();
+        assert_eq!((err.code, err.column), ("amount", "refund amount"));
     }
 
     #[test]
