@@ -570,17 +570,54 @@ impl Server {
         let checked = self.roots.check(std::path::Path::new(path))?;
         let bytes =
             std::fs::read(&checked).map_err(|_| AppError::new("file", "cannot read the file"))?;
-        let report = crate::mortgage::import_into(&self.books, slug, &bytes)?;
+        let file = crate::mortgage::import_file_into(
+            &self.books,
+            slug,
+            &bytes,
+            self.pdftotext_cmd.as_deref(),
+        )?;
+        if file.statements.len() == 1 {
+            let report = &file.statements[0];
+            return Ok(json!({
+                "document_id": report.document_id,
+                "loan_account_id": report.loan_account_id,
+                "loan_last4": report.loan_last4,
+                "payment_date": report.payment_date,
+                "outcome": report.outcome,
+                "new_document": report.new_document,
+                "payments": 1,
+                "skipped_activity_rows": file.skipped_activity_rows,
+                "next_step": match report.outcome {
+                    "unmatched" => "No bank debit matches yet. Import the bank statement, then import this file again to link it.",
+                    _ => "Open the review page in ya serve: the debit is a mortgage_payment group with legs from this statement.",
+                },
+            }));
+        }
+        let outcome = file.summary_outcome();
+        let statements: Vec<Value> = file
+            .statements
+            .iter()
+            .map(|r| {
+                json!({
+                    "document_id": r.document_id,
+                    "loan_account_id": r.loan_account_id,
+                    "loan_last4": r.loan_last4,
+                    "payment_date": r.payment_date,
+                    "outcome": r.outcome,
+                    "new_document": r.new_document,
+                })
+            })
+            .collect();
         Ok(json!({
-            "document_id": report.document_id,
-            "loan_account_id": report.loan_account_id,
-            "loan_last4": report.loan_last4,
-            "payment_date": report.payment_date,
-            "outcome": report.outcome,
-            "new_document": report.new_document,
-            "next_step": match report.outcome {
+            "loan_last4": file.loan_last4,
+            "outcome": outcome,
+            "payments": file.statements.len(),
+            "statements": statements,
+            "skipped_activity_rows": file.skipped_activity_rows,
+            "next_step": match outcome {
+                "no_payments" => "No payment rows were listed on this statement; nothing was stored.",
                 "unmatched" => "No bank debit matches yet. Import the bank statement, then import this file again to link it.",
-                _ => "Open the review page in ya serve: the debit is a mortgage_payment group with legs from this statement.",
+                _ => "Open the review page in ya serve: each linked debit is a mortgage_payment group with legs from this statement.",
             },
         }))
     }
@@ -1382,7 +1419,7 @@ pub fn tools() -> Value {
         {
             "name": "import_mortgage_statement",
             "title": "Import a mortgage statement",
-            "description": "Import one mortgage servicer statement in the ya-mortgage-statement/1 format (JSON, or one of the two text layouts) into an entity. It is stored as evidence for the loan account with the statement's last 4 (create the loan account first) and linked to the one bank debit with the same amount within 5 days. Two equally good debits refuse the import (debit_tie) and nothing is written. outcome is linked, unmatched (stored; import the same file again after the bank statement to link it) or already_linked. Review then proposes principal, interest, escrow and any late fee as legs. Results carry the last 4 and the payment date, never amounts.",
+            "description": "Import one mortgage servicer statement — a PHH or Mr. Cooper PDF (parsed via pdftotext -layout) or a ya-mortgage-statement/1 file (JSON, or one of the two text layouts) — into an entity. It is stored as evidence for the loan account with the statement's last 4 (create the loan account first) and linked to the one bank debit with the same amount within 5 days. Two equally good debits refuse the import (debit_tie) and nothing is written. outcome is linked, unmatched (stored; import the same file again after the bank statement to link it) or already_linked. Review then proposes principal, interest, escrow and any late fee as legs. Results carry the last 4 and the payment date, never amounts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

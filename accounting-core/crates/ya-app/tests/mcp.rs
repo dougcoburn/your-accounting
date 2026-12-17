@@ -2438,6 +2438,213 @@ fn mcp_imports_a_mortgage_statement_and_links_its_debit() {
     assert_eq!(again["outcome"], "already_linked");
 }
 
+#[test]
+fn mcp_imports_phh_and_mr_cooper_pdfs_via_pdftotext() {
+    fn synthetic_pdf(lines: &[&str]) -> Vec<u8> {
+        let mut stream = String::from("BT\n/F1 8 Tf\n");
+        let mut y = 760i32;
+        for line in lines {
+            let escaped = line
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            stream.push_str(&format!("1 0 0 1 24 {y} Tm ({escaped}) Tj\n"));
+            y -= 12;
+        }
+        stream.push_str("ET\n");
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, num: usize, body: &str| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            1,
+            "<< /Type /Catalog /Pages 2 0 R >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            2,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 900 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            4,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            5,
+            &format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        );
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    let tmp = Tmp::new("mortgage-pdf");
+    let data = tmp.path().join("data");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let books = setup(&data);
+    let mut k = kernel(&data, &books.slug);
+    account(&mut k, "Juniper Mortgage", "loan", "7310");
+    drop(k);
+    import_rows(
+        &data,
+        &books.slug,
+        "pebble",
+        vec![
+            row(&books.checking, "phh-oct", "outflow", 144_444, "2025-10-02"),
+            row(&books.checking, "phh-nov", "outflow", 144_444, "2025-11-02"),
+            row(
+                &books.checking,
+                "coop-dec",
+                "outflow",
+                123_456,
+                "2025-12-02",
+            ),
+        ],
+    );
+
+    let phh_pdf = root.join("phh-2025-11.pdf");
+    fs::write(
+        &phh_pdf,
+        synthetic_pdf(&[
+            "PHH Mortgage Services                                     www.PHHMortgage.com",
+            "Account Number:   9900117310",
+            "Monthly mortgage statement dated: November 12, 2025",
+            "",
+            "Transaction Activity",
+            "Posted   Received/   Description        Principal ($)  Interest ($)  Escrow ($)  Late Charges, Suspense &  Optional     Total ($)",
+            " 10/01   10/01       Payment              $1,111.11      $222.22      $111.11       $0.00       $0.00       $0.00      $1,444.44",
+            " 11/01   11/01       Payment              $1,111.11      $222.22      $111.11       $0.00       $0.00       $0.00      $1,444.44",
+        ]),
+    )
+    .unwrap();
+
+    let phh_zero = root.join("phh-welcome.pdf");
+    fs::write(
+        &phh_zero,
+        synthetic_pdf(&[
+            "PHH Mortgage Services                                     www.PHHMortgage.com",
+            "Account Number:   9900117310",
+            "Monthly mortgage statement dated: October 15, 2025",
+            "",
+            "Transaction Activity",
+            "Posted   Received/   Description        Principal ($)  Interest ($)  Escrow ($)  Late Charges, Suspense &  Optional     Total ($)",
+            " 10/01               Escrow Deposit       $0.00          $0.00      $500.00         $0.00       $0.00       $0.00       $500.00",
+        ]),
+    )
+    .unwrap();
+
+    let cooper_pdf = root.join("cooper-2025-12.pdf");
+    fs::write(
+        &cooper_pdf,
+        synthetic_pdf(&[
+            "MORTGAGE LOAN STATEMENT                                   www.mrcooper.com",
+            "STATEMENT DATE         LOAN NUMBER",
+            "12/18/2025             4400997310",
+            "",
+            "TRANSACTION ACTIVITY (11/19/2025 to 12/18/2025)",
+            "DATE         DESCRIPTION        TOTAL        PRINCIPAL      INTEREST       ESCROW      OTHER",
+            "12/01/2025   Payment         $1,234.56        $111.11     $1,111.11       $12.34",
+            "",
+            "Mr. Cooper is a brand name for Nationstar Mortgage LLC",
+        ]),
+    )
+    .unwrap();
+
+    let pdftotext = if std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok()
+    {
+        PathBuf::from("pdftotext")
+    } else {
+        let script = tmp.path().join("test-pdftotext.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+has_layout=0
+pdf=""
+for arg in "$@"; do
+  case "$arg" in
+    -layout) has_layout=1 ;;
+    *.pdf|*.PDF) pdf="$arg" ;;
+  esac
+done
+[ "$has_layout" = "1" ] || { echo "missing -layout" >&2; exit 2; }
+python3 - "$pdf" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().decode("latin1")
+for line in data.splitlines():
+    if line.endswith(") Tj") and "(" in line:
+        s = line[line.index("(") + 1 : -4]
+        print(s.replace(chr(92) + "(", "(").replace(chr(92) + ")", ")").replace(chr(92) * 2, chr(92)))
+PY
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    };
+    let mut mcp = Mcp::spawn(&data, &[&root], &[("YA_PDFTOTEXT", pdftotext.as_path())]);
+    mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    let multi = mcp.call(
+        "import_mortgage_statement",
+        json!({ "entity": books.slug, "path": phh_pdf.to_str().unwrap() }),
+    );
+    assert_eq!(multi["outcome"], "linked");
+    assert_eq!(multi["payments"], 2);
+    assert_eq!(multi["loan_last4"], "7310");
+    assert!(!multi.to_string().contains("1444") && !multi.to_string().contains("9900117310"));
+
+    let zero = mcp.call(
+        "import_mortgage_statement",
+        json!({ "entity": books.slug, "path": phh_zero.to_str().unwrap() }),
+    );
+    assert_eq!(zero["outcome"], "no_payments");
+    assert_eq!(zero["payments"], 0);
+    assert_eq!(zero["loan_last4"], "7310");
+
+    let coop = mcp.call(
+        "import_mortgage_statement",
+        json!({ "entity": books.slug, "path": cooper_pdf.to_str().unwrap() }),
+    );
+    assert_eq!(coop["outcome"], "linked");
+    assert_eq!(coop["payments"], 1);
+    assert_eq!(coop["payment_date"], "2025-12-01");
+    assert!(!coop.to_string().contains("1234") && !coop.to_string().contains("4400997310"));
+}
+
 /// Slice 12: import_amazon_orders stores the unzipped export folder as
 /// evidence and answers with counts only.
 #[test]

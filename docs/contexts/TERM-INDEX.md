@@ -136,7 +136,7 @@ Retired entries are kept so old references resolve.
 | Review gate | read-models | New (slice 9). ya review-gate: G0 to G8 against a counts-only ya-review-key/1 key; prints counts, key group ids and failure classes only. G5 checks cross-entity halves are paired (ADR 0013). |
 | Recipe default | recipes | New (slice 7c). Saved per-entity choice for a recipe resolution field, such as a paycheck deferral account. |
 | Resolution override | recipes | New (slice 7c). Review-page pick for an ambiguous resolution field before Commit; may be saved as the Recipe default. |
-| Mortgage statement | observation-import | New (slice 11). Evidence (media type application/vnd.ya.mortgage-statement) linked to one bank debit; parsed by ya_app::mortgage. |
+| Mortgage statement | observation-import | New (slice 11; PDF parsing for PHH & Mr. Cooper added). Evidence (media type application/vnd.ya.mortgage-statement) linked to one bank debit; parsed by ya_app::mortgage and ya_app::mortgage_pdf. |
 | Leg (mortgage payment) | recipes | New (slice 11). One debit line of mortgage_payment; legs sum exactly to the debit. |
 | Leg source | recipes | New (slice 11). override, evidence, monarch_hint, anticipated, in rank order. |
 | Escrow disbursement | recipes | New (slice 11b). Paid out of escrow per the statement; its own balanced entry (expense debit, escrow asset credit) committed with the payment; marker evidence makes it post once. |

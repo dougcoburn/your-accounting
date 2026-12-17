@@ -486,8 +486,11 @@ pub fn notice_text(code: &str) -> &'static str {
         "mortgage_linked" => "Statement stored and linked to its bank debit. Review it on the review page.",
         "mortgage_unmatched" => "Statement stored. No bank debit matches it yet; import the bank statement, then import this file again to link it.",
         "mortgage_already_linked" => "That statement is already stored and linked.",
+        "mortgage_no_payments" => "PDF parsed cleanly, with no payment rows listed on that statement.",
         "mortgage_file" => "Choose a statement file.",
-        "mortgage_statement" => "That file is not a ya-mortgage-statement/1 statement, or its amounts do not add up. Nothing was stored.",
+        "mortgage_statement" => "That file is not a supported mortgage statement (PHH/Mr. Cooper PDF or ya-mortgage-statement/1), or its amounts do not add up. Nothing was stored.",
+        "pdftotext" => "pdftotext (poppler-utils) is not installed; install it or set YA_PDFTOTEXT to import PDFs.",
+        "no_text" => "Could not extract text from that PDF. Nothing was stored.",
         "no_loan" => "No loan account has the statement's last 4. Create the loan account first. Nothing was stored.",
         "loan_tie" => "More than one loan account has the statement's last 4. Nothing was stored.",
         "debit_tie" => "More than one bank debit fits this statement equally. Nothing was stored or linked.",
@@ -588,6 +591,7 @@ pub fn notice_html(code: Option<&str>) -> String {
                     | "mortgage_linked"
                     | "mortgage_unmatched"
                     | "mortgage_already_linked"
+                    | "mortgage_no_payments"
                     | "amazon_imported"
                     | "amazon_rule_saved"
                     | "settled"
@@ -1461,7 +1465,7 @@ pub fn render_mortgage_statements(
     notice: Option<&str>,
 ) -> String {
     let mut body = format!(
-        "<h1>Mortgage statements \u{b7} {}</h1>{}<p class=\"muted\">Import a servicer statement in the ya-mortgage-statement/1 format (JSON or one of the two text layouts). It is stored as evidence for the loan whose last 4 it names and linked to the one bank debit with the same amount within {} days. Review then splits that debit into principal, interest, escrow and any late fee.</p>",
+        "<h1>Mortgage statements \u{b7} {}</h1>{}<p class=\"muted\">Import a PHH or Mr. Cooper mortgage statement PDF, or a ya-mortgage-statement/1 file (JSON or one of the two text layouts). It is stored as evidence for the loan whose last 4 it names and linked to the one bank debit with the same amount within {} days. Review then splits that debit into principal, interest, escrow and any late fee.</p>",
         esc(division),
         notice_html(notice),
         accounting_recipes::v2::MORTGAGE_WINDOW_DAYS

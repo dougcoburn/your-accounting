@@ -1494,3 +1494,332 @@ fn correcting_a_mortgage_payment_to_another_recipe_leaves_no_disbursement_posted
     assert_eq!(gate.entities[0].orphan_escrow_disbursements, 0);
     assert_eq!(kernel(&tmp.0).doctor(None).expect("doctor").exit_status, 0);
 }
+
+/// Build a minimal valid PDF 1.4 containing monospaced Courier text lines so
+/// pdftotext -layout extracts exact columnar text. Synthetic test helper.
+fn render_synthetic_pdf(lines: &[&str]) -> Vec<u8> {
+    let mut stream = String::from("BT\n/F1 8 Tf\n");
+    let mut y = 760i32;
+    for line in lines {
+        let escaped = line
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        stream.push_str(&format!("1 0 0 1 24 {y} Tm ({escaped}) Tj\n"));
+        y -= 12;
+    }
+    stream.push_str("ET\n");
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::new();
+
+    let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, num: usize, body: &str| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+    };
+
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        1,
+        "<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        2,
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 900 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        4,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        5,
+        &format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    );
+
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+/// Return "pdftotext" when poppler-utils is installed on PATH, or write a tiny
+/// local executable shim that asserts -layout and extracts (...) Tj lines
+/// from our minimal synthetic PDF 1.4 stream (for CI runners without poppler).
+fn pdftotext_cmd_for_test(dir: &Path) -> String {
+    if std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok()
+    {
+        return "pdftotext".to_string();
+    }
+    let script = dir.join("test-pdftotext.sh");
+    let body = r#"#!/bin/sh
+set -eu
+has_layout=0
+pdf=""
+for arg in "$@"; do
+  case "$arg" in
+    -layout) has_layout=1 ;;
+    *.pdf|*.PDF) pdf="$arg" ;;
+  esac
+done
+[ "$has_layout" = "1" ] || { echo "missing -layout" >&2; exit 2; }
+python3 - "$pdf" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().decode("latin1")
+for line in data.splitlines():
+    if line.endswith(") Tj") and "(" in line:
+        s = line[line.index("(") + 1 : -4]
+        print(s.replace(chr(92) + "(", "(").replace(chr(92) + ")", ")").replace(chr(92) * 2, chr(92)))
+PY
+"#;
+    fs::write(&script, body).expect("write test pdftotext");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    script.to_str().unwrap().to_string()
+}
+
+fn upload_bytes(app: &App, name: &str, bytes: &[u8]) -> Response {
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    app.handle(&request(
+        "POST",
+        "/e/household/mortgage",
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        body,
+    ))
+}
+
+#[test]
+fn phh_pdf_multi_payment_and_zero_payment_import_end_to_end() {
+    let tmp = Tmp::new("phh-pdf");
+    let h = household(&tmp.0);
+    // Two checking debits matching the October and November PHH payments ($1,444.44 each).
+    let ids = import_rows(
+        &tmp.0,
+        vec![
+            row(
+                &h.checking,
+                "phh-oct",
+                144_444,
+                "2025-10-02",
+                "PHH MORTGAGE",
+            ),
+            row(
+                &h.checking,
+                "phh-nov",
+                144_444,
+                "2025-11-02",
+                "PHH MORTGAGE",
+            ),
+        ],
+    );
+
+    let phh_multi = render_synthetic_pdf(&[
+        "PHH Mortgage Services                                     www.PHHMortgage.com",
+        "Account Number:   9900117310",
+        "Monthly mortgage statement dated: November 12, 2025",
+        "",
+        "Explanation of Amount Due",
+        "Principal                                                            $1,200.00",
+        "Total Amount Due                                                     $1,500.00",
+        "",
+        "Transaction Activity",
+        "Posted   Received/   Description        Principal ($)  Interest ($)  Escrow ($)  Late Charges, Suspense &  Optional     Total ($)",
+        " 10/01   10/01       Payment              $1,111.11      $222.22      $111.11       $0.00       $0.00       $0.00      $1,444.44",
+        " 11/01   11/01       Payment              $1,111.11      $222.22      $111.11       $0.00       $0.00       $0.00      $1,444.44",
+        " 11/05               County Tax COUNTY NAME   $0.00        $0.00    -$2,222.22       $0.00       $0.00       $0.00      $2,222.22",
+    ]);
+
+    let books = Books::new(tmp.0.clone());
+    let pdftotext = pdftotext_cmd_for_test(&tmp.0);
+    let first = mortgage::import_file_into(&books, "household", &phh_multi, Some(&pdftotext))
+        .expect("import phh");
+    assert_eq!(first.servicer, Some("phh"));
+    assert_eq!(first.loan_last4, "7310");
+    assert_eq!(first.statements.len(), 2);
+    assert_eq!(first.statements[0].payment_date, "2025-10-01");
+    assert_eq!(first.statements[0].outcome, "linked");
+    assert_eq!(first.statements[1].payment_date, "2025-11-01");
+    assert_eq!(first.statements[1].outcome, "linked");
+
+    // Both bank debits are now mortgage_payment groups on the review board.
+    let b = board(&tmp.0);
+    assert_eq!(group_for(&b, &ids[0]).recipe_id, "mortgage_payment");
+    assert_eq!(group_for(&b, &ids[1]).recipe_id, "mortgage_payment");
+
+    // Escrow disbursement stored on the November statement; full loan number never stored.
+    let (stored, _) = mortgage::stored(&kernel(&tmp.0)).expect("stored");
+    assert_eq!(stored.len(), 2);
+    let nov = stored
+        .iter()
+        .find(|s| s.statement.payment_date == "2025-11-01")
+        .unwrap();
+    assert_eq!(nov.statement.escrow_disbursements.len(), 1);
+    assert_eq!(nov.statement.escrow_disbursements[0].amount_minor, 222_222);
+
+    // Re-importing the exact same PDF is idempotent.
+    let again = mortgage::import_file_into(&books, "household", &phh_multi, Some(&pdftotext))
+        .expect("reimport");
+    assert_eq!(again.summary_outcome(), "already_linked");
+    assert!(again.statements.iter().all(|r| !r.new_document));
+
+    // Full loan number must not appear anywhere in the SQLite file.
+    let db_bytes = fs::read(tmp.0.join("db/household.sqlite")).expect("sqlite");
+    assert!(
+        !db_bytes.windows(10).any(|w| w == b"9900117310"),
+        "full loan number must never be persisted"
+    );
+
+    // Zero-payment welcome statement succeeds cleanly via HTTP upload with mortgage_no_payments notice.
+    let phh_zero = render_synthetic_pdf(&[
+        "PHH Mortgage Services                                     www.PHHMortgage.com",
+        "Account Number:   9900117310",
+        "Monthly mortgage statement dated: October 15, 2025",
+        "",
+        "Transaction Activity",
+        "Posted   Received/   Description        Principal ($)  Interest ($)  Escrow ($)  Late Charges, Suspense &  Optional     Total ($)",
+        " 10/01               Escrow Deposit       $0.00          $0.00      $500.00         $0.00       $0.00       $0.00       $500.00",
+    ]);
+    let mut app = App::new(tmp.0.clone(), PORT);
+    app.pdftotext_cmd = Some(pdftotext.clone());
+    let resp = upload_bytes(&app, "phh-welcome.pdf", &phh_zero);
+    assert_eq!(
+        location(&resp),
+        "/e/household/mortgage?done=mortgage_no_payments"
+    );
+    assert_eq!(
+        mortgage::stored(&kernel(&tmp.0)).expect("stored").0.len(),
+        2
+    );
+}
+
+#[test]
+fn mr_cooper_pdf_uploads_over_http_and_cli_handles_pdfs() {
+    let tmp = Tmp::new("cooper-pdf");
+    let h = household(&tmp.0);
+    let ids = import_rows(
+        &tmp.0,
+        vec![row(
+            &h.checking,
+            "coop-oct",
+            123_456,
+            "2025-10-02",
+            "MR COOPER",
+        )],
+    );
+
+    let cooper_pdf = render_synthetic_pdf(&[
+        "MORTGAGE LOAN STATEMENT                                   www.mrcooper.com",
+        "STATEMENT DATE         LOAN NUMBER",
+        "10/18/2025             4400997310",
+        "",
+        "EXPLANATION OF AMOUNT DUE",
+        "Principal                                                $999.99",
+        "Total Amount Due                                       $1,999.98",
+        "",
+        "TRANSACTION ACTIVITY (09/19/2025 to 10/18/2025)",
+        "DATE         DESCRIPTION        TOTAL        PRINCIPAL      INTEREST       ESCROW      OTHER",
+        "10/01/2025   Payment         $1,234.56        $111.11     $1,111.11       $12.34",
+        "10/03/2025   Principal Payment  $200.00        $200.00",
+        "10/05/2025   County Tax Disbursed   -$1,205.00                               -$1,205.00",
+        "10/06/2025   Disbursement-Insurance   -$842.00                                 -$842.00",
+        "10/07/2025   Reversal-Payment  -$1,234.56    -$111.11    -$1,111.11      -$12.34",
+        "",
+        "Mr. Cooper is a brand name for Nationstar Mortgage LLC",
+    ]);
+
+    let pdftotext = pdftotext_cmd_for_test(&tmp.0);
+    let mut app = App::new(tmp.0.clone(), PORT);
+    app.pdftotext_cmd = Some(pdftotext.clone());
+    let resp = upload_bytes(&app, "cooper-2025-10.pdf", &cooper_pdf);
+    assert_eq!(
+        location(&resp),
+        "/e/household/mortgage?done=mortgage_linked"
+    );
+
+    let b = board(&tmp.0);
+    assert_eq!(group_for(&b, &ids[0]).recipe_id, "mortgage_payment");
+
+    let (stored, _) = mortgage::stored(&kernel(&tmp.0)).expect("stored");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].statement.total_minor, 123_456);
+    assert_eq!(stored[0].statement.escrow_disbursements.len(), 2);
+
+    // CLI ya import-mortgage-statement works on PDFs and prints no amounts or full loan numbers.
+    let pdf_path = tmp.0.join("cooper.pdf");
+    let zero_path = tmp.0.join("phh-zero.pdf");
+    fs::write(&pdf_path, &cooper_pdf).unwrap();
+    let zero_pdf = render_synthetic_pdf(&[
+        "PHH Mortgage Services                                     www.PHHMortgage.com",
+        "Account Number:   9900117310",
+        "Monthly mortgage statement dated: October 15, 2025",
+        "",
+        "Transaction Activity",
+        "Posted   Received/   Description        Principal ($)  Interest ($)  Escrow ($)  Late Charges, Suspense &  Optional     Total ($)",
+        " 10/01               Initial Principal    $0.00          $0.00        $0.00         $0.00       $0.00       $0.00         $0.00",
+    ]);
+    fs::write(&zero_path, &zero_pdf).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ya"))
+        .args([
+            "import-mortgage-statement",
+            "--entity",
+            "household",
+            pdf_path.to_str().unwrap(),
+            zero_path.to_str().unwrap(),
+        ])
+        .env("YA_DATA_DIR", &tmp.0)
+        .env("YA_PDFTOTEXT", &pdftotext)
+        .output()
+        .expect("run ya");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("file=1 loan_last4=7310 payment_date=2025-10-01 outcome=already_linked"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("file=2 loan_last4=7310 payments=0 outcome=no_payments"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("1234")
+            && !stdout.contains("4400997310")
+            && !stdout.contains("9900117310"),
+        "{stdout}"
+    );
+}

@@ -574,8 +574,14 @@ business. Each entity gets its own database. You can add more entities later.</p
             return Ok(back("mortgage_file"));
         };
         Ok(
-            match crate::mortgage::import_into(&self.books(), &entity.slug, &part.data) {
-                Ok(report) => back(match report.outcome {
+            match crate::mortgage::import_file_into(
+                &self.books(),
+                &entity.slug,
+                &part.data,
+                self.pdftotext_cmd.as_deref(),
+            ) {
+                Ok(report) => back(match report.summary_outcome() {
+                    "no_payments" => "mortgage_no_payments",
                     "linked" => "mortgage_linked",
                     "already_linked" => "mortgage_already_linked",
                     _ => "mortgage_unmatched",
