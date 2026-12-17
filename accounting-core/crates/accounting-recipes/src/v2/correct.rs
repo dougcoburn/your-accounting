@@ -8,9 +8,9 @@
 
 use accounting_kernel::v2::{
     is_ulid, lines_balance, plan_correction, review_command_facts, Code, Error, EventStanding,
-    Kernel, NewEvent, NewPosting, ObservationLink, ParticipantPayload, ParticipantPayloads,
-    PlanError, PostedLine, ReconcileGroup, ReconciledLegs, ReplacementDraft, Side, Transaction,
-    OBSERVATION_IMPORT_ID,
+    EvidenceTarget, Kernel, NewEvent, NewEvidence, NewPosting, ObservationLink, ParticipantPayload,
+    ParticipantPayloads, PlanError, PostedLine, ReconcileGroup, ReconciledLegs, ReplacementDraft,
+    Side, Transaction, OBSERVATION_IMPORT_ID,
 };
 
 use crate::v2::apply::fault_to_error;
@@ -18,6 +18,19 @@ use crate::v2::contract::{self, fault};
 use crate::v2::expand::refund_within_cap;
 use crate::v2::model::{ChangeSet, PlanState, PlannedGroup, RecipeFault};
 use crate::v2::participant::{RefundLink, PARTICIPANT_ID};
+
+/// What else one correction commit writes, in the same transaction: events
+/// retired with no replacement of their own besides `also_reverse` (their
+/// reconciled groups are dissolved), new groups appended after the
+/// replacement (each reconciled, with no observation links), and evidence
+/// markers linked to an observation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CorrectionExtras {
+    pub retire_events: Vec<String>,
+    pub append: Vec<PlannedGroup>,
+    /// (marker bytes, filename, media type, observation id).
+    pub markers: Vec<(Vec<u8>, String, String, String)>,
+}
 
 /// The current event that receives the replacement, the other current events
 /// this commit only reverses, and the one reconciled group that replaces them.
@@ -92,6 +105,22 @@ pub fn commit_correction(
     expected_revision: i64,
     request: &CorrectionCommit,
 ) -> Result<CorrectionOutcome, Error> {
+    commit_correction_with(
+        kernel,
+        expected_revision,
+        request,
+        &CorrectionExtras::default(),
+    )
+}
+
+/// `commit_correction` that also writes `extras` in the same transaction, so both or
+/// neither are written.
+pub fn commit_correction_with(
+    kernel: &mut Kernel,
+    expected_revision: i64,
+    request: &CorrectionCommit,
+    extras: &CorrectionExtras,
+) -> Result<CorrectionOutcome, Error> {
     let draft = replacement_of(&request.replacement).map_err(fault_to_error)?;
     let recipe = contract::contract(request.replacement.recipe_id)
         .ok_or_else(|| Error::new(Code::UnknownRecipe, &[], vec![]).with_token("unknown_recipe"))?;
@@ -110,12 +139,18 @@ pub fn commit_correction(
     }
     let mut named = vec![request.target_event_id.clone()];
     named.extend(request.also_reverse.iter().cloned());
+    named.extend(extras.retire_events.iter().cloned());
     let facts = review_command_facts(kernel, &draft.observation_ids, &named)?;
     let (events, groups) = standings(&facts)?;
-    let also: Vec<&str> = request.also_reverse.iter().map(String::as_str).collect();
+    let mut also: Vec<&str> = request.also_reverse.iter().map(String::as_str).collect();
+    also.extend(extras.retire_events.iter().map(String::as_str));
     let plan = plan_correction(&events, &groups, &request.target_event_id, &also, &draft)
         .map_err(plan_error)?;
     let group = &request.replacement.groups[0];
+    let set_recipe = (
+        request.replacement.recipe_id,
+        request.replacement.recipe_version,
+    );
     let mut tx = kernel.begin_transaction(Some(expected_revision))?;
     if !group.links.is_empty() && !tx.participant_registered(OBSERVATION_IMPORT_ID) {
         return Err(
@@ -151,6 +186,55 @@ pub fn commit_correction(
         recipe_instance_id: instance,
         posting_ids,
     })?;
+    for group in &extras.append {
+        if group.state != PlanState::Reconcile || !group.links.is_empty() {
+            return Err(Error::new(Code::InvalidShape, &[], vec![]).with_token("extra_group"));
+        }
+        let mut posting_ids = Vec::with_capacity(group.postings.len());
+        let mut postings = Vec::with_capacity(group.postings.len());
+        for posting in &group.postings {
+            let id = tx.allocate_id()?;
+            posting_ids.push(id.clone());
+            postings.push(NewPosting {
+                id: Some(id),
+                ledger_account_id: posting.ledger_account_id.clone(),
+                currency: posting.currency.clone(),
+                side: posting.side,
+                amount_minor: posting.amount_minor,
+                party_id: None,
+            });
+        }
+        tx.append_event(NewEvent {
+            id: None,
+            recipe_id: set_recipe.0.to_string(),
+            recipe_version: set_recipe.1.to_string(),
+            effective_date: group.effective_date.clone(),
+            description: group.description.clone(),
+            postings,
+            recipe_instance_id: None,
+            counterpart_entity_id: None,
+            expectations: Vec::new(),
+        })?;
+        tx.reconcile_group(ReconcileGroup {
+            group_id: None,
+            id: None,
+            recipe_id: set_recipe.0.to_string(),
+            recipe_version: set_recipe.1.to_string(),
+            recipe_instance_id: None,
+            posting_ids,
+        })?;
+    }
+    for (bytes, filename, media_type, observation_id) in &extras.markers {
+        let record = tx.put_evidence(NewEvidence {
+            bytes: bytes.clone(),
+            filename: Some(filename.clone()),
+            media_type: Some(media_type.clone()),
+        })?;
+        tx.link_evidence(
+            &record.document_id,
+            EvidenceTarget::Observation(observation_id.clone()),
+        )?;
+    }
     let sealed = tx.commit()?;
     if sealed.noop {
         return Err(Error::new(Code::ValidatorMissed, &["U35"], vec![]));

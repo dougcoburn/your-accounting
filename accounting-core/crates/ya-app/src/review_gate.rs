@@ -562,6 +562,9 @@ pub struct EntityFacts {
     /// (claim instance, code) per half problem: missing_half,
     /// expectation_mismatch, unknown_counterpart, claims_unattributed.
     pub cross_findings: Vec<(String, String)>,
+    /// Current escrow disbursement entries whose mortgage payment was
+    /// reversed without reversing them.
+    pub orphan_escrow_disbursements: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1359,6 +1362,15 @@ fn g4_books(key: &ReviewKey, input: &GateInput) -> GateResult {
     if chain != key.totals.open_chain_issues {
         gate.fail("open_chain_issues", "count_mismatch");
     }
+    let orphans: i64 = input
+        .entities
+        .iter()
+        .map(|e| e.orphan_escrow_disbursements)
+        .sum();
+    gate.set("orphan_escrow_disbursements", orphans);
+    if orphans != 0 {
+        gate.fail("orphan_escrow_disbursements", "orphaned");
+    }
     gate.done()
 }
 
@@ -1850,6 +1862,10 @@ pub fn collect(books: &Books, month: &str) -> Result<GateInput, AppError> {
             open_chain_issues: count(open_chain_issues),
             reversals: gate.reversals,
             reversals_not_superseded: gate.reversals_not_superseded,
+            orphan_escrow_disbursements: {
+                let (events, _) = crate::mortgage::mortgage_facts(&kernel)?;
+                count(crate::mortgage::orphan_disbursements(&events).len())
+            },
             month_events: lines
                 .into_iter()
                 .map(|(id, (date, lines))| (id.to_string(), event_digest(date, &lines)))

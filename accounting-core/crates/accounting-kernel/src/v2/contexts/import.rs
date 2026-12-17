@@ -1044,6 +1044,140 @@ pub fn evidence_documents(
     Ok(out)
 }
 
+/// One mortgage payment or escrow disbursement event, with its commit, its
+/// reversal state and the observations its lines link. A read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MortgageEventRow {
+    pub event_id: String,
+    pub commit_id: String,
+    pub recipe_id: String,
+    /// `escrow_disbursement` on a disbursement entry.
+    pub description: String,
+    pub effective_date: String,
+    pub is_reversal: bool,
+    pub superseded: bool,
+    /// The reconciled groups that hold its lines and are not dissolved.
+    pub group_ids: Vec<String>,
+    pub observation_ids: Vec<String>,
+    /// (ledger account id, side, amount) of its lines.
+    pub lines: Vec<(String, String, i64)>,
+}
+
+/// One escrow-disbursement marker link to a debit, with the commit that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerLinkRow {
+    pub sha256: String,
+    pub observation_id: String,
+    pub commit_id: String,
+}
+
+/// Mortgage payment and escrow disbursement events (every state) and the
+/// disbursement marker links. Ids only; nothing is logged.
+pub fn mortgage_event_facts(
+    kernel: &Kernel,
+    marker_media_type: &str,
+) -> Result<(Vec<MortgageEventRow>, Vec<MarkerLinkRow>), Error> {
+    let conn = kernel.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, commit_id, recipe_id, description, effective_date,
+                    reverses_id IS NOT NULL, superseded_by IS NOT NULL
+             FROM accounting_events
+             WHERE recipe_id = 'mortgage_payment' OR description = 'escrow_disbursement'
+             ORDER BY id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let reversal: i64 = row.get(5)?;
+            let superseded: i64 = row.get(6)?;
+            Ok(MortgageEventRow {
+                event_id: row.get(0)?,
+                commit_id: row.get(1)?,
+                recipe_id: row.get(2)?,
+                description: row.get(3)?,
+                effective_date: row.get(4)?,
+                is_reversal: reversal != 0,
+                superseded: superseded != 0,
+                group_ids: Vec::new(),
+                observation_ids: Vec::new(),
+                lines: Vec::new(),
+            })
+        })
+        .map_err(read_err)?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(row.map_err(read_err)?);
+    }
+    let mut lines = conn
+        .prepare(
+            "SELECT ledger_account_id, side, amount_minor FROM journal_postings
+             WHERE event_id = ?1 ORDER BY id",
+        )
+        .map_err(read_err)?;
+    let mut observations = conn
+        .prepare(
+            "SELECT DISTINCT po.observation_id FROM posting_observations po
+             JOIN journal_postings p ON p.id = po.posting_id
+             WHERE p.event_id = ?1 ORDER BY po.observation_id",
+        )
+        .map_err(read_err)?;
+    let mut groups = conn
+        .prepare(
+            "SELECT DISTINCT sp.group_id FROM settlement_postings sp
+             JOIN journal_postings p ON p.id = sp.posting_id
+             JOIN settlement_group_current g ON g.group_id = sp.group_id
+             WHERE p.event_id = ?1 AND g.state <> 'dissolved'
+             ORDER BY sp.group_id",
+        )
+        .map_err(read_err)?;
+    for event in &mut events {
+        let found = lines
+            .query_map([&event.event_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(read_err)?;
+        for line in found {
+            event.lines.push(line.map_err(read_err)?);
+        }
+        let found = observations
+            .query_map([&event.event_id], |row| row.get::<_, String>(0))
+            .map_err(read_err)?;
+        for id in found {
+            event.observation_ids.push(id.map_err(read_err)?);
+        }
+        let found = groups
+            .query_map([&event.event_id], |row| row.get::<_, String>(0))
+            .map_err(read_err)?;
+        for id in found {
+            event.group_ids.push(id.map_err(read_err)?);
+        }
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.sha256, l.observation_id, l.commit_id
+             FROM evidence_documents d
+             JOIN evidence_links l ON l.document_id = d.id
+             WHERE d.media_type = ?1 AND l.observation_id IS NOT NULL
+             ORDER BY d.sha256, l.observation_id, l.commit_id",
+        )
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([marker_media_type], |row| {
+            Ok(MarkerLinkRow {
+                sha256: row.get(0)?,
+                observation_id: row.get(1)?,
+                commit_id: row.get(2)?,
+            })
+        })
+        .map_err(read_err)?;
+    let mut markers = Vec::new();
+    for row in rows {
+        markers.push(row.map_err(read_err)?);
+    }
+    Ok((events, markers))
+}
+
 /// The stored bytes of one evidence document, checked against its hash.
 /// None when the document id is unknown or its bytes are missing; a hash
 /// mismatch is EvidenceHashMismatch.

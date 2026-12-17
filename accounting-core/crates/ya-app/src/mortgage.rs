@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use accounting_kernel::v2::{
     days_apart, evidence_bytes, evidence_documents, match_observations, normalize_payee,
-    EvidenceTarget, Kernel, MatchObservation, NewEvidence,
+    EvidenceTarget, Kernel, MarkerLinkRow, MatchObservation, MortgageEventRow, NewEvidence,
 };
 use accounting_recipes::v2::{within_window, EscrowDisbursementPart, MORTGAGE_WINDOW_DAYS};
 use serde_json::Value;
@@ -1157,11 +1157,173 @@ pub fn plan_disbursements(
 /// The sha256 of every disbursement marker that is linked to a committed
 /// debit. A read of the evidence store.
 pub fn posted_markers(kernel: &Kernel) -> Result<BTreeSet<String>, AppError> {
-    Ok(evidence_documents(kernel, DISBURSEMENT_MEDIA_TYPE)?
-        .into_iter()
-        .filter(|doc| !doc.observation_ids.is_empty())
-        .map(|doc| doc.sha256)
-        .collect())
+    let (events, markers) = mortgage_facts(kernel)?;
+    Ok(active_markers(&events, &markers))
+}
+
+/// Mortgage payment and disbursement events, and disbursement marker links.
+pub fn mortgage_facts(
+    kernel: &Kernel,
+) -> Result<(Vec<MortgageEventRow>, Vec<MarkerLinkRow>), AppError> {
+    accounting_kernel::v2::mortgage_event_facts(kernel, DISBURSEMENT_MEDIA_TYPE)
+        .map_err(|err| AppError::new(err.code.as_str(), format!("code={}", err.code.as_str())))
+}
+
+/// The description that marks a disbursement entry (its recipe is
+/// mortgage_payment, like the payment it was committed with).
+pub const DISBURSEMENT_DESCRIPTION: &str = "escrow_disbursement";
+
+fn current(event: &MortgageEventRow) -> bool {
+    !event.is_reversal && !event.superseded
+}
+
+fn is_disbursement(event: &MortgageEventRow) -> bool {
+    event.description == DISBURSEMENT_DESCRIPTION
+}
+
+/// Commits that still hold a current disbursement entry.
+fn live_disbursement_commits(events: &[MortgageEventRow]) -> BTreeSet<&str> {
+    events
+        .iter()
+        .filter(|e| current(e) && is_disbursement(e))
+        .map(|e| e.commit_id.as_str())
+        .collect()
+}
+
+/// The sha256 of every marker that still counts as posted: linked to a debit
+/// by a commit that still holds a current disbursement entry. Reversing the
+/// disbursements of a payment clears its markers without deleting evidence
+/// (evidence is append-only). Pure.
+pub fn active_markers(events: &[MortgageEventRow], markers: &[MarkerLinkRow]) -> BTreeSet<String> {
+    let live = live_disbursement_commits(events);
+    markers
+        .iter()
+        .filter(|m| live.contains(m.commit_id.as_str()))
+        .map(|m| m.sha256.clone())
+        .collect()
+}
+
+/// The current disbursement entries committed with payment_event_id, in id
+/// order. Empty when the payment is not current. Pure.
+pub fn disbursements_of<'a>(
+    events: &'a [MortgageEventRow],
+    payment_event_id: &str,
+) -> Vec<&'a MortgageEventRow> {
+    let Some(payment) = events
+        .iter()
+        .find(|e| e.event_id == payment_event_id && current(e) && !is_disbursement(e))
+    else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .filter(|e| current(e) && is_disbursement(e) && e.commit_id == payment.commit_id)
+        .collect()
+}
+
+/// The current mortgage payment committed with a debit, if any. Pure.
+pub fn payment_of<'a>(
+    events: &'a [MortgageEventRow],
+    observation_id: &str,
+) -> Option<&'a MortgageEventRow> {
+    events.iter().find(|e| {
+        current(e)
+            && !is_disbursement(e)
+            && e.recipe_id == "mortgage_payment"
+            && e.observation_ids.iter().any(|id| id == observation_id)
+    })
+}
+
+/// Current disbursement entries whose payment is no longer current (reversed
+/// without reversing them): (event id, commit id). Pure.
+pub fn orphan_disbursements(events: &[MortgageEventRow]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter(|e| current(e) && is_disbursement(e))
+        .filter(|d| {
+            !events.iter().any(|p| {
+                current(p)
+                    && !is_disbursement(p)
+                    && p.commit_id == d.commit_id
+                    && !p.observation_ids.is_empty()
+            })
+        })
+        .map(|d| (d.event_id.clone(), d.commit_id.clone()))
+        .collect()
+}
+
+/// Markers still counted as posted although no current disbursement entry
+/// backs them. With active_markers this cannot happen; it guards the rule.
+pub fn orphan_markers(events: &[MortgageEventRow], markers: &[MarkerLinkRow]) -> usize {
+    let live = live_disbursement_commits(events);
+    let active = active_markers(events, markers);
+    markers
+        .iter()
+        .filter(|m| active.contains(&m.sha256) && !live.contains(m.commit_id.as_str()))
+        .count()
+}
+
+/// One disbursement entry to write again: its date and its two accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepostDisbursement {
+    pub date: String,
+    pub expense_account_id: String,
+    pub escrow_account_id: String,
+    pub amount_minor: i64,
+    pub marker: Vec<u8>,
+}
+
+/// What a corrected payment posts again: each disbursement the linked
+/// statement lists that no other payment posted, on the accounts the
+/// reversed entries used (same date and amount), else the loan's defaults
+/// (default_expense by kind code, default_escrow). Refuses with the
+/// disbursement block codes when an account is missing. Pure.
+pub fn repost_plan(
+    loan_id: &str,
+    items: &[EscrowDisbursement],
+    posted_elsewhere: &BTreeSet<String>,
+    reversed: &[MortgageEventRow],
+    default_expense: &BTreeMap<String, String>,
+    default_escrow: Option<&str>,
+) -> Result<Vec<RepostDisbursement>, &'static str> {
+    let mut out = Vec::new();
+    for plan in plan_disbursements(loan_id, items, posted_elsewhere) {
+        if plan.status != DisbursementStatus::Post {
+            continue;
+        }
+        let earlier = reversed.iter().find(|e| {
+            e.effective_date == plan.date
+                && e.lines
+                    .iter()
+                    .any(|(_, side, amount)| side == "debit" && *amount == plan.amount_minor)
+        });
+        let (expense, escrow) = match earlier {
+            Some(e) => (
+                e.lines
+                    .iter()
+                    .find(|(_, side, _)| side == "debit")
+                    .map(|l| l.0.clone()),
+                e.lines
+                    .iter()
+                    .find(|(_, side, _)| side == "credit")
+                    .map(|l| l.0.clone()),
+            ),
+            None => (
+                default_expense.get(plan.kind.code()).cloned(),
+                default_escrow.map(str::to_string),
+            ),
+        };
+        let escrow = escrow.ok_or("disbursement_no_escrow_asset")?;
+        let expense = expense.ok_or("disbursement_account")?;
+        out.push(RepostDisbursement {
+            date: plan.date,
+            expense_account_id: expense,
+            escrow_account_id: escrow,
+            amount_minor: plan.amount_minor,
+            marker: plan.marker,
+        });
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- books
@@ -2438,5 +2600,125 @@ Escrow Disbursements
         assert!(d.legs.iter().all(|l| l.source == LegSource::Override));
         assert_eq!(d.commit_block(), None);
         assert!(edits_use_known_accounts(&edits, &d.leg_accounts));
+    }
+
+    fn ev(id: &str, commit: &str, disbursement: bool, superseded: bool) -> MortgageEventRow {
+        MortgageEventRow {
+            event_id: id.into(),
+            commit_id: commit.into(),
+            recipe_id: "mortgage_payment".into(),
+            description: if disbursement {
+                "escrow_disbursement"
+            } else {
+                "mortgage_payment"
+            }
+            .into(),
+            effective_date: "2025-12-15".into(),
+            is_reversal: false,
+            superseded,
+            group_ids: Vec::new(),
+            observation_ids: if disbursement {
+                Vec::new()
+            } else {
+                vec!["obs".into()]
+            },
+            lines: vec![
+                ("tax".into(), "debit".into(), 120_500),
+                ("escrow".into(), "credit".into(), 120_500),
+            ],
+        }
+    }
+
+    fn marker(sha: &str, commit: &str) -> MarkerLinkRow {
+        MarkerLinkRow {
+            sha256: sha.into(),
+            observation_id: "obs".into(),
+            commit_id: commit.into(),
+        }
+    }
+
+    #[test]
+    fn a_marker_counts_only_while_its_commit_holds_a_current_disbursement() {
+        let live = vec![ev("p1", "c1", false, false), ev("d1", "c1", true, false)];
+        let markers = vec![marker("m1", "c1")];
+        assert_eq!(
+            active_markers(&live, &markers),
+            BTreeSet::from(["m1".to_string()])
+        );
+        assert_eq!(disbursements_of(&live, "p1").len(), 1);
+        assert_eq!(
+            payment_of(&live, "obs").map(|p| p.event_id.as_str()),
+            Some("p1")
+        );
+        assert!(orphan_disbursements(&live).is_empty());
+
+        // The payment and its disbursement are reversed: the marker clears.
+        let reversed = vec![
+            ev("p1", "c1", false, true),
+            ev("d1", "c1", true, true),
+            ev("p2", "c2", false, false),
+        ];
+        assert!(active_markers(&reversed, &markers).is_empty());
+        assert!(disbursements_of(&reversed, "p1").is_empty());
+        assert!(orphan_disbursements(&reversed).is_empty());
+
+        // Reposted by the correction commit c2: active again, once.
+        let reposted = vec![
+            ev("p1", "c1", false, true),
+            ev("d1", "c1", true, true),
+            ev("p2", "c2", false, false),
+            ev("d2", "c2", true, false),
+        ];
+        let markers = vec![marker("m1", "c1"), marker("m1", "c2")];
+        assert_eq!(active_markers(&reposted, &markers).len(), 1);
+        assert_eq!(disbursements_of(&reposted, "p2").len(), 1);
+
+        // A payment reversed without its disbursement leaves an orphan.
+        let orphan = vec![ev("p1", "c1", false, true), ev("d1", "c1", true, false)];
+        assert_eq!(
+            orphan_disbursements(&orphan),
+            vec![("d1".to_string(), "c1".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_repost_keeps_the_reversed_accounts_and_skips_what_another_payment_posted() {
+        let reversed = vec![ev("d1", "c1", true, true)];
+        let items = vec![EscrowDisbursement {
+            date: "2025-12-15".into(),
+            label: "Property tax".into(),
+            kind: DisbursementKind::PropertyTax,
+            amount_minor: 120_500,
+        }];
+        let plan = repost_plan(
+            "loan",
+            &items,
+            &BTreeSet::new(),
+            &reversed,
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("plan");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].expense_account_id, "tax");
+        assert_eq!(plan[0].escrow_account_id, "escrow");
+        let posted: BTreeSet<String> = plan.iter().map(|p| sha256_hex(&p.marker)).collect();
+        assert!(
+            repost_plan("loan", &items, &posted, &reversed, &BTreeMap::new(), None)
+                .expect("plan")
+                .is_empty()
+        );
+        // Nothing reversed to copy from, and no default: refused.
+        assert_eq!(
+            repost_plan(
+                "loan",
+                &items,
+                &BTreeSet::new(),
+                &[],
+                &BTreeMap::new(),
+                None
+            ),
+            Err("disbursement_no_escrow_asset")
+        );
     }
 }

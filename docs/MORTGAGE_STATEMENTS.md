@@ -95,9 +95,26 @@ whose bytes name the loan, date, kind, cents and the nth identical item. A
 later statement that lists the same disbursement for the same loan (statements
 often repeat earlier ones) shows it as already posted and skips it; two
 identical items on one statement are two disbursements. A debit committed some
-other way writes no marker, so its disbursements are not assumed posted. A
-payment corrected or voided later does not undo its disbursement entries; they
-are separate entries.
+other way writes no marker, so its disbursements are not assumed posted. When a
+payment is corrected, the disbursement entries committed with it are reversed
+in the same transaction as the correction. If the replacement is still a
+mortgage payment, the disbursements its linked statement lists are posted
+again with it, on the accounts the reversed entries used, skipping any that
+another payment posted; a replacement under another recipe leaves none posted.
+Evidence is append-only, so a marker is not deleted: it counts as posted only
+while the commit that linked it still holds a current disbursement entry.
+Reversing the entries therefore clears the marker, and the reposted entries
+write it again in their own commit, so nothing is skipped or doubled and a
+later statement or re-import sees the current state. Correcting the same
+payment again targets the replacement, whose commit holds the reposted
+entries, so nothing is reversed twice. The review Void refuses a committed
+line (`void_reconciled`; Correct is the fix path), so a committed payment is
+undone only by Correct. There is no Correct form on the review page yet, so
+no page shows the reversal.
+
+Review gate G4 (books sound) counts `orphan_escrow_disbursements`: current
+disbursement entries whose payment was reversed without reversing them. Any
+such entry fails G4 as `orphaned`.
 
 Leg sources, in rank order:
 
